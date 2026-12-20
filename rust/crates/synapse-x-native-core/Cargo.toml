@@ -1,0 +1,10 @@
+[package]
+name = "synapse-x-native-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "synapse_x_native_core"
+crate-type = ["rlib", "staticlib"]
+path = "src/lib.rs"

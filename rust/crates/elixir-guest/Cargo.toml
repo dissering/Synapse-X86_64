@@ -1,0 +1,12 @@
+[package]
+name = "elixir-guest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+elixir-win = { path = "../elixir-win" }
+
+[lib]
+name = "guest"
+path = "src/lib.rs"

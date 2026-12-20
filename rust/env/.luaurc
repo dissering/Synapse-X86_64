@@ -1,0 +1,16 @@
+{
+    "languageMode": "nonstrict",
+    "lint": {
+        "*": true,
+        "LocalShadow": false,
+        "GlobalShadow": false,
+        "ImportUnused": false,
+        "FunctionUnused": false,
+        "BuiltinGlobalWrite": false,
+        "DeprecatedApi": false,
+        "MisleadingAndOr": false,
+        "TableOperations": false
+    },
+    "lintErrors": false,
+    "typeErrors": true
+}

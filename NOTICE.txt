@@ -1,0 +1,60 @@
+Synapse X source attribution and modification notice
+
+UniversalSynSaveInstance: original source at
+https://github.com/Solo-SLH/UniversalSynSaveInstance/blob/6bc24b14d3e7a50311db36922b9e6cc32bc4379b/saveinstance.luau
+The modified executable copy is in rust/env/init.lua and was modified on
+2026-11-30. The retrieved original is in
+rust/vendor/UniversalSynSaveInstance/upstream.luau. GNU AGPL v3 license:
+rust/vendor/UniversalSynSaveInstance/LICENSE. The original authors retain
+authorship. The modifications and provenance are recorded below.
+
+Bundled saveinstance
+
+UniversalSynSaveInstance https://discord.gg/wx4ThpAsmw
+
+Source: https://github.com/Solo-SLH/UniversalSynSaveInstance/blob/6bc24b14d3e7a50311db36922b9e6cc32bc4379b/saveinstance.luau
+
+upstream.luau is the retrieved original; LICENSE is its complete GNU AGPL v3 license.
+The executable, modified copy is the marked vendor block in ../../env/init.lua.
+The original authors retain authorship; this integration was modified on 2026-11-30.
+
+Integration changes:
+- Directly binds the executor's providers instead of downloading UniversalMethodFinder.
+- Uses the bundled Base64 encoder instead of downloading executable Base64 code.
+- Initializes on first invocation. No save or dependency request occurs on attach.
+- Defaults SafeMode, KillAllScripts, AntiIdle, and Decompile to false. These remain explicit options.
+- Asset retrieval uses the Roblox asset delivery endpoint rather than a third-party proxy.
+- Accepts options, Instance/options, and path/options calls without mutating caller options.
+- Copies nested option tables, including cycles, before upstream option normalization.
+- Uses an ownership token for whole-request and output-path locks. Setup errors, API dump
+  failures, serialization failures, and write errors release only locks owned by that request.
+- Disconnects request connections, cancels its workers/spinner, destroys its own status UI,
+  restores rendering and the property reader, and raises failures to the caller.
+- Honors IgnoreSpecialProperties instead of unconditionally disabling gethiddenproperty.
+- Uses the installed Base64 provider directly, without benchmarking optional EncodingService.
+- Holds a private request guard throughout saving, protecting the upstream shared serializer
+  state even if a caller changes the public lock. Releases per-output referents and shared
+  strings after each request. Forced external coroutine cancellation cannot run Lua cleanup.
+- Keeps API metadata cached but copies mutable property-access records per request, so
+  failed reads and IgnoreSpecialProperties do not suppress properties in later saves.
+- Initializes the lazy fallback property reader for every request, including repeated saves.
+
+API dump retrieval may still use the upstream data endpoints. This is an XML exporter,
+not a binary writer; engine access, streaming state, property support, and optional
+local decompilation determine what can actually be saved. No game save was run.
+Full source is included for review and modification. Preserve this attribution,
+license, and corresponding source when redistributing covered changes.
+
+
+Drawing.luau: https://github.com/dissering/Libraries/blob/main/Drawing.luau
+Upstream Git blob 26603b39959f5a2d395414739b2e881c97a5618d.
+The local copy changes default visibility and validates Line.Thickness.
+The upstream repository had no license file at the time of download;
+redistribution permission has not been established here.
+
+Synapse X UI is adapted from SammyC's Synapse-ZUI. Its MIT license and
+copyright notice are in ui/synapse-x/LICENSE.txt.
+
+Tovek V2.7 Windows x86-64: https://github.com/Kiet1308/Tovek/releases/tag/v2.7
+Its MIT license and copyright notice are in
+tools/tovek/bin/Tovek-V2.7-windows-x86_64/LICENSE.txt.

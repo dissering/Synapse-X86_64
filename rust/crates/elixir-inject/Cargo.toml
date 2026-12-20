@@ -1,0 +1,13 @@
+[package]
+name = "elixir-inject"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+elixir-win = { path = "../elixir-win" }
+elixir-guest = { path = "../elixir-guest" }
+
+[[bin]]
+name = "synapse_x_inject"
+path = "src/main.rs"

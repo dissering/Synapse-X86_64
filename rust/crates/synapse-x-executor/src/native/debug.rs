@@ -1,0 +1,934 @@
+                                                                             
+                                                                    
+
+use std::arch::asm;
+use std::ffi::c_char;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use guest::layout::{LS_BASE, LS_BASE_CI, LS_CALL_INFO, LS_STACK, LS_STACK_LAST, LS_TOP, TAG_BOOLEAN, TAG_FUNCTION, TAG_NIL, TAG_NUMBER, TVALUE_STRIDE};
+use guest::memory::{plausible_ptr, read_ptr, read_raw, read_u8, read_u32, write_ptr, write_raw};
+
+const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
+const SET_FIELD_RVA: usize = 0x236_4694;
+const LUA_GLOBALSINDEX: i32 = -10002;
+const CLOSURE_IS_C: usize = 3;
+const CLOSURE_NUPS: usize = 5;
+const L_UPREFS: usize = 0x20;
+                                                                            
+                                                                  
+const C_UPVALS: usize = 0x30;
+                                                                         
+const UPVAL_VALUE_PTR: usize = 0x08;
+const NEW_LCLOSURE_RVA: usize = 0x245_6960;
+const GC_BARRIER_RVA: usize = 0x27b_d181;
+const PROTO_CHILDREN: usize = 0x90;
+const PROTO_CONSTANTS: usize = 0x60;
+const PROTO_CODE: usize = 0x68;
+const PROTO_SIZECODE: usize = 0xb4;
+                                                                         
+const PROTO_SIZEP: usize = 0x9c;
+const PROTO_SIZEK: usize = 0xa8;
+const PROTO_NUPS: usize = 6;
+const TAG_UPVALUE: u32 = 15;
+const MAX_PROTO_ITEMS: usize = 4096;
+const CALL_INFO_STRIDE: usize = 0x30;
+const MAX_STACK_LEVEL: usize = 128;
+const MAX_STACK_SLOTS: usize = 256;
+static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+
+
+struct FsRestore(usize);
+impl FsRestore {
+    fn new() -> Self {
+        let mut base = 0;
+        unsafe { asm!("rdfsbase {}", out(reg) base, options(nostack, preserves_flags)); }
+        if base == 0 { base = elixir_win::guard::expected_guest_fs(); }
+        Self(base)
+    }
+}
+impl Drop for FsRestore {
+    fn drop(&mut self) {
+        unsafe { asm!("wrfsbase {}", in(reg) self.0, options(nostack, preserves_flags)); }
+    }
+}
+
+fn argument(lua_state: usize, index: usize) -> Option<(usize, u32)> {
+    let base = read_ptr(lua_state + LS_BASE)?;
+    let top = read_ptr(lua_state + LS_TOP)?;
+    let cell = base.checked_add(index.checked_sub(1)?.checked_mul(TVALUE_STRIDE)?)?;
+    if cell >= top { return None; }
+    Some((cell, read_u32(cell + 12)?))
+}
+
+fn closure(lua_state: usize) -> Option<usize> {
+    closure_argument(lua_state, 1)
+}
+
+fn closure_argument(lua_state: usize, index: usize) -> Option<usize> {
+    let (cell, tag) = argument(lua_state, index)?;
+    if tag != TAG_FUNCTION { return None; }
+    read_ptr(cell).filter(|&ptr| plausible_ptr(ptr))
+}
+
+fn proto(lua_state: usize) -> Option<(usize, usize)> {
+    let closure = closure(lua_state)?;
+    if read_u8(closure + CLOSURE_IS_C)? != 0 { return None; }
+    let proto = read_ptr(closure + 0x18).filter(|&ptr| plausible_ptr(ptr))?;
+    Some((closure, proto))
+}
+
+fn index(lua_state: usize) -> Option<usize> {
+    let (cell, tag) = argument(lua_state, 2)?;
+    if tag != TAG_NUMBER { return None; }
+    let value = f64::from_bits(read_ptr(cell)? as u64);
+    if value.is_finite() && value >= 1.0 && value <= MAX_PROTO_ITEMS as f64 && value.fract() == 0.0 {
+        Some(value as usize)
+    } else { None }
+}
+
+fn proto_count(proto: usize, offset: usize) -> Option<usize> {
+    let count = read_u32(proto + offset)? as usize;
+    (count <= MAX_PROTO_ITEMS).then_some(count)
+}
+
+fn replacement(lua_state: usize) -> Option<[u8; TVALUE_STRIDE]> {
+    let (address, tag) = argument(lua_state, 3)?;
+    if tag > 12 { return None; }
+    let mut value = [0u8; TVALUE_STRIDE];
+    read_raw(address, &mut value).then_some(value)
+}
+
+fn integer_argument(lua_state: usize, argument_index: usize, maximum: usize) -> Option<usize> {
+    let (cell, tag) = argument(lua_state, argument_index)?;
+    if tag != TAG_NUMBER { return None; }
+    let value = f64::from_bits(read_ptr(cell)? as u64);
+    (value.is_finite() && value >= 1.0 && value <= maximum as f64 && value.fract() == 0.0)
+        .then_some(value as usize)
+}
+
+fn stack_frame(lua_state: usize, level: usize) -> Option<(usize, usize)> {
+    if level == 0 || level > MAX_STACK_LEVEL { return None; }
+    let ci = read_ptr(lua_state + LS_CALL_INFO)?;
+    let base_ci = read_ptr(lua_state + LS_BASE_CI)?;
+    let distance = ci.checked_sub(base_ci)?;
+    if distance % CALL_INFO_STRIDE != 0 || distance / CALL_INFO_STRIDE > MAX_STACK_LEVEL + 16 {
+        return None;
+    }
+    // Executor stack levels count Lua frames; pcall and other native frames
+    // have a null Proto and must not change the requested Lua level.
+    let mut frame = ci;
+    let mut remaining = level;
+    while frame > base_ci {
+        frame = frame.checked_sub(CALL_INFO_STRIDE)?;
+        if read_ptr(frame + 8)? != 0 {
+            remaining -= 1;
+            if remaining == 0 { break; }
+        }
+    }
+    if remaining != 0 { return None; }
+    let base = read_ptr(frame)?;
+    let capacity = read_ptr(frame + 0x18)?;
+    let live_top = read_ptr(lua_state + LS_TOP)?;
+    let child_function = read_ptr(frame.checked_add(CALL_INFO_STRIDE.checked_add(0x10)?)?)?;
+    let top = capacity.min(child_function).min(live_top);
+    let stack = read_ptr(lua_state + LS_STACK)?;
+    let stack_last = read_ptr(lua_state + LS_STACK_LAST)?;
+    if base < stack || top < base || top > stack_last + TVALUE_STRIDE { return None; }
+    let bytes = top - base;
+    if bytes % TVALUE_STRIDE != 0 || bytes / TVALUE_STRIDE > MAX_STACK_SLOTS { return None; }
+    let function = read_ptr(frame + 0x10)?;
+    if function < stack || function >= base || read_u32(function + 12)? != TAG_FUNCTION { return None; }
+    Some((base, bytes / TVALUE_STRIDE))
+}
+
+fn upvalue_address(closure: usize, index: usize) -> Option<(usize, usize)> {
+    let count = read_u8(closure + CLOSURE_NUPS)? as usize;
+    if index == 0 || index > count { return None; }
+    let is_c = read_u8(closure + CLOSURE_IS_C)? != 0;
+    let offset = if is_c { C_UPVALS } else { L_UPREFS };
+    let address = closure.checked_add(offset + (index - 1) * TVALUE_STRIDE)?;
+    if is_c { return Some((address, closure)); }
+    let tag = read_u32(address + 12)?;
+    if tag <= 12 { return Some((address, closure)); }
+    let upval = read_ptr(address).filter(|&ptr| plausible_ptr(ptr))?;
+    if tag != TAG_UPVALUE || read_u8(upval + 1)? != tag as u8 { return None; }
+    read_ptr(upval + UPVAL_VALUE_PTR)
+        .filter(|&ptr| plausible_ptr(ptr))
+        .map(|address| (address, upval))
+}
+
+fn gc_barrier(lua_state: usize, owner: usize, value: &[u8; TVALUE_STRIDE]) {
+    let tag = u32::from_le_bytes(value[12..16].try_into().unwrap());
+    if tag < 5 || tag > 12 { return; }
+    let gc = usize::from_le_bytes(value[..8].try_into().unwrap());
+    if !plausible_ptr(gc) { return; }
+    if read_u8(owner + 2).is_none_or(|marked| marked & 4 == 0)
+        || read_u8(gc + 2).is_none_or(|marked| marked & 3 == 0) { return; }
+    let image = IMAGE_BASE.load(Ordering::Relaxed);
+    if image == 0 { return; }
+    let barrier: unsafe extern "sysv64" fn(usize, usize, usize) =
+        unsafe { std::mem::transmute(image + GC_BARRIER_RVA) };
+    guest::exec::with_guest_fs(|| unsafe { barrier(lua_state, owner, gc) });
+}
+
+fn push_value(lua_state: usize, cell: &[u8; TVALUE_STRIDE]) -> i32 {
+    let Some(top) = read_ptr(lua_state + LS_TOP) else { return 0; };
+    if write_raw(top, cell) && write_ptr(lua_state + LS_TOP, top + TVALUE_STRIDE) { 1 } else { 0 }
+}
+
+fn push_number(lua_state: usize, value: usize) -> i32 {
+    let mut cell = [0u8; TVALUE_STRIDE];
+    cell[..8].copy_from_slice(&(value as f64).to_bits().to_le_bytes());
+    cell[12..].copy_from_slice(&TAG_NUMBER.to_le_bytes());
+    push_value(lua_state, &cell)
+}
+
+fn push_nil(lua_state: usize) -> i32 {
+    let mut cell = [0u8; TVALUE_STRIDE];
+    cell[12..].copy_from_slice(&TAG_NIL.to_le_bytes());
+    push_value(lua_state, &cell)
+}
+
+fn push_bool(lua_state: usize, value: bool) -> i32 {
+    let mut cell = [0u8; TVALUE_STRIDE];
+    cell[..8].copy_from_slice(&(value as u64).to_le_bytes());
+    cell[12..].copy_from_slice(&TAG_BOOLEAN.to_le_bytes());
+    push_value(lua_state, &cell)
+}
+
+unsafe extern "sysv64" fn equalproto(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let equal = (|| -> Option<bool> {
+        let left = closure_argument(lua_state, 1)?;
+        let right = closure_argument(lua_state, 2)?;
+        if read_u8(left + CLOSURE_IS_C)? != 0 || read_u8(right + CLOSURE_IS_C)? != 0 {
+            return Some(false);
+        }
+        let left_proto = read_ptr(left + 0x18).filter(|&p| plausible_ptr(p))?;
+        let right_proto = read_ptr(right + 0x18).filter(|&p| plausible_ptr(p))?;
+        Some(left_proto == right_proto)
+    })().unwrap_or(false);
+    push_bool(lua_state, equal)
+}
+
+fn resolved_upref(mut value: [u8; TVALUE_STRIDE], is_c: bool) -> Option<[u8; TVALUE_STRIDE]> {
+    let tag = u32::from_le_bytes(value[12..16].try_into().ok()?);
+                                                                            
+                                                              
+    if !is_c && tag >= 13 {
+        let upval = usize::from_le_bytes(value[..8].try_into().ok()?);
+        if tag != TAG_UPVALUE || !plausible_ptr(upval) || read_u8(upval + 1) != Some(tag as u8) { return None; }
+        let target = read_ptr(upval + UPVAL_VALUE_PTR).filter(|&ptr| plausible_ptr(ptr))?;
+        if !read_raw(target, &mut value) { return None; }
+    }
+    if u32::from_le_bytes(value[12..16].try_into().ok()?) > 12 { return None; }
+    Some(value)
+}
+
+unsafe extern "sysv64" fn nups(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let count = closure(lua_state).and_then(|ptr| read_u8(ptr + CLOSURE_NUPS)).unwrap_or(0);
+    push_number(lua_state, count as usize)
+}
+
+unsafe extern "sysv64" fn getupvalue(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let Some(closure) = closure(lua_state) else { return push_nil(lua_state); };
+    let Some(index) = index(lua_state) else { return push_nil(lua_state); };
+    let Some(count) = read_u8(closure + CLOSURE_NUPS) else { return push_nil(lua_state); };
+    if index > count as usize { return push_nil(lua_state); }
+    let is_c = read_u8(closure + CLOSURE_IS_C) == Some(1);
+    let offset = if is_c { C_UPVALS } else { L_UPREFS };
+    let Some(address) = closure.checked_add(offset + (index - 1) * TVALUE_STRIDE) else { return push_nil(lua_state); };
+    let mut value = [0u8; TVALUE_STRIDE];
+    if !read_raw(address, &mut value) { return push_nil(lua_state); }
+                                                                            
+                                                          
+    match resolved_upref(value, is_c) {
+        Some(value) => push_value(lua_state, &value),
+        None => push_nil(lua_state),
+    }
+}
+
+unsafe extern "sysv64" fn setupvalue(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    if let (Some(closure), Some(index), Some(value)) =
+        (closure(lua_state), index(lua_state), replacement(lua_state))
+    {
+        if let Some((address, owner)) = upvalue_address(closure, index) {
+            if write_raw(address, &value) { gc_barrier(lua_state, owner, &value); }
+        }
+    }
+    0
+}
+
+unsafe extern "sysv64" fn numstack(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let count = integer_argument(lua_state, 1, MAX_STACK_LEVEL)
+        .and_then(|level| stack_frame(lua_state, level))
+        .map(|(_, count)| count).unwrap_or(0);
+    push_number(lua_state, count)
+}
+
+unsafe extern "sysv64" fn getstack(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let Some(level) = integer_argument(lua_state, 1, MAX_STACK_LEVEL) else { return push_nil(lua_state); };
+    let Some(slot) = integer_argument(lua_state, 2, MAX_STACK_SLOTS) else { return push_nil(lua_state); };
+    let Some((base, count)) = stack_frame(lua_state, level) else { return push_nil(lua_state); };
+    if slot > count { return push_nil(lua_state); }
+    let mut value = [0u8; TVALUE_STRIDE];
+    if !read_raw(base + (slot - 1) * TVALUE_STRIDE, &mut value)
+        || u32::from_le_bytes(value[12..16].try_into().unwrap()) > 12 { return push_nil(lua_state); }
+    push_value(lua_state, &value)
+}
+
+unsafe extern "sysv64" fn setstack(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    if let (Some(level), Some(slot), Some(value)) =
+        (integer_argument(lua_state, 1, MAX_STACK_LEVEL),
+         integer_argument(lua_state, 2, MAX_STACK_SLOTS), replacement(lua_state))
+    {
+        if let Some((base, count)) = stack_frame(lua_state, level) {
+            if slot <= count {
+                if write_raw(base + (slot - 1) * TVALUE_STRIDE, &value) {
+                    gc_barrier(lua_state, lua_state, &value);
+                }
+            }
+        }
+    }
+    0
+}
+
+unsafe extern "sysv64" fn numconstants(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let count = proto(lua_state).and_then(|(_, proto)| proto_count(proto, PROTO_SIZEK)).unwrap_or(0);
+    push_number(lua_state, count)
+}
+
+unsafe extern "sysv64" fn getconstant(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let Some((_, proto)) = proto(lua_state) else { return push_nil(lua_state); };
+    let Some(index) = index(lua_state) else { return push_nil(lua_state); };
+    let Some(count) = proto_count(proto, PROTO_SIZEK) else { return push_nil(lua_state); };
+    if index > count { return push_nil(lua_state); }
+    let Some(array) = read_ptr(proto + PROTO_CONSTANTS).filter(|&ptr| plausible_ptr(ptr)) else { return push_nil(lua_state); };
+    let Some(address) = array.checked_add((index - 1) * TVALUE_STRIDE) else { return push_nil(lua_state); };
+    let mut value = [0u8; TVALUE_STRIDE];
+    if !read_raw(address, &mut value) { return push_nil(lua_state); }
+    if u32::from_le_bytes(value[12..16].try_into().unwrap()) > 12 { return push_nil(lua_state); }
+    push_value(lua_state, &value)
+}
+
+unsafe extern "sysv64" fn setconstant(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    if let (Some((_, proto)), Some(index), Some(value)) =
+        (proto(lua_state), index(lua_state), replacement(lua_state))
+    {
+        if let Some(count) = proto_count(proto, PROTO_SIZEK) {
+            if index <= count {
+                if let Some(array) = read_ptr(proto + PROTO_CONSTANTS).filter(|&ptr| plausible_ptr(ptr)) {
+                    if let Some(address) = array.checked_add((index - 1) * TVALUE_STRIDE) {
+                        if write_raw(address, &value) { gc_barrier(lua_state, proto, &value); }
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+unsafe extern "sysv64" fn numprotos(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let count = proto(lua_state).and_then(|(_, proto)| proto_count(proto, PROTO_SIZEP)).unwrap_or(0);
+    push_number(lua_state, count)
+}
+
+unsafe extern "sysv64" fn getproto(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let Some((parent, proto)) = proto(lua_state) else { return push_nil(lua_state); };
+    let Some(index) = index(lua_state) else { return push_nil(lua_state); };
+    let Some(count) = proto_count(proto, PROTO_SIZEP) else { return push_nil(lua_state); };
+    if index > count { return push_nil(lua_state); }
+    let Some(array) = read_ptr(proto + PROTO_CHILDREN).filter(|&ptr| plausible_ptr(ptr)) else { return push_nil(lua_state); };
+    let Some(child_ptr) = array.checked_add((index - 1) * 8) else { return push_nil(lua_state); };
+    let Some(child) = read_ptr(child_ptr).filter(|&ptr| plausible_ptr(ptr)) else { return push_nil(lua_state); };
+    let Some(parent_proto) = read_ptr(parent + 0x18).filter(|&ptr| plausible_ptr(ptr))
+        else { return push_nil(lua_state); };
+                                                                              
+                                                                            
+                                                                            
+    let Some(sizecode) = read_u32(child + PROTO_SIZECODE) else { return push_nil(lua_state); };
+    if sizecode == 0 || sizecode > 1_000_000 { return push_nil(lua_state); }
+    let Some(code) = read_ptr(child + PROTO_CODE).filter(|&ptr| plausible_ptr(ptr)) else { return push_nil(lua_state); };
+    if read_u32(code).is_none() { return push_nil(lua_state); }
+    let Some(nups) = read_u8(child + PROTO_NUPS) else { return push_nil(lua_state); };
+    let Some(env) = read_ptr(parent + 0x10).filter(|&ptr| plausible_ptr(ptr)) else { return push_nil(lua_state); };
+    let image = IMAGE_BASE.load(Ordering::Relaxed);
+    if image == 0 { return push_nil(lua_state); }
+    let allocate: unsafe extern "sysv64" fn(usize, i32, usize, usize) -> usize =
+        unsafe { std::mem::transmute(image + NEW_LCLOSURE_RVA) };
+    let closure = guest::exec::with_guest_fs(|| unsafe { allocate(lua_state, i32::from(nups), env, child) });
+    if !plausible_ptr(closure) { return push_nil(lua_state); }
+    if !crate::native::proto_hook::record_inspection(
+        lua_state, closure, parent, child, parent_proto, child_ptr) { return push_nil(lua_state); }
+    let mut value = [0u8; TVALUE_STRIDE];
+    value[..8].copy_from_slice(&closure.to_le_bytes());
+    value[12..].copy_from_slice(&TAG_FUNCTION.to_le_bytes());
+    push_value(lua_state, &value)
+}
+
+fn child_proto(parent: usize, index: usize) -> Option<usize> {
+    if index == 0 || read_u8(parent + CLOSURE_IS_C)? != 0 { return None; }
+    let proto = read_ptr(parent + 0x18).filter(|&ptr| plausible_ptr(ptr))?;
+    let count = proto_count(proto, PROTO_SIZEP)?;
+    if index > count { return None; }
+    let array = read_ptr(proto + PROTO_CHILDREN).filter(|&ptr| plausible_ptr(ptr))?;
+    read_ptr(array.checked_add((index - 1) * 8)?).filter(|&ptr| plausible_ptr(ptr))
+}
+
+fn matches_proto(child: usize, candidate: usize) -> bool {
+    read_u8(candidate + CLOSURE_IS_C) == Some(0)
+        && read_ptr(candidate + 0x18) == Some(child)
+}
+
+unsafe extern "sysv64" fn getactiveprotos(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let (Some(parent), Some(index)) = (closure(lua_state), index(lua_state)) else { return 0; };
+    let Some(child) = child_proto(parent, index) else { return 0; };
+    crate::native::gc::push_matching(lua_state, false, |candidate, tag| {
+        tag == TAG_FUNCTION as u8
+            && matches_proto(child, candidate)
+    })
+}
+
+const RUNTIME_TO_CANONICAL_RVA: usize = 0x7A6_328;
+const RUNTIME_MAP_FNV64: u64 = 0xc310_c52d_17d7_50f1;
+const MAX_DISASM_CODE_WORDS: usize = 1 << 22;
+const MAX_DISASM_CONSTANTS: usize = 1 << 20;
+const MAX_PRINTED_STRING: usize = 48;
+const OPCODE_NAMES: [&str; 95] = [
+    "NOP", "BREAK", "LOADNIL", "LOADB", "LOADN", "LOADK", "MOVE", "GETGLOBAL", "SETGLOBAL",
+    "GETUPVAL", "SETUPVAL", "CLOSEUPVALS", "GETIMPORT", "GETTABLE", "SETTABLE", "GETTABLEKS",
+    "SETTABLEKS", "GETTABLEN", "SETTABLEN", "NEWCLOSURE", "NAMECALL", "CALL", "RETURN",
+    "JUMP", "JUMPBACK", "JUMPIF", "JUMPIFNOT", "JUMPIFEQ", "JUMPIFLE", "JUMPIFLT",
+    "JUMPIFNOTEQ", "JUMPIFNOTLE", "JUMPIFNOTLT", "ADD", "SUB", "MUL", "DIV", "MOD", "POW",
+    "ADDK", "SUBK", "MULK", "DIVK", "MODK", "POWK", "AND", "OR", "ANDK", "ORK", "CONCAT",
+    "NOT", "MINUS", "LENGTH", "NEWTABLE", "DUPTABLE", "SETLIST", "FORNPREP", "FORNLOOP",
+    "FORGLOOP", "FORGPREP_INEXT", "FASTCALL3", "FORGPREP_NEXT", "NATIVECALL", "GETVARARGS",
+    "DUPCLOSURE", "PREPVARARGS", "LOADKX", "JUMPX", "FASTCALL", "COVERAGE", "CAPTURE", "SUBRK",
+    "DIVRK", "FASTCALL1", "FASTCALL2", "FASTCALL2K", "FORGPREP", "JUMPXEQKNIL", "JUMPXEQKB",
+    "JUMPXEQKN", "JUMPXEQKS", "IDIV", "IDIVK", "GETUDATAKS", "SETUDATAKS", "NAMECALLUDATA",
+    "NEWCLASSMEMBER", "CALLFB", "CMPPROTO", "FASTPCALL", "NEWCLASS", "CONSTRUCT",
+    "FINCONSTRUCT", "GETPRIVATEFIELD", "SETPRIVATEFIELD",
+];
+
+fn disasm_fnv64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64,
+        |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3))
+}
+
+fn runtime_opcode_map(image: usize) -> Option<[u8; 256]> {
+    if image == 0 { return None; }
+    let mut map = [0u8; 256];
+    if !read_raw(image + RUNTIME_TO_CANONICAL_RVA, &mut map) || disasm_fnv64(&map) != RUNTIME_MAP_FNV64
+        || map[0x6f] != 85 || map[0x55] != 20 || map[0xa3] != 21 || map[0x96] != 87 {
+        return None;
+    }
+    Some(map)
+}
+
+fn opcode_two_word(op: u8) -> bool {
+    matches!(op, 7 | 8 | 12 | 15 | 16 | 20 | 27..=32 | 53 | 55 | 58 | 60 | 66 | 74 | 75
+        | 77..=80 | 83..=88 | 90 | 91 | 93 | 94)
+}
+
+fn format_g14(value: f64) -> String {
+    if value == 0.0 { return if value.is_sign_negative() { "-0".into() } else { "0".into() }; }
+    if value.is_nan() { return "nan".into(); }
+    if value.is_infinite() { return if value > 0.0 { "inf".into() } else { "-inf".into() }; }
+    let sign = if value.is_sign_negative() { "-" } else { "" };
+    let magnitude = value.abs();
+    let exponent = magnitude.log10().floor() as i32;
+    if exponent < -4 || exponent >= 14 {
+        let mantissa = magnitude / 10f64.powi(exponent);
+        let mut text = format!("{mantissa:.13}");
+        if text.contains('.') {
+            while text.ends_with('0') { text.pop(); }
+            if text.ends_with('.') { text.pop(); }
+        }
+        let exp_sign = if exponent < 0 { '-' } else { '+' };
+        format!("{sign}{text}e{exp_sign}{:02}", exponent.abs())
+    } else {
+        let decimals = (13 - exponent).max(0) as usize;
+        let mut text = format!("{magnitude:.decimals$}");
+        if text.contains('.') {
+            while text.ends_with('0') { text.pop(); }
+            if text.ends_with('.') { text.pop(); }
+        }
+        format!("{sign}{text}")
+    }
+}
+
+fn quote_disasm_string(data: &[u8], length: usize) -> String {
+    let mut out = String::from("'");
+    let shown = length.min(MAX_PRINTED_STRING).min(data.len());
+    for &byte in &data[..shown] {
+        match byte {
+            b'\\' => out.push_str("\\\\"),
+            b'\'' => out.push_str("\\'"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x20..=0x7e => out.push(byte as char),
+            other => out.push_str(&format!("\\x{other:02X}")),
+        }
+    }
+    if shown < length { out.push_str("..."); }
+    out.push('\'');
+    out
+}
+
+fn disasm_constant_bytes(k: usize, sizek: usize, index: i32) -> Option<[u8; 16]> {
+    if k == 0 || index < 0 || index as usize >= sizek { return None; }
+    let address = k.checked_add((index as usize).checked_mul(16)?)?;
+    let mut bytes = [0u8; 16];
+    read_raw(address, &mut bytes).then_some(bytes)
+}
+
+fn disasm_constant_string(k: usize, sizek: usize, index: i32) -> Option<Vec<u8>> {
+    let bytes = disasm_constant_bytes(k, sizek, index)?;
+    if read_u32_from(&bytes, 12)? != 5 { return None; }
+    let pointer = usize::from_le_bytes(bytes[..8].try_into().ok()?);
+    if !plausible_ptr(pointer) { return None; }
+    let length = read_u32(pointer + 0x14)? as usize;
+    if length > 64 * 1024 * 1024 { return None; }
+    let take = length.min(1024 * 1024);
+    let mut data = vec![0u8; take];
+    if take > 0 && !read_raw(pointer + 0x18, &mut data) { return None; }
+    Some(data)
+}
+
+fn read_u32_from(bytes: &[u8], offset: usize) -> Option<u32> {
+    bytes.get(offset..offset + 4).map(|slice| u32::from_le_bytes(slice.try_into().unwrap()))
+}
+
+fn disasm_constant_text(k: usize, sizek: usize, index: i32) -> String {
+    let Some(bytes) = disasm_constant_bytes(k, sizek, index) else { return "?".into(); };
+    let Some(tag) = read_u32_from(&bytes, 12) else { return "?".into(); };
+    match tag {
+        0 => "nil".into(),
+        1 => if bytes[0] != 0 { "true".into() } else { "false".into() },
+        3 => format_g14(f64::from_bits(u64::from_le_bytes(bytes[..8].try_into().unwrap()))),
+        4 => "vector".into(),
+        5 => {
+            let pointer = usize::from_le_bytes(bytes[..8].try_into().unwrap());
+            if !plausible_ptr(pointer) { return "?".into(); }
+            let Some(length) = read_u32(pointer + 0x14).map(|n| n as usize) else { return "?".into(); };
+            if length > 64 * 1024 * 1024 { return "?".into(); }
+            let take = length.min(MAX_PRINTED_STRING);
+            let mut data = vec![0u8; take];
+            if take > 0 && !read_raw(pointer + 0x18, &mut data) { return "?".into(); }
+            quote_disasm_string(&data, length)
+        },
+        6 => "table".into(),
+        7 => "function".into(),
+        8 => "userdata".into(),
+        9 => "thread".into(),
+        10 => "buffer".into(),
+        11 => "class".into(),
+        12 => "object".into(),
+        _ => "?".into(),
+    }
+}
+
+fn disasm_constant_ref(k: usize, sizek: usize, index: i32) -> String {
+    format!("K{index} ({})", disasm_constant_text(k, sizek, index))
+}
+
+fn disasm_import_path(k: usize, sizek: usize, aux: u32) -> String {
+    let count = (aux >> 30) as i32;
+    let mut out = String::new();
+    for slot in 0..count.min(3) {
+        let shift = 20 - slot * 10;
+        let index = ((aux >> shift) & 1023) as i32;
+        let Some(bytes) = disasm_constant_string(k, sizek, index) else { continue; };
+        if !out.is_empty() { out.push('.'); }
+        out.push_str(&String::from_utf8_lossy(&bytes));
+    }
+    if out.is_empty() { "?".into() } else { out }
+}
+
+fn disasm_capture_name(kind: i32) -> &'static str {
+    match kind {
+        0 => "VAL",
+        1 => "REF",
+        2 => "UPVAL",
+        _ => "?",
+    }
+}
+
+fn disasm_reg(index: i32) -> String { format!("R{index}") }
+fn disasm_upval(index: i32) -> String { format!("U{index}") }
+
+fn describe_disasm_op(name: &str, k: usize, sizek: usize, pc: usize, insn: u32,
+    aux: u32, has_aux: bool) -> String {
+    let a = ((insn >> 8) & 0xff) as i32;
+    let b = ((insn >> 16) & 0xff) as i32;
+    let c = ((insn >> 24) & 0xff) as i32;
+    let d = (insn as i32) >> 16;
+    let e = (insn as i32) >> 8;
+    let aux_int = aux as i32;
+    let not_flag = if has_aux { (aux >> 31) as i32 } else { 0 };
+    let jump_target = pc as i32 + d + 2;
+    let fast_target = pc as i32 + c + 3;
+    match name {
+        "NOP" | "BREAK" | "NATIVECALL" => "-".into(),
+        "LOADNIL" | "CLOSEUPVALS" => disasm_reg(a),
+        "LOADB" => {
+            let mut out = format!("{}{}", disasm_reg(a), if b != 0 { " true" } else { " false" });
+            if c != 0 { out.push_str(&format!(" +{c}")); }
+            out
+        },
+        "LOADN" => format!("{} {d}", disasm_reg(a)),
+        "LOADK" | "DUPTABLE" | "DUPCLOSURE" =>
+            format!("{} {}", disasm_reg(a), disasm_constant_ref(k, sizek, d)),
+        "LOADKX" => format!("{} {}", disasm_reg(a),
+            disasm_constant_ref(k, sizek, if has_aux { aux_int } else { 0 })),
+        "MOVE" | "NOT" | "MINUS" | "LENGTH" => format!("{} {}", disasm_reg(a), disasm_reg(b)),
+        "GETGLOBAL" | "SETGLOBAL" =>
+            format!("{} {}", disasm_reg(a), disasm_constant_ref(k, sizek, aux_int)),
+        "GETUPVAL" | "SETUPVAL" => format!("{} {}", disasm_reg(a), disasm_upval(b)),
+        "GETIMPORT" => format!("{} {} ({})", disasm_reg(a),
+            disasm_constant_ref(k, sizek, d), disasm_import_path(k, sizek, aux)),
+        "GETTABLE" | "SETTABLE" | "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "POW" | "AND"
+        | "OR" | "IDIV" => format!("{} {} {}", disasm_reg(a), disasm_reg(b), disasm_reg(c)),
+        "GETTABLEKS" | "SETTABLEKS" | "NAMECALL" =>
+            format!("{} {} {}", disasm_reg(a), disasm_reg(b), disasm_constant_ref(k, sizek, aux_int)),
+        "GETTABLEN" | "SETTABLEN" =>
+            format!("{} {} [{}]", disasm_reg(a), disasm_reg(b), c + 1),
+        "NEWCLOSURE" => format!("{} P{d}", disasm_reg(a)),
+        "CALL" => format!("{} nargs={} nresults={}", disasm_reg(a),
+            if b != 0 { (b - 1).to_string() } else { "all".into() },
+            if c != 0 { (c - 1).to_string() } else { "all".into() }),
+        "RETURN" => format!("{} count={}", disasm_reg(a),
+            if b != 0 { (b - 1).to_string() } else { "all".into() }),
+        "JUMP" | "JUMPBACK" => format!("-> {jump_target}"),
+        "JUMPIF" | "JUMPIFNOT" => format!("{} -> {jump_target}", disasm_reg(a)),
+        "JUMPIFEQ" | "JUMPIFLE" | "JUMPIFLT" | "JUMPIFNOTEQ" | "JUMPIFNOTLE"
+        | "JUMPIFNOTLT" => format!("{} {} -> {jump_target}", disasm_reg(a),
+            if has_aux { disasm_reg(aux_int) } else { "R?".into() }),
+        "ADDK" | "SUBK" | "MULK" | "DIVK" | "MODK" | "POWK" | "ANDK" | "ORK" | "IDIVK" =>
+            format!("{} {} {}", disasm_reg(a), disasm_reg(b), disasm_constant_ref(k, sizek, c)),
+        "SUBRK" | "DIVRK" =>
+            format!("{} {} {}", disasm_reg(a), disasm_constant_ref(k, sizek, b), disasm_reg(c)),
+        "CONCAT" => format!("{} {}..{}", disasm_reg(a), disasm_reg(b), disasm_reg(c)),
+        "NEWTABLE" => {
+            let hash_size = if (1..=30).contains(&b) { 1i32 << (b - 1) } else { 0 };
+            format!("{} hash={} array={}", disasm_reg(a), hash_size,
+                if has_aux { aux_int } else { 0 })
+        },
+        "SETLIST" => format!("{} {} count={} index={}", disasm_reg(a), disasm_reg(b),
+            if c != 0 { (c - 1).to_string() } else { "all".into() },
+            if has_aux { aux_int } else { 0 }),
+        "FORNPREP" | "FORNLOOP" | "FORGPREP" | "FORGPREP_INEXT" | "FORGPREP_NEXT" =>
+            format!("{} -> {jump_target}", disasm_reg(a)),
+        "FORGLOOP" => {
+            let variables = if has_aux { aux_int & 0xff } else { 0 };
+            let ipairs = has_aux && (aux & 0x8000_0000) != 0;
+            format!("{} vars={}{} -> {jump_target}", disasm_reg(a), variables,
+                if ipairs { " ipairs" } else { "" })
+        },
+        "FASTCALL3" => {
+            let reg2 = if has_aux { (aux & 0xff) as i32 } else { 0 };
+            let reg3 = if has_aux { ((aux >> 8) & 0xff) as i32 } else { 0 };
+            format!("builtin={} {} {} {} -> {fast_target}", a, disasm_reg(b),
+                disasm_reg(reg2), disasm_reg(reg3))
+        },
+        "GETVARARGS" => format!("{} count={}", disasm_reg(a),
+            if b != 0 { (b - 1).to_string() } else { "all".into() }),
+        "PREPVARARGS" => format!("{a}"),
+        "JUMPX" => format!("-> {}", pc as i32 + e + 2),
+        "FASTCALL" => format!("builtin={a} -> {fast_target}"),
+        "FASTCALL1" => format!("builtin={a} {} -> {fast_target}", disasm_reg(b)),
+        "FASTCALL2" => format!("builtin={a} {} {} -> {fast_target}", disasm_reg(b),
+            disasm_reg(if has_aux { aux_int } else { 0 })),
+        "FASTCALL2K" => format!("builtin={a} {} {} -> {fast_target}", disasm_reg(b),
+            disasm_constant_ref(k, sizek, if has_aux { aux_int } else { 0 })),
+        "COVERAGE" => format!("{e}"),
+        "CAPTURE" => format!("{} {b}", disasm_capture_name(a)),
+        "JUMPXEQKNIL" => format!("{} not={} -> {jump_target}", disasm_reg(a), not_flag),
+        "JUMPXEQKB" => format!("{}{} not={} -> {jump_target}", disasm_reg(a),
+            if has_aux && (aux & 1) != 0 { " true" } else { " false" }, not_flag),
+        "JUMPXEQKN" | "JUMPXEQKS" => format!("{} {} not={} -> {jump_target}", disasm_reg(a),
+            disasm_constant_ref(k, sizek, if has_aux { (aux & 0xff_ffff) as i32 } else { 0 }), not_flag),
+        "GETUDATAKS" | "SETUDATAKS" | "NAMECALLUDATA" =>
+            format!("{} {} {}", disasm_reg(a), disasm_reg(b),
+                disasm_constant_ref(k, sizek, if has_aux { (aux & 0xffff) as i32 } else { 0 })),
+        "NEWCLASSMEMBER" => {
+            let is_private = (b & 1) != 0;
+            let mut out = format!("{}{}{}", disasm_reg(a),
+                if is_private { " private " } else { " public " }, disasm_reg(c));
+            if !is_private && has_aux {
+                out.push(' ');
+                out.push_str(&disasm_constant_ref(k, sizek, aux_int));
+            }
+            out
+        },
+        "CALLFB" => format!("{} nargs={} nresults={} fb={}", disasm_reg(a),
+            if b != 0 { (b - 1).to_string() } else { "all".into() },
+            if c != 0 { (c - 1).to_string() } else { "all".into() },
+            if has_aux { aux_int.to_string() } else { "?".into() }),
+        "CMPPROTO" => format!("{} proto={} -> {jump_target}", disasm_reg(a),
+            if has_aux { aux_int } else { 0 }),
+        "FASTPCALL" => format!("pcall={a} nargs={b} -> {fast_target}"),
+        "NEWCLASS" => {
+            let mut out = format!("{} super={}{}", disasm_reg(a),
+                if b == 0xff { "none".into() } else { disasm_reg(b) },
+                if (c & 1) != 0 { " open" } else { "" });
+            if has_aux {
+                out.push(' ');
+                out.push_str(&disasm_constant_ref(k, sizek, aux_int));
+            }
+            out
+        },
+        "CONSTRUCT" => format!("{} {} fb={}", disasm_reg(a), disasm_reg(b),
+            if has_aux { aux_int } else { 0 }),
+        "FINCONSTRUCT" => format!("{} -> {fast_target}", disasm_reg(a)),
+        "GETPRIVATEFIELD" => format!("{} {} {} offset={} static={} namecall={}",
+            disasm_reg(a), disasm_reg(b), disasm_upval(c),
+            if has_aux { aux_int & 0xff } else { 0 },
+            if has_aux { ((aux >> 8) & 1) as i32 } else { 0 },
+            if has_aux { ((aux >> 9) & 1) as i32 } else { 0 }),
+        "SETPRIVATEFIELD" => format!("{} {} {} offset={}", disasm_reg(a), disasm_reg(b),
+            disasm_upval(c), if has_aux { aux_int & 0xff } else { 0 }),
+        _ => {
+            let mut out = format!("A={a} B={b} C={c}");
+            if has_aux { out.push_str(&format!(" AUX={aux}")); }
+            out
+        },
+    }
+}
+
+fn disassemble_text(lua_state: usize, raw: bool) -> Result<String, String> {
+    let closure = closure(lua_state).ok_or("expected function")?;
+    if read_u8(closure + CLOSURE_IS_C).unwrap_or(1) != 0 {
+        return Err("cannot disassemble a C closure".into());
+    }
+    let proto = read_ptr(closure + 0x18).filter(|&p| plausible_ptr(p))
+        .ok_or("function has no bytecode")?;
+    let sizecode = read_u32(proto + PROTO_SIZECODE).unwrap_or(0) as usize;
+    if sizecode == 0 { return Err("function has no bytecode".into()); }
+    if sizecode > MAX_DISASM_CODE_WORDS { return Err("function bytecode is too large".into()); }
+    let code_pointer = read_ptr(proto + PROTO_CODE).filter(|&p| plausible_ptr(p))
+        .ok_or("function has no bytecode")?;
+    let mut code = vec![0u8; sizecode * 4];
+    if !read_raw(code_pointer, &mut code) { return Err("function bytecode is unreadable".into()); }
+    let image = IMAGE_BASE.load(Ordering::Relaxed);
+    let map = runtime_opcode_map(image).ok_or("opcode mapping is unavailable")?;
+    let declared_constants = read_u32(proto + PROTO_SIZEK).unwrap_or(0) as usize;
+    let constants = if declared_constants > 0 && declared_constants <= MAX_DISASM_CONSTANTS {
+        read_ptr(proto + PROTO_CONSTANTS).filter(|&p| plausible_ptr(p)).unwrap_or(0)
+    } else { 0 };
+    let sizek = if constants != 0 { declared_constants } else { 0 };
+    let mut output = String::new();
+    let mut pc = 0usize;
+    while pc < sizecode {
+        let offset = pc * 4;
+        let word = u32::from_le_bytes(code[offset..offset + 4].try_into().unwrap());
+        let canonical = map[(word & 0xff) as usize];
+        let known = (canonical as usize) < OPCODE_NAMES.len();
+        let name = if known { OPCODE_NAMES[canonical as usize] } else { "UNKNOWN" };
+        let length = if known && opcode_two_word(canonical) { 2 } else { 1 };
+        let has_aux = length == 2 && pc + 1 < sizecode;
+        let aux = if has_aux {
+            let aux_offset = (pc + 1) * 4;
+            u32::from_le_bytes(code[aux_offset..aux_offset + 4].try_into().unwrap())
+        } else { 0 };
+        let insn = if known { (word & !0xff) | u32::from(canonical) } else { word };
+        let a = (insn >> 8) & 0xff;
+        let b = (insn >> 16) & 0xff;
+        let c = (insn >> 24) & 0xff;
+        if raw {
+            output.push_str(&format!("{name}\t{a}\t{b}\t{c}\t{}\n",
+                if has_aux { (aux as i32).to_string() } else { "-".into() }));
+        } else {
+            let description = describe_disasm_op(name, constants, sizek, pc, insn, aux, has_aux);
+            output.push_str(&format!("{}\t{name}\t{description}\n", pc + 1));
+        }
+        pc += length;
+    }
+    Ok(output)
+}
+
+unsafe extern "sysv64" fn disassemble_raw(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let raw = argument(lua_state, 2)
+        .map(|(cell, tag)| tag == TAG_BOOLEAN && read_u8(cell).unwrap_or(0) != 0)
+        .unwrap_or(false);
+    match disassemble_text(lua_state, raw) {
+        Ok(text) => if crate::native::fs::push_bytes(lua_state, text.as_bytes()) == 1 { 1 } else { 0 },
+        Err(message) => {
+            if push_nil(lua_state) == 0 { return 0; }
+            if crate::native::fs::push_bytes(lua_state, message.as_bytes()) == 1 { 2 } else { 1 }
+        },
+    }
+}
+
+pub fn register() -> Result<(), String> {
+    let snapshot = guest::exec::ready_snapshot()?;
+    IMAGE_BASE.store(snapshot.image_base, Ordering::Relaxed);
+    guest::exec::with_guest_fs(|| unsafe {
+        let push: unsafe extern "sysv64" fn(usize, unsafe extern "sysv64" fn(usize) -> i32, *const c_char, i32, usize) =
+            std::mem::transmute(snapshot.image_base + PUSH_CCLOSURE_RVA);
+        let set: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
+            std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
+        for (name, callback) in [
+            (c"__elixir_debug_nups", nups as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__elixir_debug_getupvalue", getupvalue as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__elixir_debug_setupvalue", setupvalue as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__elixir_debug_numstack", numstack as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__elixir_debug_getstack", getstack as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__elixir_debug_setstack", setstack as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__elixir_debug_numconstants", numconstants as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__elixir_debug_getconstant", getconstant as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__elixir_debug_setconstant", setconstant as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__elixir_debug_numprotos", numprotos as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__elixir_debug_getproto", getproto as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__elixir_debug_getactiveprotos", getactiveprotos as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__elixir_debug_equalproto", equalproto as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__elixir_disassemble_raw", disassemble_raw as unsafe extern "sysv64" fn(usize) -> i32),
+        ] {
+            push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
+            set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());
+        }
+        Ok(())
+    })
+}
+
+            
+           
+           
+                                                                
+                                      
+                                         
+                                         
+                                       
+                                                                                             
+                                                              
+                                                     
+                                                    
+                                                                   
+                                                                      
+                                                   
+                                                      
+                                                 
+                                                                                   
+                                                     
+                                                                               
+     
+
+           
+                                                 
+                                                     
+                                                                    
+                                                                       
+                                  
+                      
+                                                                                
+                                                    
+                                                                             
+                                                          
+                                   
+                             
+                                                                          
+         
+                      
+                     
+                                                              
+                                                             
+     
+
+           
+                                                         
+                                
+                                  
+                                                 
+                                    
+                                                               
+                                                                          
+                                                                                               
+                                     
+                                                                                     
+                                     
+                                                                                     
+                                                                             
+                                                   
+                                                                       
+                                                                          
+                                                                                       
+                                                                        
+                                        
+                                                                                     
+                                                                        
+     
+
+           
+                           
+                                                                                                     
+     
+
+           
+                                               
+                                                     
+                                                                    
+                                                                       
+                                  
+                      
+                                                                                
+                                                    
+                                                                             
+                                                          
+                                                                      
+     
+
+           
+                                             
+                                                     
+                                  
+                      
+                                                                                    
+                                      
+                                         
+                                                     
+                                                                       
+                                                           
+                                                   
+                                                                        
+                                                                              
+     
+
+           
+                                               
+                                                        
+                                                                   
+                                                                 
+                                            
+                                                            
+                                               
+                                                                                                                
+                                                                                                           
+                                                                                                                
+                                    
+                                                       
+                                                                        
+                                                           
+                                                                                                      
+                                                                                          
+                                                             
+                                                                                
+                                                                  
+                                                                
+                                                                         
+     
+
+ 

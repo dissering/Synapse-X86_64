@@ -1,0 +1,10 @@
+.build/
+release/
+rust/target/
+rust/target-*/
+ui/synapse-x/Synapse X/bin/
+ui/synapse-x/Synapse X/obj/
+*.user
+*.log
+*.obj
+*.pdb

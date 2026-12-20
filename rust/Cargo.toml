@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/elixir-win",
+    "crates/elixir-guest",
+    "crates/synapse-x-native-core",
+    "crates/synapse-x-executor",
+    "crates/elixir-inject",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.77"
+license = "MIT"
+
+[profile.release]
+opt-level = 2
+debug = 1
+strip = false
+panic = "abort"
+lto = false
+codegen-units = 256
