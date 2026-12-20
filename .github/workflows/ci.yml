@@ -1,0 +1,98 @@
+name: CI and Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 6
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '6.0.x'
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build pinned Luau 0.750
+        shell: pwsh
+        run: .\tools\build-luau-0750.ps1
+
+      - name: Run offline harness tests
+        shell: pwsh
+        run: .\tests\run-offline-tests.ps1
+
+      - name: Run Rust crypto tests
+        shell: pwsh
+        run: |
+          Push-Location rust
+          cargo test --release --locked --lib -p synapse-x-executor -- --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Rust crypto tests failed.' }
+          Pop-Location
+
+      - name: Build executor DLL
+        shell: pwsh
+        run: |
+          Push-Location rust
+          cargo build --release --locked -p synapse-x-executor
+          if ($LASTEXITCODE -ne 0) { throw 'Executor DLL build failed.' }
+          Pop-Location
+
+      - name: Build single-file release
+        shell: pwsh
+        run: .\build-ui.ps1 -SkipNativeBuild -RuntimeDll .\rust\target\release\synapse_x_executor.dll
+
+      - name: Verify single release asset
+        shell: pwsh
+        run: |
+          $entries = @(Get-ChildItem -LiteralPath release -Force)
+          if ($entries.Count -ne 1 -or $entries[0].Name -ne 'Synapse X.exe') {
+            throw "release folder must contain only Synapse X.exe: $($entries.Name -join ', ')"
+          }
+          $exe = $entries[0]
+          $hash = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Output "asset=$($exe.Name)"
+          Write-Output "bytes=$($exe.Length)"
+          Write-Output "sha256=$hash"
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $asset = "release/Synapse X.exe"
+          $exe = Get-Item -LiteralPath $asset
+          $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          gh release view $tag --json tagName *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $asset --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'Release asset upload failed.' }
+          } else {
+            $notes = @"
+          Synapse X $tag
+
+          - Single release executable: Synapse.X.exe with the executor DLL, built-in Synapse v2.7 decompiler, and updated syn library embedded.
+          - SHA-256: $hash
+          - Size: $($exe.Length) bytes
+          "@
+            gh release create $tag $asset --title "Synapse X $tag" --notes $notes
+            if ($LASTEXITCODE -ne 0) { throw 'Release creation failed.' }
+          }

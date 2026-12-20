@@ -1,6 +1,6 @@
 use std::any::Any;
 use std::arch::asm;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_char;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use guest::layout::{LS_BASE, LS_TOP, TAG_BOOLEAN, TAG_NIL, TAG_NUMBER, TAG_STRING, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
 use guest::memory::{read_ptr, read_u32, read_window, write_ptr, write_raw};
+use sha3::{Digest, Sha3_256};
 
 const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
 const SET_FIELD_RVA: usize = 0x236_4694;
@@ -17,10 +18,88 @@ const MAX_SCRIPT_NAME_BYTES: usize = 4096;
 const MAX_PENDING_JOBS: usize = 8;
 const MAX_JOB_ID: u64 = 1 << 52;
 const COMPLETED_REAP_GRACE: Duration = Duration::from_secs(60);
+const MAX_CACHE_ENTRIES: usize = 64;
+const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    digest: [u8; 32],
+    encode_key: u8,
+    script_name: Vec<u8>,
+    has_script_name: bool,
+}
+
+impl CacheKey {
+    fn from_request(request: &DecompileRequest) -> Self {
+        let digest: [u8; 32] = Sha3_256::digest(&request.bytecode).into();
+        Self {
+            digest,
+            encode_key: request.encode_key,
+            script_name: request.script_name.as_deref().unwrap_or("").as_bytes().to_vec(),
+            has_script_name: request.script_name.is_some(),
+        }
+    }
+}
+
+struct DecompileCache {
+    entries: HashMap<CacheKey, Result<String, String>>,
+    order: VecDeque<CacheKey>,
+    bytes: usize,
+}
+
+impl DecompileCache {
+    fn new() -> Self {
+        Self { entries: HashMap::new(), order: VecDeque::new(), bytes: 0 }
+    }
+
+    fn result_size(result: &Result<String, String>) -> usize {
+        match result {
+            Ok(source) => source.len(),
+            Err(error) => error.len(),
+        }
+    }
+
+    fn get(&mut self, key: &CacheKey) -> Option<Result<String, String>> {
+        let result = self.entries.get(key)?.clone();
+        if let Some(position) = self.order.iter().position(|entry| entry == key) {
+            self.order.remove(position);
+        }
+        self.order.push_back(key.clone());
+        Some(result)
+    }
+
+    fn insert(&mut self, key: CacheKey, result: Result<String, String>) {
+        let size = Self::result_size(&result);
+        if size > MAX_CACHE_BYTES { return; }
+        if let Some(previous) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(Self::result_size(&previous));
+        }
+        if let Some(position) = self.order.iter().position(|entry| entry == &key) {
+            self.order.remove(position);
+        }
+        while !self.order.is_empty()
+            && (self.entries.len() >= MAX_CACHE_ENTRIES || self.bytes.saturating_add(size) > MAX_CACHE_BYTES) {
+            let Some(oldest) = self.order.pop_front() else { break; };
+            if let Some(previous) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(Self::result_size(&previous));
+            }
+        }
+        self.bytes = self.bytes.saturating_add(size);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, result);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+}
 
 struct DecompileJob {
     result: Arc<Mutex<Option<FinishedDecompile>>>,
-    worker: JoinHandle<()>,
+    worker: Option<JoinHandle<()>>,
+    cache_key: Option<CacheKey>,
 }
 struct FinishedDecompile {
     completed_at: Instant,
@@ -31,6 +110,7 @@ struct DecompilerRegistry {
     generation: u64,
     jobs: HashMap<u64, DecompileJob>,
     retired: Vec<JoinHandle<()>>,
+    cache: DecompileCache,
     stopped: bool,
 }
 enum PollResult {
@@ -41,7 +121,8 @@ enum PollResult {
 
 impl DecompilerRegistry {
     fn new() -> Self {
-        Self { next_id: 1, generation: 0, jobs: HashMap::new(), retired: Vec::new(), stopped: false }
+        Self { next_id: 1, generation: 0, jobs: HashMap::new(), retired: Vec::new(),
+            cache: DecompileCache::new(), stopped: false }
     }
 
     fn reap_retired(&mut self) {
@@ -57,10 +138,11 @@ impl DecompilerRegistry {
     }
 
     fn retire(&mut self, job: DecompileJob) {
-        if job.worker.is_finished() {
-            let _ = job.worker.join();
+        let Some(worker) = job.worker else { return; };
+        if worker.is_finished() {
+            let _ = worker.join();
         } else {
-            self.retired.push(job.worker);
+            self.retired.push(worker);
         }
     }
 
@@ -90,6 +172,16 @@ impl DecompilerRegistry {
         let jobs = std::mem::take(&mut self.jobs);
         for (_, job) in jobs { self.retire(job); }
         self.reap_retired();
+        self.cache.clear();
+    }
+
+    fn next_job_id(&mut self) -> Result<u64, String> {
+        if self.next_id > MAX_JOB_ID {
+            return Err("Synapse v2.7 decompiler handle limit reached".into());
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        Ok(id)
     }
 
     fn start(&mut self, request: DecompileRequest) -> Result<u64, String> {
@@ -99,9 +191,17 @@ impl DecompilerRegistry {
         if self.jobs.len() + self.retired.len() >= MAX_PENDING_JOBS {
             return Err("Synapse v2.7 decompiler queue is full".into());
         }
-        if self.next_id > MAX_JOB_ID {
-            return Err("Synapse v2.7 decompiler handle limit reached".into());
+        let cache_key = CacheKey::from_request(&request);
+        if let Some(source) = self.cache.get(&cache_key) {
+            let id = self.next_job_id()?;
+            let result = Arc::new(Mutex::new(Some(FinishedDecompile {
+                completed_at: Instant::now(),
+                source,
+            })));
+            self.jobs.insert(id, DecompileJob { result, worker: None, cache_key: None });
+            return Ok(id);
         }
+        let id = self.next_job_id()?;
         let result = Arc::new(Mutex::new(None));
         let worker_result = Arc::clone(&result);
         let worker = std::thread::Builder::new().name("synapse-decompiler".into())
@@ -120,9 +220,7 @@ impl DecompilerRegistry {
                 *worker_result.lock().unwrap_or_else(|poison| poison.into_inner()) =
                     Some(FinishedDecompile { completed_at: Instant::now(), source });
             }).map_err(|error| format!("Synapse v2.7 decompiler worker could not start: {error}"))?;
-        let id = self.next_id;
-        self.next_id += 1;
-        self.jobs.insert(id, DecompileJob { result, worker });
+        self.jobs.insert(id, DecompileJob { result, worker: Some(worker), cache_key: Some(cache_key) });
         Ok(id)
     }
 
@@ -132,7 +230,10 @@ impl DecompilerRegistry {
         let Some(job) = self.jobs.get(&id) else { return PollResult::Invalid; };
         let finished = job.result.lock().unwrap_or_else(|poison| poison.into_inner()).take();
         let Some(finished) = finished else { return PollResult::Pending; };
-        let job = self.jobs.remove(&id).expect("checked decompiler job");
+        let mut job = self.jobs.remove(&id).expect("checked decompiler job");
+        if let Some(key) = job.cache_key.take() {
+            self.cache.insert(key, finished.source.clone());
+        }
         self.retire(job);
         PollResult::Completed(finished.source)
     }
@@ -322,6 +423,9 @@ pub fn register() -> Result<(), String> {
         registry.reset_generation(snapshot.data_model_generation);
         registry.stopped = false;
     }
+    let _ = std::thread::Builder::new().name("synapse-decompiler-warm".into())
+        .stack_size(1024 * 1024)
+        .spawn(|| { prepare_thread_pool(); });
     guest::exec::with_guest_fs(|| unsafe {
         let push: unsafe extern "sysv64" fn(usize, unsafe extern "sysv64" fn(usize) -> i32, *const c_char, i32, usize) =
             std::mem::transmute(snapshot.image_base + PUSH_CCLOSURE_RVA);
@@ -341,4 +445,39 @@ pub fn register() -> Result<(), String> {
 
 pub fn stop() {
     jobs().lock().unwrap_or_else(|poison| poison.into_inner()).begin_shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_hit_skips_worker_and_stays_bounded() {
+        let mut registry = DecompilerRegistry::new();
+        let request = DecompileRequest {
+            bytecode: vec![1, 2, 3, 4],
+            script_name: Some("cached-script".into()),
+            encode_key: 203,
+        };
+        let key = CacheKey::from_request(&request);
+        registry.cache.insert(key, Ok("return cached".into()));
+        let id = registry.start(request).expect("cached start");
+        match registry.poll(id) {
+            PollResult::Completed(Ok(source)) => assert_eq!(source, "return cached"),
+            _ => panic!("cached decompile result was not returned"),
+        }
+        assert_eq!(registry.jobs.len(), 0);
+        let mut cache = DecompileCache::new();
+        for index in 0..(MAX_CACHE_ENTRIES as u32 + 8) {
+            let key = CacheKey {
+                digest: [index as u8; 32],
+                encode_key: 0,
+                script_name: index.to_string().into_bytes(),
+                has_script_name: true,
+            };
+            cache.insert(key, Ok(format!("source-{index}")));
+        }
+        assert!(cache.entries.len() <= MAX_CACHE_ENTRIES);
+        assert!(cache.bytes <= MAX_CACHE_BYTES);
+    }
 }

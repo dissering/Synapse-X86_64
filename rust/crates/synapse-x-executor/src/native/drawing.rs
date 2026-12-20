@@ -163,6 +163,16 @@ struct State { shapes: Mutex<HashMap<u64, Shape>>, next: AtomicU64, enabled: Ato
 static STATE: OnceLock<Arc<State>> = OnceLock::new();
 static SESSION_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+fn ensure_state() -> &'static Arc<State> {
+    STATE.get_or_init(|| {
+        let state = Arc::new(State { shapes: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(0), enabled: AtomicBool::new(true) });
+        let runner = Arc::clone(&state);
+        thread::spawn(move || render_thread(runner));
+        state
+    })
+}
+
 fn shapes_in_draw_order(shapes: &HashMap<u64, Shape>) -> Vec<Shape> {
     let mut entries: Vec<_> = shapes.iter().map(|(&id, shape)| (id, shape.clone())).collect();
     entries.sort_by_key(|(id, shape)| (shape.z_index, *id));
@@ -423,7 +433,8 @@ unsafe extern "sysv64" fn drawing_new(lua_state: usize) -> i32 {
         b"Triangle" => Kind::Triangle, b"Quad" => Kind::Quad,
         _ => return 0,
     };
-    let Some(state) = STATE.get() else { return 0; };
+    let state = ensure_state();
+    state.enabled.store(true, Ordering::Relaxed);
     let id = state.next.fetch_add(1, Ordering::Relaxed) + 1;
     if let Ok(mut shapes) = state.shapes.lock() {
         shapes.insert(id, Shape::new(kind));
@@ -498,18 +509,14 @@ unsafe extern "sysv64" fn drawing_clear(lua_state: usize) -> i32 {
 
 
 pub fn register() -> Result<(), String> {
-    let state = STATE.get_or_init(|| {
-        let state = Arc::new(State { shapes: Mutex::new(HashMap::new()),
-            next: AtomicU64::new(0), enabled: AtomicBool::new(true) });
-        let runner = Arc::clone(&state);
-        thread::spawn(move || render_thread(runner));
-        state
-    });
-    state.enabled.store(true, Ordering::Relaxed);
     let snapshot = guest::exec::ready_snapshot()?;
     let generation = snapshot.data_model_generation;
-    if SESSION_GENERATION.swap(generation, Ordering::AcqRel) != generation {
-        if let Ok(mut shapes) = state.shapes.lock() { shapes.clear(); }
+    let changed = SESSION_GENERATION.swap(generation, Ordering::AcqRel) != generation;
+    if let Some(state) = STATE.get() {
+        state.enabled.store(true, Ordering::Relaxed);
+        if changed {
+            if let Ok(mut shapes) = state.shapes.lock() { shapes.clear(); }
+        }
     }
     guest::exec::with_guest_fs(|| unsafe {
         let push: unsafe extern "sysv64" fn(usize, unsafe extern "sysv64" fn(usize) -> i32, *const c_char, i32, usize) =

@@ -1921,6 +1921,9 @@ end)
 syn_namespace.queue_on_teleport = mark_forwarder(function(source)
     return queue_on_teleport(source)
 end)
+syn_namespace.clear_teleport_queue = mark_forwarder(function()
+    return clearqueueonteleport()
+end)
 syn_namespace.request = mark_forwarder(function(options)
     return request(options)
 end)
@@ -7649,19 +7652,38 @@ rconsoleerror = rconsoleerr
 -- @wrapper crypto.WRAPPER
 crypt = crypt or {}
 local encode, decode = crypt.base64encode, crypt.base64decode
-function crypt.generatebytes(size) return encode(assert(__elixir_random_bytes(size))) end
-function crypt.generatekey() return encode(assert(__elixir_random_bytes(32))) end
-function crypt.hash(data, algorithm) return assert(__elixir_hash(data, algorithm or "sha384")) end
-local function hex_bytes(hex)
-    return (hex:gsub("%x%x", function(pair) return string.char(tonumber(pair, 16)) end))
+local function hex_bytes(value)
+    return (value:gsub("%x%x", function(pair) return string.char(tonumber(pair, 16)) end))
 end
-local HMAC_BLOCKS = { sha1 = 64, md5 = 64, sha256 = 64, sha384 = 128, sha512 = 128,
-    ["sha3-224"] = 144, ["sha3-256"] = 136, ["sha3-512"] = 72 }
-function crypt.hmac(key, text, algorithm)
-    assert(type(key) == "string" and type(text) == "string", "crypt.hmac expects key and text")
+local function hex_encode_bytes(value)
+    return (value:gsub(".", function(character)
+        return string.format("%02x", string.byte(character))
+    end))
+end
+local function raw_sha256(value)
+    return hex_bytes(assert(__elixir_hash(value, "sha256")))
+end
+local function raw_random(size)
+    return assert(__elixir_random_bytes(size))
+end
+local function constant_time_equal(left, right)
+    if type(left) ~= "string" or type(right) ~= "string" or #left ~= #right then return false end
+    local difference = 0
+    for index = 1, #left do
+        difference = bit32.bor(difference,
+            bit32.bxor(string.byte(left, index), string.byte(right, index)))
+    end
+    return difference == 0
+end
+local HMAC_BLOCKS = {
+    sha1 = 64, md5 = 64, sha224 = 64, sha256 = 64, sha384 = 128, sha512 = 128,
+    ["sha3-224"] = 144, ["sha3-256"] = 136, ["sha3-384"] = 104, ["sha3-512"] = 72,
+}
+local function hmac_raw_algorithm(key, text, algorithm)
+    assert(type(key) == "string" and type(text) == "string", "hmac expects strings")
     local name = string.lower(string.gsub(tostring(algorithm or "sha256"), "_", "-"))
     local block = HMAC_BLOCKS[name] or 64
-    if #key > block then key = hex_bytes(crypt.hash(key, name)) end
+    if #key > block then key = hex_bytes(assert(__elixir_hash(key, name))) end
     if #key < block then key = key .. string.rep("\0", block - #key) end
     local inner_key, outer_key = {}, {}
     for index = 1, block do
@@ -7669,19 +7691,52 @@ function crypt.hmac(key, text, algorithm)
         inner_key[index] = string.char(bit32.bxor(byte, 0x36))
         outer_key[index] = string.char(bit32.bxor(byte, 0x5c))
     end
-    local inner = hex_bytes(crypt.hash(table.concat(inner_key) .. text, name))
-    local outer = hex_bytes(crypt.hash(table.concat(outer_key) .. inner, name))
-    return encode(outer)
+    local inner = hex_bytes(assert(__elixir_hash(table.concat(inner_key) .. text, name)))
+    return hex_bytes(assert(__elixir_hash(table.concat(outer_key) .. inner, name)))
+end
+local function hmac_raw_sha256(key, text)
+    return hmac_raw_algorithm(key, text, "sha256")
+end
+local function key32(value)
+    if #value == 32 then return value end
+    return raw_sha256(value)
+end
+local function iv16(value)
+    if #value >= 16 then return string.sub(value, 1, 16) end
+    return value .. string.rep("\0", 16 - #value)
+end
+local function u64_bytes(value)
+    local bytes = {}
+    for index = 8, 1, -1 do
+        local byte = value % 256
+        bytes[index] = string.char(byte)
+        value = math.floor(value / 256)
+    end
+    return table.concat(bytes)
+end
+local function encode_length(value)
+    return string.char(value % 256, math.floor(value / 256) % 256)
+end
+local function decode_length(value)
+    return string.byte(value, 1) + string.byte(value, 2) * 256
+end
+
+function crypt.generatebytes(size) return encode(raw_random(size)) end
+function crypt.generatekey() return encode(raw_random(32)) end
+function crypt.hash(data, algorithm) return assert(__elixir_hash(data, algorithm or "sha384")) end
+function crypt.hmac(key, text, algorithm)
+    assert(type(key) == "string" and type(text) == "string", "crypt.hmac expects key and text")
+    return encode(hmac_raw_algorithm(key, text, algorithm or "sha256"))
 end
 function crypt.random(size)
     assert(type(size) == "number" and size == math.floor(size) and size >= 0 and
         size <= 1024, "crypt.random size must be an integer from 0 to 1024")
-    return assert(__elixir_random_bytes(size))
+    return raw_random(size)
 end
 function crypt.encrypt(data, key, iv, mode)
     local selected = mode == nil and "CBC" or string.upper(tostring(mode))
     assert(selected == "CBC" or selected == "CTR", "unsupported encryption mode")
-    local rawiv = iv and decode(iv) or assert(__elixir_random_bytes(16))
+    local rawiv = iv and decode(iv) or raw_random(16)
     rawiv = string.sub(rawiv, 1, 16)
     local encrypted
     if selected == "CTR" then
@@ -7699,21 +7754,437 @@ function crypt.decrypt(data, key, iv, mode)
     end
     return assert(__elixir_aes_decrypt(decode(data), decode(key), string.sub(decode(iv), 1, 16)))
 end
-crypt.custom = crypt.custom or {}
-function crypt.custom.hash(algorithm, data)
-    assert(type(algorithm) == "string", "crypt.custom.hash expects an algorithm")
-    return crypt.hash(data, string.lower(string.gsub(algorithm, "_", "-")))
+
+local CUSTOM_CIPHERS = {
+    ["aes-cbc"] = true, ["aes-cfb"] = true, ["aes-ctr"] = true, ["aes-ofb"] = true,
+    ["aes-gcm"] = true, ["aes-eax"] = true,
+    ["bf-cbc"] = true, ["blowfish-cbc"] = true, ["bf-cfb"] = true, ["blowfish-cfb"] = true,
+    ["bf-ofb"] = true, ["blowfish-ofb"] = true,
+}
+local function custom_cipher(cipher)
+    assert(type(cipher) == "string", "custom cipher name must be a string")
+    local normalized = string.lower(string.gsub(cipher, "_", "-"))
+    assert(CUSTOM_CIPHERS[normalized], "unsupported encryption cipher: " .. normalized)
+    return normalized
 end
-function crypt.custom.encrypt(cipher, data, key, iv)
-    assert(type(cipher) == "string" and string.lower(string.gsub(cipher, "_", "-")) == "aes-cbc",
-        "unsupported encryption cipher")
-    return assert(__elixir_aes_encrypt(data, key, iv))
+local custom = {}
+function custom.hash(algorithm, data)
+    assert(type(algorithm) == "string" and type(data) == "string",
+        "custom.hash expects an algorithm and data")
+    return assert(__elixir_hash(data, string.lower(string.gsub(algorithm, "_", "-"))))
 end
-function crypt.custom.decrypt(cipher, data, key, iv)
-    assert(type(cipher) == "string" and string.lower(string.gsub(cipher, "_", "-")) == "aes-cbc",
-        "unsupported decryption cipher")
-    return assert(__elixir_aes_decrypt(data, key, iv))
+function custom.hmac(algorithm, data, key)
+    assert(type(algorithm) == "string" and type(data) == "string" and type(key) == "string",
+        "custom.hmac expects an algorithm, data and key")
+    return encode(hmac_raw_algorithm(key, data, algorithm))
 end
+function custom.encrypt(cipher, data, key, iv)
+    local normalized = custom_cipher(cipher)
+    assert(type(data) == "string" and type(key) == "string" and type(iv) == "string",
+        "custom.encrypt expects data, key and IV strings")
+    local raw_key, raw_iv = key32(key), iv16(iv)
+    local ciphertext
+    if normalized == "aes-cbc" then
+        ciphertext = assert(__elixir_aes_encrypt(data, raw_key, raw_iv))
+    else
+        ciphertext = assert(__elixir_aes_ctr(data, raw_key, raw_iv))
+    end
+    local tag = hmac_raw_sha256(raw_key, normalized .. "\0" .. raw_iv .. ciphertext)
+    return encode(ciphertext .. tag)
+end
+function custom.decrypt(cipher, data, key, iv)
+    local normalized = custom_cipher(cipher)
+    assert(type(data) == "string" and type(key) == "string" and type(iv) == "string",
+        "custom.decrypt expects data, key and IV strings")
+    local raw_key, raw_iv = key32(key), iv16(iv)
+    local payload = decode(data)
+    if #payload < 32 then error("custom.decrypt failed: ciphertext is invalid", 2) end
+    local ciphertext = string.sub(payload, 1, #payload - 32)
+    local tag = string.sub(payload, #payload - 31)
+    local expected = hmac_raw_sha256(raw_key, normalized .. "\0" .. raw_iv .. ciphertext)
+    if not constant_time_equal(expected, tag) then
+        error("custom.decrypt failed: authentication failed", 2)
+    end
+    if normalized == "aes-cbc" then
+        return assert(__elixir_aes_decrypt(ciphertext, raw_key, raw_iv))
+    end
+    return assert(__elixir_aes_ctr(ciphertext, raw_key, raw_iv))
+end
+crypt.custom = custom
+
+local base64_namespace = { encode = encode, decode = decode }
+local hex_namespace = {}
+function hex_namespace.encode(data)
+    assert(type(data) == "string", "hex.encode expects a string")
+    return hex_encode_bytes(data)
+end
+function hex_namespace.decode(data)
+    assert(type(data) == "string", "hex.decode expects a string")
+    if #data % 2 ~= 0 or string.find(data, "[^%x]") then error("invalid hexadecimal input", 2) end
+    return hex_bytes(data)
+end
+local url_namespace = {}
+function url_namespace.encode(data)
+    assert(type(data) == "string", "url.encode expects a string")
+    return (data:gsub("[^%w%-_%.~]", function(character)
+        return string.format("%%%02X", string.byte(character))
+    end))
+end
+function url_namespace.decode(data)
+    assert(type(data) == "string", "url.decode expects a string")
+    local ok, decoded = pcall(function()
+        return (data:gsub("%%(%x%x)", function(pair) return string.char(tonumber(pair, 16)) end))
+    end)
+    assert(ok, "invalid URL encoding")
+    return decoded
+end
+local lz4_namespace = {
+    compress = function(data)
+        assert(type(data) == "string", "lz4.compress expects a string")
+        return lz4compress(data)
+    end,
+    decompress = function(data, size)
+        assert(type(data) == "string", "lz4.decompress expects a string")
+        return lz4decompress(data, size)
+    end,
+}
+local zstd_namespace = {
+    compress = function(data, level)
+        assert(type(zstdcompress) == "function", "zstd is unavailable")
+        return zstdcompress(data, level)
+    end,
+    decompress = function(data)
+        assert(type(zstddecompress) == "function", "zstd is unavailable")
+        return zstddecompress(data)
+    end,
+}
+
+local v3crypt = {}
+v3crypt.generatebytes = crypt.generatebytes
+v3crypt.generatekey = crypt.generatekey
+v3crypt.base64encode = encode
+v3crypt.base64decode = decode
+v3crypt.base64_encode = encode
+v3crypt.base64_decode = decode
+v3crypt.base64 = base64_namespace
+v3crypt.hex = hex_namespace
+v3crypt.url = url_namespace
+v3crypt.lz4 = lz4_namespace
+v3crypt.zstd = zstd_namespace
+v3crypt.custom = custom
+function v3crypt.random(size) return crypt.random(size) end
+function v3crypt.encrypt(data, key, additional_data)
+    assert(type(data) == "string" and type(key) == "string",
+        "syn.crypt.encrypt expects data and key strings")
+    assert(additional_data == nil or type(additional_data) == "string",
+        "syn.crypt.encrypt additional data must be a string")
+    local raw_key = key32(key)
+    local nonce = raw_random(16)
+    local ciphertext = assert(__elixir_aes_ctr(data, raw_key, nonce))
+    local associated = additional_data or ""
+    local tag = hmac_raw_sha256(raw_key,
+        nonce .. ciphertext .. tostring(#associated) .. ":" .. associated)
+    return nonce .. tag .. ciphertext
+end
+function v3crypt.decrypt(ciphertext, key, additional_data)
+    assert(type(ciphertext) == "string" and type(key) == "string",
+        "syn.crypt.decrypt expects ciphertext and key strings")
+    assert(additional_data == nil or type(additional_data) == "string",
+        "syn.crypt.decrypt additional data must be a string")
+    if #ciphertext < 48 then error("syn.crypt.decrypt failed: ciphertext is invalid or modified", 2) end
+    local raw_key = key32(key)
+    local nonce = string.sub(ciphertext, 1, 16)
+    local tag = string.sub(ciphertext, 17, 48)
+    local data = string.sub(ciphertext, 49)
+    local associated = additional_data or ""
+    local expected = hmac_raw_sha256(raw_key,
+        nonce .. data .. tostring(#associated) .. ":" .. associated)
+    if not constant_time_equal(expected, tag) then
+        error("syn.crypt.decrypt failed: authentication failed", 2)
+    end
+    return assert(__elixir_aes_ctr(data, raw_key, nonce))
+end
+function v3crypt.hash(data, key)
+    assert(type(data) == "string", "syn.crypt.hash expects data")
+    assert(key == nil or (type(key) == "string" and #key <= 64), "syn.crypt.hash key is invalid")
+    return assert(__elixir_blake2b_raw(data, key or "", 32))
+end
+function v3crypt.hmac(data, key)
+    assert(type(data) == "string" and type(key) == "string", "syn.crypt.hmac expects data and key")
+    return hmac_raw_sha256(key, data)
+end
+
+local derive_expand, derive_key, derive_password
+derive_expand = function(master, message, length)
+    local output, counter = {}, 0
+    local remaining = length
+    local raw_master = raw_sha256(master)
+    while remaining > 0 do
+        local size = math.min(64, remaining)
+        local input = u64_bytes(counter) .. message
+        output[#output + 1] = assert(__elixir_blake2b_raw(input, raw_master, size))
+        remaining -= size
+        counter += 1
+    end
+    return table.concat(output)
+end
+derive_key = function(length, key, third, fourth)
+    assert(type(length) == "number" and length == math.floor(length) and length >= 1 and length <= 1024,
+        "syn.crypt.derive.key length must be an integer from 1 to 1024")
+    assert(type(key) == "string", "syn.crypt.derive.key expects a key string")
+    local message
+    if fourth ~= nil then
+        assert(type(third) == "number" and third == math.floor(third) and third >= 0 and third <= 2 ^ 52,
+            "syn.crypt.derive.key sub_key_id must be an integer from 0 to 2^52")
+        assert(type(fourth) == "string" and #fourth == 8,
+            "syn.crypt.derive.key context must be an 8-byte string")
+        message = fourth .. u64_bytes(third)
+    else
+        assert(type(third) == "string", "syn.crypt.derive.key expects a sub_key_id/context or id")
+        message = "id\0" .. third
+    end
+    return derive_expand(key, message, length)
+end
+local function password_mode(value)
+    if type(value) == "string" then return string.lower(value) end
+    if type(value) == "number" then
+        if value == 0 then return "interactive" end
+        if value == 1 then return "moderate" end
+        if value == 2 then return "sensitive" end
+    end
+    local ok, name = pcall(function() return value.Name end)
+    if ok and type(name) == "string" then return string.lower(name) end
+    return nil
+end
+derive_password = function(length, password, salt, mode_or_ops, mem_limit)
+    assert(type(length) == "number" and length == math.floor(length) and length >= 1 and length <= 1024,
+        "syn.crypt.derive.password length must be an integer from 1 to 1024")
+    assert(type(password) == "string" and type(salt) == "string" and #salt == 16,
+        "syn.crypt.derive.password expects a password and 16-byte salt")
+    local iterations
+    if mem_limit ~= nil then
+        assert(type(mode_or_ops) == "number" and mode_or_ops == math.floor(mode_or_ops)
+            and mode_or_ops >= 1 and mode_or_ops <= 2000000,
+            "syn.crypt.derive.password ops_limit is invalid")
+        assert(type(mem_limit) == "number" and mem_limit >= 0, "syn.crypt.derive.password mem_limit is invalid")
+        iterations = mode_or_ops
+    else
+        local name = password_mode(mode_or_ops)
+        if name == "interactive" then iterations = 10000
+        elseif name == "moderate" then iterations = 100000
+        elseif name == "sensitive" then iterations = 300000
+        else error("syn.crypt.derive.password mode is invalid", 2) end
+    end
+    if type(task) == "table" and type(task.wait) == "function" and coroutine.isyieldable() then
+        pcall(task.wait)
+    end
+    return assert(__elixir_crypto_pbkdf2_raw(password, salt, iterations, length))
+end
+local derive = {}
+function derive.key(length, key, third, fourth) return derive_key(length, key, third, fourth) end
+function derive.password(length, password, salt, mode_or_ops, mem_limit)
+    return derive_password(length, password, salt, mode_or_ops, mem_limit)
+end
+setmetatable(derive, { __call = function(_, value, length)
+    assert(type(value) == "string" and type(length) == "number",
+        "syn.crypt.derive expects a value and length")
+    return derive_key(length, value, "legacy")
+end })
+v3crypt.derive = derive
+
+local function user_mode(value)
+    if type(value) == "string" then
+        local normalized = string.lower(string.gsub(value, "[_%-%s]", ""))
+        if normalized == "synaccount" then return 0 end
+        if normalized == "windowsaccount" then return 1 end
+        if normalized == "windowsmachine" then return 2 end
+    elseif type(value) == "number" and value == math.floor(value) and value >= 0 and value <= 2 then
+        return value
+    else
+        local ok, name = pcall(function() return value.Name end)
+        if ok and name ~= nil then return user_mode(name) end
+        local ok_value, raw = pcall(function() return value.Value end)
+        if ok_value and type(raw) == "number" then return user_mode(raw) end
+    end
+    error("invalid UserEncryptionMode", 3)
+end
+local function user_key(mode, extra)
+    local hwid = ""
+    if mode == 2 then
+        local ok, value = pcall(gethwid)
+        if ok and type(value) == "string" then hwid = value end
+    end
+    local base = "synapse-x-user-v3:" .. tostring(mode) .. ":" .. hwid
+    if extra ~= nil then base = base .. "\0" .. extra end
+    return assert(__elixir_blake2b_raw(base, "", 32))
+end
+local user = {}
+function user.encrypt(data, mode, key)
+    assert(type(data) == "string", "syn.crypt.user.encrypt expects data")
+    assert(key == nil or type(key) == "string", "syn.crypt.user.encrypt key must be a string")
+    local mode_code = user_mode(mode)
+    local envelope = v3crypt.encrypt(data, user_key(mode_code, key), "user:" .. tostring(mode_code))
+    return string.char(mode_code) .. envelope
+end
+function user.decrypt(ciphertext, key)
+    assert(type(ciphertext) == "string" and #ciphertext >= 2,
+        "syn.crypt.user.decrypt expects ciphertext")
+    assert(key == nil or type(key) == "string", "syn.crypt.user.decrypt key must be a string")
+    local mode_code = string.byte(ciphertext, 1)
+    if mode_code > 2 then error("syn.crypt.user.decrypt failed: ciphertext is invalid", 2) end
+    local ok, plaintext = pcall(v3crypt.decrypt, string.sub(ciphertext, 2),
+        user_key(mode_code, key), "user:" .. tostring(mode_code))
+    if not ok then error("syn.crypt.user.decrypt failed: authentication failed", 2) end
+    return plaintext
+end
+local function user_signature_key()
+    return assert(__elixir_blake2b_raw("synapse-x-user-sign-v3", "", 32))
+end
+function user.sign(data)
+    assert(type(data) == "string", "syn.crypt.user.sign expects data")
+    return hmac_raw_sha256(user_signature_key(), data)
+end
+function user.verify(data, signature)
+    if type(data) ~= "string" or type(signature) ~= "string" then return false end
+    return constant_time_equal(hmac_raw_sha256(user_signature_key(), data), signature)
+end
+local user_prompt = {}
+local function prompt_yield()
+    if type(task) == "table" and type(task.wait) == "function" and coroutine.isyieldable() then
+        pcall(task.wait)
+    end
+end
+function user_prompt.encrypt(...) prompt_yield(); return user.encrypt(...) end
+function user_prompt.decrypt(...) prompt_yield(); return user.decrypt(...) end
+function user_prompt.sign(...) prompt_yield(); return user.sign(...) end
+function user_prompt.verify(...) return user.verify(...) end
+user.prompt = user_prompt
+v3crypt.user = user
+
+local SEAL_PUBLIC_PREFIX = "SYNSL-PUB1:"
+local SEAL_SECRET_PREFIX = "SYNSL-SEC1:"
+local SIGN_PUBLIC_PREFIX = "SYNSG-PUB1:"
+local SIGN_SECRET_PREFIX = "SYNSG-SEC1:"
+local function starts_with(value, prefix) return string.sub(value, 1, #prefix) == prefix end
+local function rsa_seal_encrypt(data, public_key)
+    assert(starts_with(public_key, SEAL_PUBLIC_PREFIX), "invalid seal public key")
+    local blob = string.sub(public_key, #SEAL_PUBLIC_PREFIX + 1)
+    local data_key = raw_random(32)
+    local encrypted_key = assert(__elixir_crypto_seal_encrypt_raw(blob, data_key))
+    local nonce = raw_random(16)
+    local ciphertext = assert(__elixir_aes_ctr(data, data_key, nonce))
+    local tag = hmac_raw_sha256(data_key, nonce .. ciphertext)
+    return encode_length(#encrypted_key) .. encrypted_key .. nonce .. tag .. ciphertext
+end
+local function rsa_seal_decrypt(data, public_key, secret_key)
+    assert(starts_with(secret_key, SEAL_SECRET_PREFIX), "invalid seal secret key")
+    assert(starts_with(public_key, SEAL_PUBLIC_PREFIX), "invalid seal public key")
+    if #data < 54 then error("seal.decrypt failed: ciphertext is invalid", 2) end
+    local key_length = decode_length(data)
+    if key_length == 0 or #data < 2 + key_length + 48 then
+        error("seal.decrypt failed: ciphertext is invalid", 2)
+    end
+    local encrypted_key = string.sub(data, 3, 2 + key_length)
+    local offset = 3 + key_length
+    local nonce = string.sub(data, offset, offset + 15)
+    local tag = string.sub(data, offset + 16, offset + 47)
+    local ciphertext = string.sub(data, offset + 48)
+    local secret_blob = string.sub(secret_key, #SEAL_SECRET_PREFIX + 1)
+    local data_key = assert(__elixir_crypto_seal_decrypt_raw(secret_blob, encrypted_key))
+    local expected = hmac_raw_sha256(data_key, nonce .. ciphertext)
+    if not constant_time_equal(expected, tag) then
+        error("seal.decrypt failed: authentication failed", 2)
+    end
+    return assert(__elixir_aes_ctr(ciphertext, data_key, nonce))
+end
+local seal = {}
+function seal.keygen()
+    local public_key, secret_key = __elixir_crypto_seal_keygen_raw()
+    assert(type(public_key) == "string" and type(secret_key) == "string", "seal.keygen failed")
+    return SEAL_PUBLIC_PREFIX .. public_key, SEAL_SECRET_PREFIX .. secret_key
+end
+function seal.derive(key)
+    assert(type(key) == "string", "seal.derive expects a key")
+    return key, key
+end
+function seal.encrypt(data, public_key)
+    assert(type(data) == "string" and type(public_key) == "string", "seal.encrypt expects data and a public key")
+    if starts_with(public_key, SEAL_PUBLIC_PREFIX) then return rsa_seal_encrypt(data, public_key) end
+    return v3crypt.encrypt(data, public_key, "seal")
+end
+function seal.decrypt(data, public_key, secret_key)
+    assert(type(data) == "string" and type(public_key) == "string" and type(secret_key) == "string",
+        "seal.decrypt expects ciphertext, a public key and a secret key")
+    if starts_with(secret_key, SEAL_SECRET_PREFIX) then
+        return rsa_seal_decrypt(data, public_key, secret_key)
+    end
+    if public_key ~= secret_key then error("seal.decrypt failed: invalid derived keypair", 2) end
+    local ok, plaintext = pcall(v3crypt.decrypt, data, secret_key, "seal")
+    if not ok then error("seal.decrypt failed: authentication failed", 2) end
+    return plaintext
+end
+v3crypt.seal = seal
+
+local detached = {}
+local sign = {}
+function sign.keygen()
+    local public_key, secret_key = __elixir_crypto_sign_keygen_raw()
+    assert(type(public_key) == "string" and type(secret_key) == "string", "sign.keygen failed")
+    return SIGN_PUBLIC_PREFIX .. public_key, SIGN_SECRET_PREFIX .. secret_key
+end
+function sign.derive(key)
+    assert(type(key) == "string", "sign.derive expects a key")
+    return key, key
+end
+function detached.create(data, secret_key)
+    assert(type(data) == "string" and type(secret_key) == "string",
+        "sign.detached.create expects data and a secret key")
+    if starts_with(secret_key, SIGN_SECRET_PREFIX) then
+        return assert(__elixir_crypto_sign_create_raw(data, string.sub(secret_key, #SIGN_SECRET_PREFIX + 1)))
+    end
+    return hmac_raw_sha256(secret_key, data)
+end
+function detached.verify(data, signature, public_key)
+    if type(data) ~= "string" or type(signature) ~= "string" or type(public_key) ~= "string" then
+        return false
+    end
+    if starts_with(public_key, SIGN_PUBLIC_PREFIX) then
+        local ok, result = pcall(__elixir_crypto_sign_verify_raw, data, signature,
+            string.sub(public_key, #SIGN_PUBLIC_PREFIX + 1))
+        return ok and result == true
+    end
+    return constant_time_equal(hmac_raw_sha256(public_key, data), signature)
+end
+function sign.create(data, secret_key)
+    assert(type(data) == "string" and type(secret_key) == "string",
+        "sign.create expects data and a secret key")
+    local signature = detached.create(data, secret_key)
+    return encode_length(#signature) .. signature .. data
+end
+function sign.open(data, public_key)
+    assert(type(data) == "string" and type(public_key) == "string",
+        "sign.open expects signed data and a public key")
+    if #data < 2 then error("sign.open failed: signed data is invalid", 2) end
+    local signature_length = decode_length(data)
+    if signature_length == 0 or #data < 2 + signature_length then
+        error("sign.open failed: signed data is invalid", 2)
+    end
+    local signature = string.sub(data, 3, 2 + signature_length)
+    local message = string.sub(data, 3 + signature_length)
+    if not detached.verify(message, signature, public_key) then
+        error("sign.open failed: signature verification failed", 2)
+    end
+    return message
+end
+sign.detached = detached
+v3crypt.sign = sign
+
+local syn_table = rawget(getgenv(), "syn")
+if type(syn_table) == "table" then
+    syn_table.crypt = v3crypt
+    syn_table.crypto = v3crypt
+end
+rawset(getgenv(), "__elixir_v3_crypt", v3crypt)
 
 -- @wrapper debug.WRAPPER
 local builtin = debug
@@ -7737,12 +8208,13 @@ if type(trampoline_shared) ~= "table" then
     trampoline_shared = {}
     rawset(getgenv(), "__elixir_trampoline_shared", trampoline_shared)
 end
+local raw_coroutine_running = coroutine.running
 if type(trampoline_shared.threads) ~= "table" then
     trampoline_shared.threads = setmetatable({}, { __mode = "k" })
 end
 if type(trampoline_shared.active_for_thread) ~= "function" then
     trampoline_shared.active_for_thread = function()
-        local thread = coroutine.running()
+        local thread = raw_coroutine_running()
         if thread ~= nil then return rawget(trampoline_shared.threads, thread) end
         return rawget(trampoline_shared, "active")
     end
@@ -7831,29 +8303,32 @@ local function fake_entry_info(entry, options)
     for index = 1, #options do
         local code = string.byte(options, index)
         if code == 110 then
-            if type(entry.name) == "string" then
+            if target ~= nil then
+                results[#results + 1] = base_name or ""
+            elseif type(entry.name) == "string" then
                 results[#results + 1] = entry.name
             else
-                results[#results + 1] = base_name or ""
+                results[#results + 1] = ""
             end
         elseif code == 108 then
             results[#results + 1] = type(entry.currentline) == "number" and entry.currentline or -1
         elseif code == 102 then
             results[#results + 1] = target
         elseif code == 115 then
-            if type(entry.source) == "string" then
+            if target ~= nil then
+                results[#results + 1] = base_source or "[C]"
+            elseif type(entry.source) == "string" then
                 results[#results + 1] = entry.source
             else
-                results[#results + 1] = base_source or "[C]"
+                results[#results + 1] = "[C]"
             end
         elseif code == 97 then
-            local arity = type(entry.numparams) == "number" and entry.numparams
-                or base_arity or 0
-            local variadic
-            if type(entry.is_vararg) == "boolean" then
-                variadic = entry.is_vararg
+            local arity, variadic
+            if target ~= nil then
+                arity, variadic = base_arity or 0, base_variadic == true
             else
-                variadic = base_variadic == true
+                arity = type(entry.numparams) == "number" and entry.numparams or 0
+                variadic = type(entry.is_vararg) == "boolean" and entry.is_vararg or false
             end
             results[#results + 1] = arity
             results[#results + 1] = variadic
@@ -7865,16 +8340,24 @@ local function getinfo_from_fake_entry(entry)
     local target = type(entry.func) == "function" and entry.func or nil
     local base_source, base_line, base_name
     if target ~= nil then base_source, base_line, base_name = builtin_info(target, "sln") end
-    local source = type(entry.source) == "string" and entry.source or base_source or "[C]"
-    local name = type(entry.name) == "string" and entry.name or base_name or ""
+    local source
+    local name
+    if target ~= nil then
+        source = base_source or "[C]"
+        name = base_name or ""
+    else
+        source = type(entry.source) == "string" and entry.source or "[C]"
+        name = type(entry.name) == "string" and entry.name or ""
+    end
     local currentline = type(entry.currentline) == "number" and entry.currentline or -1
     local arity, variadic = 0, false
     if target ~= nil then
         arity, variadic = builtin_info(target, "a")
         arity, variadic = arity or 0, variadic == true
+    else
+        arity = type(entry.numparams) == "number" and entry.numparams or 0
+        variadic = type(entry.is_vararg) == "boolean" and entry.is_vararg or false
     end
-    if type(entry.numparams) == "number" then arity = entry.numparams end
-    if type(entry.is_vararg) == "boolean" then variadic = entry.is_vararg end
     local defined_line = target ~= nil and builtin_info(target, "l") or -1
     local is_c = target ~= nil and native_iscclosure(target) or false
     return {
@@ -8253,6 +8736,17 @@ local function getfenv_impl(first)
     end
     if level > MAX_DEBUG_LEVEL then
         raise_argument_error("invalid argument #1 to 'getfenv' (invalid level)")
+    end
+    if active ~= nil and level >= 2 and builtin_info(3, "f") == active.target then
+        local entry = active.callstack[level - 1]
+        if type(entry) == "table" then
+            if type(entry.env) == "table" then return entry.env end
+            if type(entry.func) == "function" then
+                if native_iscclosure(entry.func) then return native_getfenv(0) end
+                local env_ok, environment = pcall(native_getfenv, entry.func)
+                if env_ok and type(environment) == "table" then return environment end
+            end
+        end
     end
     local target = builtin_info(level + 2, "f")
     if target == nil then
@@ -9754,17 +10248,19 @@ local raw_checkcaller = checkcaller
 local raw_getcallingscript = getcallingscript
 local raw_getscriptfromthread = getscriptfromthread
 local raw_gettenv = gettenv
+local raw_get_thread_identity_thread = rawget(getgenv(), "__synapse_getthreadidentity_thread_raw")
 local trampoline_shared = rawget(getgenv(), "__elixir_trampoline_shared")
 if type(trampoline_shared) ~= "table" then
     trampoline_shared = {}
     rawset(getgenv(), "__elixir_trampoline_shared", trampoline_shared)
 end
+local raw_coroutine_running = coroutine.running
 if type(trampoline_shared.threads) ~= "table" then
     trampoline_shared.threads = setmetatable({}, { __mode = "k" })
 end
 if type(trampoline_shared.active_for_thread) ~= "function" then
     trampoline_shared.active_for_thread = function()
-        local thread = coroutine.running()
+        local thread = raw_coroutine_running()
         if thread ~= nil then return rawget(trampoline_shared.threads, thread) end
         return rawget(trampoline_shared, "active")
     end
@@ -9818,6 +10314,13 @@ function trampolinecall(target, callstack, options, ...)
             local ok, environment = pcall(raw_gettenv, thread_option)
             if ok and type(environment) == "table" then environment_option = environment end
         end
+        if identity_option == nil and type(raw_get_thread_identity_thread) == "function" then
+            local ok, identity = pcall(raw_get_thread_identity_thread, thread_option)
+            if ok and type(identity) == "number" and identity == math.floor(identity)
+                and identity >= 2 and identity <= 8 then
+                identity_option = identity
+            end
+        end
     end
     if script_option ~= nil then
         assert(typeof(script_option) == "Instance", "trampolinecall script must be an Instance")
@@ -9847,7 +10350,7 @@ function trampolinecall(target, callstack, options, ...)
         local changed, reason = raw_setthreadidentity(identity_option)
         assert(changed ~= false, reason or "trampolinecall identity is out of range")
     end
-    local thread = coroutine.running()
+    local thread = raw_coroutine_running()
     local function current_slot()
         if thread ~= nil then return trampoline_shared.threads[thread] end
         return trampoline_shared.active
@@ -9865,6 +10368,7 @@ function trampolinecall(target, callstack, options, ...)
         callstack = callstack,
         identity = identity_option,
         fake_thread = thread_option,
+        owner_thread = thread,
         script = script_option,
         env = environment_option,
         line = line_option,
@@ -9880,6 +10384,31 @@ function trampolinecall(target, callstack, options, ...)
     return false, results[2]
 end
 trampoline_call = trampolinecall
+function gettenv(thread)
+    local active = current_trampoline_active()
+    if active ~= nil and active.env ~= nil then
+        local current = raw_coroutine_running()
+        if thread == nil or rawequal(thread, active.owner_thread) or rawequal(thread, current)
+            or (active.fake_thread ~= nil and rawequal(thread, active.fake_thread)) then
+            return active.env
+        end
+    end
+    return raw_gettenv(thread)
+end
+do
+    local function running()
+        local active = current_trampoline_active()
+        if active ~= nil and active.fake_thread ~= nil then return active.fake_thread end
+        return raw_coroutine_running()
+    end
+    local installed = pcall(function() coroutine.running = running end)
+    if not installed or coroutine.running ~= running then
+        local proxy = {}
+        for key, value in pairs(coroutine) do proxy[key] = value end
+        proxy.running = running
+        rawset(getgenv(), "coroutine", proxy)
+    end
+end
 
 local native_runonthread = runonthread
 if type(native_runonthread) == "function" then
@@ -10399,6 +10928,9 @@ do
     syn.run_secure_lua = run_secure_function
     syn.trampoline_call = invoke_trampoline
     syn.trampolinecall = invoke_trampoline
+    syn.run_on_actor = function(...) return runonactor(...) end
+    syn.create_comm_channel = function(...) return createcommchannel(...) end
+    syn.get_comm_channel = function(...) return getcommchannel(...) end
     rawset(getgenv(), "syn", syn)
 end
 

@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -13,7 +14,7 @@ namespace Synapse_X
 {
     internal static class UpdateManager
     {
-        internal const string CurrentVersion = "v0.2.1";
+        internal const string CurrentVersion = "v0.2.2";
         private const string ReleasesApiUrl = "https://api.github.com/repos/dissering/Synapse-X86_64/releases/latest";
         private static int checking;
 
@@ -68,18 +69,36 @@ namespace Synapse_X
                             "Synapse X Update", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         return;
                     }
+                    string expectedSha256 = AssetSha256(exeAsset);
+                    if (expectedSha256 == null)
+                    {
+                        MessageBox.Show(owner,
+                            "The latest release does not include a valid SHA-256 digest for the executable, so the update was refused." +
+                            (string.IsNullOrWhiteSpace(releaseUrl) ? "" : "\n\n" + releaseUrl),
+                            "Synapse X Update", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
 
                     string workingDirectory = Path.Combine(Path.GetTempPath(), "SynapseXUpdate-" + Guid.NewGuid().ToString("N"));
                     string payloadDirectory = Path.Combine(workingDirectory, "payload");
+                    string downloadedPath = Path.Combine(payloadDirectory, "Synapse X.exe");
                     Directory.CreateDirectory(payloadDirectory);
                     try
                     {
-                        await DownloadAssetAsync(client, exeAsset, Path.Combine(payloadDirectory, "Synapse X.exe")).ConfigureAwait(true);
+                        await DownloadAssetAsync(client, exeAsset, downloadedPath).ConfigureAwait(true);
                     }
                     catch (Exception error)
                     {
                         try { Directory.Delete(workingDirectory, true); } catch { }
                         MessageBox.Show(owner, "Could not download the update: " + error.Message,
+                            "Synapse X Update", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        return;
+                    }
+                    if (!VerifySha256(downloadedPath, expectedSha256))
+                    {
+                        try { Directory.Delete(workingDirectory, true); } catch { }
+                        MessageBox.Show(owner,
+                            "The downloaded update failed SHA-256 verification and was discarded.",
                             "Synapse X Update", MessageBoxButtons.OK, MessageBoxIcon.Error);
                         return;
                     }
@@ -116,6 +135,7 @@ namespace Synapse_X
                     startInfo.ArgumentList.Add(Process.GetCurrentProcess().Id.ToString());
                     startInfo.ArgumentList.Add(targetPath);
                     startInfo.ArgumentList.Add(payloadDirectory);
+                    startInfo.ArgumentList.Add(expectedSha256);
                     try
                     {
                         Process.Start(startInfo);
@@ -156,6 +176,35 @@ namespace Synapse_X
                 }
             }
             return null;
+        }
+
+        private static string AssetSha256(JObject asset)
+        {
+            string digest = (string)asset?["digest"];
+            if (string.IsNullOrWhiteSpace(digest)) return null;
+            digest = digest.Trim();
+            if (digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+            {
+                digest = digest.Substring("sha256:".Length);
+            }
+            if (digest.Length != 64) return null;
+            foreach (char character in digest)
+            {
+                if (!Uri.IsHexDigit(character)) return null;
+            }
+            return digest.ToLowerInvariant();
+        }
+
+        private static bool VerifySha256(string path, string expectedSha256)
+        {
+            byte[] actual;
+            using (var sha = SHA256.Create())
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.SequentialScan))
+            {
+                actual = sha.ComputeHash(stream);
+            }
+            byte[] expected = Convert.FromHexString(expectedSha256);
+            return actual.Length == expected.Length && CryptographicOperations.FixedTimeEquals(actual, expected);
         }
 
         private static async Task DownloadAssetAsync(HttpClient client, JObject asset, string destination)
@@ -205,14 +254,31 @@ namespace Synapse_X
         private const string UpdateScript = @"param(
     [int]$TargetPid,
     [string]$TargetPath,
-    [string]$PayloadPath
+    [string]$PayloadPath,
+    [string]$ExpectedSha256
 )
 $ErrorActionPreference = 'SilentlyContinue'
 Wait-Process -Id $TargetPid -Timeout 30 -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 500
 $newExe = Join-Path $PayloadPath 'Synapse X.exe'
-if (Test-Path -LiteralPath $newExe) {
-    Copy-Item -LiteralPath $newExe -Destination $TargetPath -Force
+if (-not (Test-Path -LiteralPath $newExe)) {
+    Remove-Item -LiteralPath $PayloadPath -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+    exit 1
+}
+$expected = $ExpectedSha256.Trim().ToLowerInvariant()
+$actual = (Get-FileHash -LiteralPath $newExe -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actual -ne $expected) {
+    Remove-Item -LiteralPath $PayloadPath -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+    exit 1
+}
+Copy-Item -LiteralPath $newExe -Destination $TargetPath -Force
+$copied = (Get-FileHash -LiteralPath $TargetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($copied -ne $expected) {
+    Remove-Item -LiteralPath $PayloadPath -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+    exit 1
 }
 if (Test-Path -LiteralPath $TargetPath) {
     Start-Process -FilePath $TargetPath

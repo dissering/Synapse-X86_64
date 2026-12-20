@@ -286,6 +286,7 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
         }
         if stage == 5 {
         native::fflag::register()?;
+        native::fflag::apply_performance_defaults();
         run_chunk(runtime_wrapper_bytecode("fflag.WRAPPER")?, "elixir_fflag_wrappers")?;
         native::network_owner::register()?;
         native::function_hash::register()?;
@@ -521,6 +522,18 @@ pub fn bootstrap() {
     if !communication::pipe::start() {
         logging::trace::error("control pipe did not start");
     }
+    let _ = std::thread::Builder::new().name("synapse-env-prewarm".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let started = std::time::Instant::now();
+            match prewarm_environment_bytecode() {
+                Ok(()) => logging::trace::info(&format!(
+                    "background environment prewarm completed in {} ms",
+                    started.elapsed().as_millis())),
+                Err(reason) => logging::trace::warn(&format!(
+                    "background environment prewarm failed: {reason}")),
+            }
+        });
 }
 
 unsafe extern "system" fn bootstrap_thread(_parameter: *mut c_void) -> Dword {

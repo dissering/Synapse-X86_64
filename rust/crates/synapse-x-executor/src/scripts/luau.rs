@@ -104,6 +104,7 @@ fn compile_with_options(source: &str, optimization_level: i32, debug_level: i32)
     let mut options = CompileOptions::zeroed();
     options.optimization_level = optimization_level;
     options.debug_level = debug_level;
+    options.type_info_level = 1;
 
     let mut size: usize = 0;
     let pointer = unsafe { luau_compile(source.as_ptr(), source.len(), &mut options, &mut size) };

@@ -1,14 +1,15 @@
                                                        
 
 use std::arch::asm;
-use std::ffi::{c_char, CString};
+use std::ffi::{c_char, c_void, CString};
 use std::io::Read;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
-use sha3::{Digest, Sha3_224, Sha3_256, Sha3_512};
+use sha2::{Sha224, Sha256};
+use sha3::{Digest, Sha3_224, Sha3_256, Sha3_384, Sha3_512};
 
 use guest;
-use guest::layout::{LS_BASE, LS_TOP, TAG_NUMBER, TAG_STRING, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
+use guest::layout::{LS_BASE, LS_TOP, TAG_NIL, TAG_NUMBER, TAG_STRING, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
 use guest::memory::{read_ptr, read_u32, read_window, write_ptr, write_raw};
 
 const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
@@ -18,6 +19,13 @@ const LUA_GLOBALSINDEX: i32 = -10002;
 const MAX_INPUT: usize = 4 * 1024 * 1024;
 const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
 const BCRYPT_BLOCK_PADDING: u32 = 1;
+const BCRYPT_PAD_PKCS1: u32 = 2;
+const MAX_RSA_BLOB: usize = 64 * 1024;
+const RSA_KEY_BITS: u32 = 2048;
+const MAX_RSA_DATA: usize = 1024;
+const MAX_PBKDF2_ITERATIONS: u32 = 2_000_000;
+const MAX_PBKDF2_OUTPUT: usize = 1024;
+const MAX_HASH_KEY: usize = 64;
 
 
 #[link(name = "bcrypt")]
@@ -33,8 +41,14 @@ unsafe extern "system" {
     fn BCryptDestroyHash(hash: usize) -> i32;
     fn BCryptGenerateSymmetricKey(algorithm: usize, out: *mut usize, object: *mut u8, object_len: u32, secret: *const u8, secret_len: u32, flags: u32) -> i32;
     fn BCryptDestroyKey(key: usize) -> i32;
-    fn BCryptEncrypt(key: usize, input: *const u8, length: u32, padding_info: usize, iv: *mut u8, iv_len: u32, output: *mut u8, output_len: u32, result: *mut u32, flags: u32) -> i32;
-    fn BCryptDecrypt(key: usize, input: *const u8, length: u32, padding_info: usize, iv: *mut u8, iv_len: u32, output: *mut u8, output_len: u32, result: *mut u32, flags: u32) -> i32;
+    fn BCryptEncrypt(key: usize, input: *const u8, length: u32, padding_info: *const c_void, iv: *mut u8, iv_len: u32, output: *mut u8, output_len: u32, result: *mut u32, flags: u32) -> i32;
+    fn BCryptDecrypt(key: usize, input: *const u8, length: u32, padding_info: *const c_void, iv: *mut u8, iv_len: u32, output: *mut u8, output_len: u32, result: *mut u32, flags: u32) -> i32;
+    fn BCryptGenerateKeyPair(algorithm: usize, key: *mut usize, length: u32, flags: u32) -> i32;
+    fn BCryptFinalizeKeyPair(key: usize, flags: u32) -> i32;
+    fn BCryptExportKey(key: usize, export_key: usize, blob_type: *const u16, output: *mut u8, output_len: u32, written: *mut u32, flags: u32) -> i32;
+    fn BCryptImportKeyPair(algorithm: usize, import_key: usize, blob_type: *const u16, out: *mut usize, input: *const u8, input_len: u32, flags: u32) -> i32;
+    fn BCryptSignHash(key: usize, padding_info: *const c_void, input: *const u8, input_len: u32, output: *mut u8, output_len: u32, written: *mut u32, flags: u32) -> i32;
+    fn BCryptVerifySignature(key: usize, padding_info: *const c_void, hash: *const u8, hash_len: u32, signature: *const u8, signature_len: u32, flags: u32) -> i32;
 }
 
 fn wide(value: &str) -> Vec<u16> { value.encode_utf16().chain(std::iter::once(0)).collect() }
@@ -66,17 +80,32 @@ fn random_bytes(size: usize) -> Result<Vec<u8>, String> {
     Ok(output)
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
+}
+
 pub(crate) fn hash_bytes(data: &[u8], name: &str) -> Result<String, String> {
-    let sha3 = match name.to_ascii_lowercase().as_str() {
+    let normalized = name.to_ascii_lowercase().replace('_', "-");
+    let rust_hash = match normalized.as_str() {
+        "sha224" => Some(Sha224::digest(data).to_vec()),
         "sha3-224" => Some(Sha3_224::digest(data).to_vec()),
         "sha3-256" => Some(Sha3_256::digest(data).to_vec()),
+        "sha3-384" => Some(Sha3_384::digest(data).to_vec()),
         "sha3-512" => Some(Sha3_512::digest(data).to_vec()),
+        "blake2b" | "blake2b-512" => Some(blake2b(data, &[], 64)?),
+        "blake2b-256" => Some(blake2b(data, &[], 32)?),
+        "blake2s" | "blake2s-256" => Some(blake2s(data, &[], 32)?),
         _ => None,
     };
-    if let Some(bytes) = sha3 {
-        return Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect());
+    if let Some(bytes) = rust_hash {
+        return Ok(hex_encode(&bytes));
     }
-    let canonical = match name.to_ascii_lowercase().as_str() {
+    let canonical = match normalized.as_str() {
         "sha1" => "SHA1", "sha256" => "SHA256", "sha384" => "SHA384",
         "sha512" => "SHA512", "md5" => "MD5",
         _ => return Err("unsupported hash algorithm".into()),
@@ -111,9 +140,9 @@ fn aes_cbc(input: &[u8], key: &[u8], iv: &[u8], encrypt: bool) -> Result<Vec<u8>
         let mut needed = 0u32;
         let call = |output: *mut u8, output_len: u32, written: &mut u32, iv: &mut Vec<u8>| unsafe {
             if encrypt {
-                BCryptEncrypt(handle, input.as_ptr(), input.len() as u32, 0, iv.as_mut_ptr(), iv.len() as u32, output, output_len, written, BCRYPT_BLOCK_PADDING)
+                BCryptEncrypt(handle, input.as_ptr(), input.len() as u32, null(), iv.as_mut_ptr(), iv.len() as u32, output, output_len, written, BCRYPT_BLOCK_PADDING)
             } else {
-                BCryptDecrypt(handle, input.as_ptr(), input.len() as u32, 0, iv.as_mut_ptr(), iv.len() as u32, output, output_len, written, BCRYPT_BLOCK_PADDING)
+                BCryptDecrypt(handle, input.as_ptr(), input.len() as u32, null(), iv.as_mut_ptr(), iv.len() as u32, output, output_len, written, BCRYPT_BLOCK_PADDING)
             }
         };
         ok(call(null_mut(), 0, &mut needed, &mut iv_copy))?;
@@ -234,6 +263,311 @@ fn aes_ctr(input: &[u8], key: &[u8], iv: &[u8]) -> Result<Vec<u8>, String> {
     Ok(output)
 }
 
+const BLAKE2B_IV: [u64; 8] = [
+    0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+    0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+];
+const BLAKE2S_IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+const BLAKE_SIGMA: [[usize; 16]; 12] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+];
+
+fn blake2b_compress(h: &mut [u64; 8], block: &[u8; 128], count: u64, last: bool) {
+    let mut m = [0u64; 16];
+    for (index, word) in m.iter_mut().enumerate() {
+        *word = u64::from_le_bytes(block[index * 8..index * 8 + 8].try_into().unwrap());
+    }
+    let mut v = [0u64; 16];
+    v[..8].copy_from_slice(h);
+    v[8..].copy_from_slice(&BLAKE2B_IV);
+    v[12] ^= count;
+    if last { v[14] = !v[14]; }
+    for round in 0..12 {
+        let sigma = &BLAKE_SIGMA[round];
+        let mix = |v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64| {
+            v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+            v[d] = (v[d] ^ v[a]).rotate_right(32);
+            v[c] = v[c].wrapping_add(v[d]);
+            v[b] = (v[b] ^ v[c]).rotate_right(24);
+            v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+            v[d] = (v[d] ^ v[a]).rotate_right(16);
+            v[c] = v[c].wrapping_add(v[d]);
+            v[b] = (v[b] ^ v[c]).rotate_right(63);
+        };
+        mix(&mut v, 0, 4, 8, 12, m[sigma[0]], m[sigma[1]]);
+        mix(&mut v, 1, 5, 9, 13, m[sigma[2]], m[sigma[3]]);
+        mix(&mut v, 2, 6, 10, 14, m[sigma[4]], m[sigma[5]]);
+        mix(&mut v, 3, 7, 11, 15, m[sigma[6]], m[sigma[7]]);
+        mix(&mut v, 0, 5, 10, 15, m[sigma[8]], m[sigma[9]]);
+        mix(&mut v, 1, 6, 11, 12, m[sigma[10]], m[sigma[11]]);
+        mix(&mut v, 2, 7, 8, 13, m[sigma[12]], m[sigma[13]]);
+        mix(&mut v, 3, 4, 9, 14, m[sigma[14]], m[sigma[15]]);
+    }
+    for index in 0..8 { h[index] ^= v[index] ^ v[index + 8]; }
+}
+
+pub(crate) fn blake2b(data: &[u8], key: &[u8], outlen: usize) -> Result<Vec<u8>, String> {
+    if outlen == 0 || outlen > 64 || key.len() > MAX_HASH_KEY || data.len() > MAX_INPUT {
+        return Err("invalid Blake2b parameters".into());
+    }
+    let mut h = BLAKE2B_IV;
+    h[0] ^= 0x0101_0000 ^ ((key.len() as u64) << 8) ^ (outlen as u64);
+    let mut count: u64 = 0;
+    let mut buffer = [0u8; 128];
+    let mut buffered = 0usize;
+    if !key.is_empty() {
+        buffer[..key.len()].copy_from_slice(key);
+        count = 128;
+        let last = data.is_empty();
+        blake2b_compress(&mut h, &buffer, count, last);
+        buffer = [0u8; 128];
+        if last {
+            return Ok(h.iter().flat_map(|word| word.to_le_bytes()).take(outlen).collect());
+        }
+    }
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let take = (128 - buffered).min(data.len() - offset);
+        buffer[buffered..buffered + take].copy_from_slice(&data[offset..offset + take]);
+        buffered += take;
+        offset += take;
+        if buffered == 128 && offset < data.len() {
+            count = count.wrapping_add(128);
+            blake2b_compress(&mut h, &buffer, count, false);
+            buffer = [0u8; 128];
+            buffered = 0;
+        }
+    }
+    count = count.wrapping_add(buffered as u64);
+    blake2b_compress(&mut h, &buffer, count, true);
+    Ok(h.iter().flat_map(|word| word.to_le_bytes()).take(outlen).collect())
+}
+
+fn blake2s_compress(h: &mut [u32; 8], block: &[u8; 64], count: u64, last: bool) {
+    let mut m = [0u32; 16];
+    for (index, word) in m.iter_mut().enumerate() {
+        *word = u32::from_le_bytes(block[index * 4..index * 4 + 4].try_into().unwrap());
+    }
+    let mut v = [0u32; 16];
+    v[..8].copy_from_slice(h);
+    v[8..].copy_from_slice(&BLAKE2S_IV);
+    v[12] ^= count as u32;
+    v[13] ^= (count >> 32) as u32;
+    if last { v[14] = !v[14]; }
+    for round in 0..10 {
+        let sigma = &BLAKE_SIGMA[round];
+        let mix = |v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32| {
+            v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+            v[d] = (v[d] ^ v[a]).rotate_right(16);
+            v[c] = v[c].wrapping_add(v[d]);
+            v[b] = (v[b] ^ v[c]).rotate_right(12);
+            v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+            v[d] = (v[d] ^ v[a]).rotate_right(8);
+            v[c] = v[c].wrapping_add(v[d]);
+            v[b] = (v[b] ^ v[c]).rotate_right(7);
+        };
+        mix(&mut v, 0, 4, 8, 12, m[sigma[0]], m[sigma[1]]);
+        mix(&mut v, 1, 5, 9, 13, m[sigma[2]], m[sigma[3]]);
+        mix(&mut v, 2, 6, 10, 14, m[sigma[4]], m[sigma[5]]);
+        mix(&mut v, 3, 7, 11, 15, m[sigma[6]], m[sigma[7]]);
+        mix(&mut v, 0, 5, 10, 15, m[sigma[8]], m[sigma[9]]);
+        mix(&mut v, 1, 6, 11, 12, m[sigma[10]], m[sigma[11]]);
+        mix(&mut v, 2, 7, 8, 13, m[sigma[12]], m[sigma[13]]);
+        mix(&mut v, 3, 4, 9, 14, m[sigma[14]], m[sigma[15]]);
+    }
+    for index in 0..8 { h[index] ^= v[index] ^ v[index + 8]; }
+}
+
+pub(crate) fn blake2s(data: &[u8], key: &[u8], outlen: usize) -> Result<Vec<u8>, String> {
+    if outlen == 0 || outlen > 32 || key.len() > 32 || data.len() > MAX_INPUT {
+        return Err("invalid Blake2s parameters".into());
+    }
+    let mut h = BLAKE2S_IV;
+    h[0] ^= 0x0101_0000 ^ ((key.len() as u32) << 8) ^ (outlen as u32);
+    let mut count: u64 = 0;
+    let mut buffer = [0u8; 64];
+    let mut buffered = 0usize;
+    if !key.is_empty() {
+        buffer[..key.len()].copy_from_slice(key);
+        count = 64;
+        let last = data.is_empty();
+        blake2s_compress(&mut h, &buffer, count, last);
+        buffer = [0u8; 64];
+        if last {
+            return Ok(h.iter().flat_map(|word| word.to_le_bytes()).take(outlen).collect());
+        }
+    }
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let take = (64 - buffered).min(data.len() - offset);
+        buffer[buffered..buffered + take].copy_from_slice(&data[offset..offset + take]);
+        buffered += take;
+        offset += take;
+        if buffered == 64 && offset < data.len() {
+            count = count.wrapping_add(64);
+            blake2s_compress(&mut h, &buffer, count, false);
+            buffer = [0u8; 64];
+            buffered = 0;
+        }
+    }
+    count = count.wrapping_add(buffered as u64);
+    blake2s_compress(&mut h, &buffer, count, true);
+    Ok(h.iter().flat_map(|word| word.to_le_bytes()).take(outlen).collect())
+}
+
+fn hmac_sha256_pads(ipad: &[u8; 64], opad: &[u8; 64], data: &[u8]) -> [u8; 32] {
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner);
+    let output = outer.finalize();
+    let mut bytes = [0u8; 32];
+    bytes.copy_from_slice(&output);
+    bytes
+}
+
+fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, length: usize) -> Result<Vec<u8>, String> {
+    if iterations == 0 || iterations > MAX_PBKDF2_ITERATIONS
+        || length == 0 || length > MAX_PBKDF2_OUTPUT
+        || password.len() > MAX_INPUT || salt.len() > MAX_INPUT {
+        return Err("invalid PBKDF2 parameters".into());
+    }
+    let mut key_block = [0u8; 64];
+    if password.len() > 64 {
+        let digest = Sha256::digest(password);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..password.len()].copy_from_slice(password);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for index in 0..64 {
+        ipad[index] ^= key_block[index];
+        opad[index] ^= key_block[index];
+    }
+    let mut output = Vec::with_capacity(length);
+    let mut block_index = 1u32;
+    let mut message = Vec::with_capacity(salt.len() + 4);
+    while output.len() < length {
+        message.clear();
+        message.extend_from_slice(salt);
+        message.extend_from_slice(&block_index.to_be_bytes());
+        let mut u = hmac_sha256_pads(&ipad, &opad, &message);
+        let mut accumulator = u;
+        for _ in 1..iterations {
+            u = hmac_sha256_pads(&ipad, &opad, &u);
+            for index in 0..32 { accumulator[index] ^= u[index]; }
+        }
+        let take = (length - output.len()).min(32);
+        output.extend_from_slice(&accumulator[..take]);
+        block_index = block_index.checked_add(1).ok_or("PBKDF2 output is too large")?;
+    }
+    Ok(output)
+}
+
+struct CngKey(usize);
+impl Drop for CngKey { fn drop(&mut self) { unsafe { BCryptDestroyKey(self.0); } } }
+
+fn rsa_keygen() -> Result<(Vec<u8>, Vec<u8>), String> {
+    let algorithm = Algorithm::open("RSA")?;
+    let mut raw = 0usize;
+    ok(unsafe { BCryptGenerateKeyPair(algorithm.0, &mut raw, RSA_KEY_BITS, 0) })?;
+    let key = CngKey(raw);
+    ok(unsafe { BCryptFinalizeKeyPair(key.0, 0) })?;
+    let export = |blob_type: &str| -> Result<Vec<u8>, String> {
+        let kind = wide(blob_type);
+        let mut size = 0u32;
+        ok(unsafe { BCryptExportKey(key.0, 0, kind.as_ptr(), null_mut(), 0, &mut size, 0) })?;
+        if size == 0 || size as usize > MAX_RSA_BLOB { return Err("RSA key blob is too large".into()); }
+        let mut blob = vec![0u8; size as usize];
+        ok(unsafe { BCryptExportKey(key.0, 0, kind.as_ptr(), blob.as_mut_ptr(), size, &mut size, 0) })?;
+        blob.truncate(size as usize);
+        Ok(blob)
+    };
+    Ok((export("RSAPUBLICBLOB")?, export("RSAPRIVATEBLOB")?))
+}
+
+fn rsa_import(algorithm: &Algorithm, blob: &[u8], private: bool) -> Result<CngKey, String> {
+    if blob.is_empty() || blob.len() > MAX_RSA_BLOB { return Err("invalid RSA key blob".into()); }
+    let kind = wide(if private { "RSAPRIVATEBLOB" } else { "RSAPUBLICBLOB" });
+    let mut raw = 0usize;
+    ok(unsafe { BCryptImportKeyPair(algorithm.0, 0, kind.as_ptr(), &mut raw,
+        blob.as_ptr(), blob.len() as u32, 0) })?;
+    Ok(CngKey(raw))
+}
+
+fn rsa_encrypt(public_blob: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.is_empty() || data.len() > MAX_RSA_DATA { return Err("invalid RSA plaintext length".into()); }
+    let algorithm = Algorithm::open("RSA")?;
+    let key = rsa_import(&algorithm, public_blob, false)?;
+    let mut output = vec![0u8; MAX_RSA_DATA];
+    let mut written = 0u32;
+    ok(unsafe { BCryptEncrypt(key.0, data.as_ptr(), data.len() as u32, null(),
+        null_mut(), 0, output.as_mut_ptr(), output.len() as u32, &mut written, BCRYPT_PAD_PKCS1) })?;
+    output.truncate(written as usize);
+    Ok(output)
+}
+
+fn rsa_decrypt(private_blob: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.is_empty() || data.len() > MAX_RSA_DATA { return Err("invalid RSA ciphertext length".into()); }
+    let algorithm = Algorithm::open("RSA")?;
+    let key = rsa_import(&algorithm, private_blob, true)?;
+    let mut output = vec![0u8; MAX_RSA_DATA];
+    let mut written = 0u32;
+    ok(unsafe { BCryptDecrypt(key.0, data.as_ptr(), data.len() as u32, null(),
+        null_mut(), 0, output.as_mut_ptr(), output.len() as u32, &mut written, BCRYPT_PAD_PKCS1) })?;
+    output.truncate(written as usize);
+    Ok(output)
+}
+
+#[repr(C)]
+struct Pkcs1PaddingInfo { algorithm: *const u16 }
+
+fn rsa_sign(private_blob: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    let algorithm = Algorithm::open("RSA")?;
+    let key = rsa_import(&algorithm, private_blob, true)?;
+    let digest = Sha256::digest(data);
+    let hash_algorithm = wide("SHA256");
+    let padding = Pkcs1PaddingInfo { algorithm: hash_algorithm.as_ptr() };
+    let mut signature = vec![0u8; MAX_RSA_DATA];
+    let mut written = 0u32;
+    ok(unsafe { BCryptSignHash(key.0, &padding as *const _ as *const c_void,
+        digest.as_ptr(), digest.len() as u32, signature.as_mut_ptr(),
+        signature.len() as u32, &mut written, BCRYPT_PAD_PKCS1) })?;
+    signature.truncate(written as usize);
+    Ok(signature)
+}
+
+fn rsa_verify(public_blob: &[u8], data: &[u8], signature: &[u8]) -> Result<bool, String> {
+    if signature.is_empty() || signature.len() > MAX_RSA_DATA { return Ok(false); }
+    let algorithm = Algorithm::open("RSA")?;
+    let key = rsa_import(&algorithm, public_blob, false)?;
+    let digest = Sha256::digest(data);
+    let hash_algorithm = wide("SHA256");
+    let padding = Pkcs1PaddingInfo { algorithm: hash_algorithm.as_ptr() };
+    let status = unsafe { BCryptVerifySignature(key.0, &padding as *const _ as *const c_void,
+        digest.as_ptr(), digest.len() as u32, signature.as_ptr(),
+        signature.len() as u32, BCRYPT_PAD_PKCS1) };
+    Ok(status == 0)
+}
+
 struct FsRestore(usize);
 impl FsRestore {
     fn new() -> Self {
@@ -343,6 +677,119 @@ fn level_arg(lua_state: usize) -> Result<i32, String> {
     }
     Ok(value.trunc() as i32)
 }
+fn optional_string_arg(lua_state: usize, index: usize) -> Result<Option<Vec<u8>>, String> {
+    match argument(lua_state, index) {
+        None => Ok(None),
+        Some((_, TAG_NIL)) => Ok(None),
+        Some((_, TAG_STRING)) => string_arg(lua_state, index).map(Some)
+            .ok_or_else(|| "string argument is unreadable".to_string()),
+        _ => Err("expected a string argument".into()),
+    }
+}
+
+fn push_bool(lua_state: usize, value: bool) -> i32 {
+    let Some(top) = read_ptr(lua_state + LS_TOP).filter(|&p| p != 0) else { return 0; };
+    let mut cell = [0u8; TVALUE_STRIDE];
+    cell[..8].copy_from_slice(&u64::from(value).to_le_bytes());
+    cell[12..].copy_from_slice(&1u32.to_le_bytes());
+    if write_raw(top, &cell) && write_ptr(lua_state + LS_TOP, top + TVALUE_STRIDE) { 1 } else { 0 }
+}
+
+fn result_bool(lua_state: usize, result: Result<bool, String>) -> i32 {
+    match result {
+        Ok(value) => push_bool(lua_state, value),
+        Err(message) => {
+            if !push_nil(lua_state) { return 0; }
+            if push_string(lua_state, message.as_bytes()) == 1 { 2 } else { 1 }
+        }
+    }
+}
+
+fn blake_callback(lua_state: usize, wide: bool) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| {
+        let data = string_arg(lua_state, 1).ok_or("expected data string")?;
+        let key = optional_string_arg(lua_state, 2)?.unwrap_or_default();
+        let outlen = match argument(lua_state, 3) {
+            None | Some((_, TAG_NIL)) => 32usize,
+            Some((_, TAG_NUMBER)) => number_arg(lua_state, 3)
+                .filter(|&value| value >= 1 && value <= if wide { 64 } else { 32 })
+                .ok_or("invalid hash output length")?,
+            _ => return Err("hash output length must be a number".into()),
+        };
+        if key.len() > if wide { 64 } else { 32 } {
+            return Err("hash key is too long".into());
+        }
+        if wide { blake2b(&data, &key, outlen) } else { blake2s(&data, &key, outlen) }
+    })();
+    fs.restore();
+    result_string(lua_state, result)
+}
+unsafe extern "sysv64" fn blake2b_callback(lua_state: usize) -> i32 { blake_callback(lua_state, true) }
+unsafe extern "sysv64" fn blake2s_callback(lua_state: usize) -> i32 { blake_callback(lua_state, false) }
+
+unsafe extern "sysv64" fn pbkdf2_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| {
+        let password = string_arg(lua_state, 1).ok_or("expected password string")?;
+        let salt = string_arg(lua_state, 2).ok_or("expected salt string")?;
+        let iterations = number_arg(lua_state, 3).ok_or("expected iteration count")?;
+        let iterations = u32::try_from(iterations).map_err(|_| "iteration count is too large")?;
+        let length = number_arg(lua_state, 4).ok_or("expected output length")?;
+        pbkdf2_hmac_sha256(&password, &salt, iterations, length)
+    })();
+    fs.restore();
+    result_string(lua_state, result)
+}
+
+unsafe extern "sysv64" fn rsa_keygen_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = rsa_keygen();
+    fs.restore();
+    match result {
+        Ok((public, private)) => {
+            if push_string(lua_state, &public) == 0 { return 0; }
+            if push_string(lua_state, &private) == 0 { return 1; }
+            2
+        }
+        Err(message) => {
+            if !push_nil(lua_state) { return 0; }
+            if push_string(lua_state, message.as_bytes()) == 1 { 2 } else { 1 }
+        }
+    }
+}
+
+fn pair_bytes_callback(lua_state: usize, operation: fn(&[u8], &[u8]) -> Result<Vec<u8>, String>) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| {
+        let first = string_arg(lua_state, 1).ok_or("expected first string argument")?;
+        let second = string_arg(lua_state, 2).ok_or("expected second string argument")?;
+        operation(&first, &second)
+    })();
+    fs.restore();
+    result_string(lua_state, result)
+}
+unsafe extern "sysv64" fn rsa_encrypt_callback(lua_state: usize) -> i32 {
+    pair_bytes_callback(lua_state, rsa_encrypt)
+}
+unsafe extern "sysv64" fn rsa_decrypt_callback(lua_state: usize) -> i32 {
+    pair_bytes_callback(lua_state, rsa_decrypt)
+}
+unsafe extern "sysv64" fn rsa_sign_callback(lua_state: usize) -> i32 {
+    pair_bytes_callback(lua_state, |data, private| rsa_sign(private, data))
+}
+unsafe extern "sysv64" fn rsa_verify_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| {
+        let data = string_arg(lua_state, 1).ok_or("expected data string")?;
+        let signature = string_arg(lua_state, 2).ok_or("expected signature string")?;
+        let public = string_arg(lua_state, 3).ok_or("expected public key string")?;
+        rsa_verify(&public, &data, &signature)
+    })();
+    fs.restore();
+    result_bool(lua_state, result)
+}
+
 unsafe extern "sysv64" fn zstd_compress_callback(lua_state: usize) -> i32 {
     let fs = FsRestore::new();
     let result: Result<Vec<u8>, String> = (|| {
@@ -387,6 +834,15 @@ pub fn register() -> Result<(), String> {
         ("__elixir_aes_ctr", aes_ctr_callback),
         ("__elixir_zstd_compress_raw", zstd_compress_callback),
         ("__elixir_zstd_decompress_raw", zstd_decompress_callback),
+        ("__elixir_blake2b_raw", blake2b_callback),
+        ("__elixir_blake2s_raw", blake2s_callback),
+        ("__elixir_crypto_pbkdf2_raw", pbkdf2_callback),
+        ("__elixir_crypto_seal_keygen_raw", rsa_keygen_callback),
+        ("__elixir_crypto_seal_encrypt_raw", rsa_encrypt_callback),
+        ("__elixir_crypto_seal_decrypt_raw", rsa_decrypt_callback),
+        ("__elixir_crypto_sign_keygen_raw", rsa_keygen_callback),
+        ("__elixir_crypto_sign_create_raw", rsa_sign_callback),
+        ("__elixir_crypto_sign_verify_raw", rsa_verify_callback),
     ];
     guest::exec::with_guest_fs(|| unsafe {
         let push: unsafe extern "sysv64" fn(usize, Callback, *const c_char, i32, usize) =
@@ -487,3 +943,44 @@ pub fn register() -> Result<(), String> {
                                                                              
      
  
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blake2_known_vectors() {
+        assert_eq!(hex_encode(&blake2b(b"", b"", 64).unwrap()),
+            "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce");
+        assert_eq!(hex_encode(&blake2b(b"", b"", 32).unwrap()),
+            "0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8");
+        assert_eq!(hex_encode(&blake2b(b"abc", b"secret", 32).unwrap()),
+            "e23c35713e7249f369b7c6f60291c0af9d6ac0231d80f46e13b1313fe7f4a4d5");
+        assert_eq!(hex_encode(&blake2s(b"", b"", 32).unwrap()),
+            "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9");
+        assert_eq!(hex_encode(&blake2s(b"abc", b"", 32).unwrap()),
+            "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982");
+        assert_eq!(hex_encode(&blake2s(b"abc", b"secret", 32).unwrap()),
+            "d7d0d1441d31d042d6c1ef68ce5162e56f3b2a208de82b727b7c30c709b7bff2");
+    }
+
+    #[test]
+    fn pbkdf2_known_vectors() {
+        assert_eq!(hex_encode(&pbkdf2_hmac_sha256(b"password", b"salt", 1000, 32).unwrap()),
+            "632c2812e46d4604102ba7618e9d6d7d2f8128f6266b4a03264d2a0460b7dcb3");
+        assert_eq!(hex_encode(&pbkdf2_hmac_sha256(b"password", b"salt", 1000, 64).unwrap()),
+            "632c2812e46d4604102ba7618e9d6d7d2f8128f6266b4a03264d2a0460b7dcb388b3b1131f741bcbeb02541c8c2e97bd8bed62ab6425542e45512b7312f440eb");
+    }
+
+    #[test]
+    fn rsa_seal_and_sign_roundtrip() {
+        let (public, private) = rsa_keygen().expect("rsa keygen");
+        assert!(public.len() > 128 && private.len() > 256);
+        let ciphertext = rsa_encrypt(&public, b"session-key-32-bytes").expect("rsa encrypt");
+        assert_eq!(rsa_decrypt(&private, &ciphertext).expect("rsa decrypt"), b"session-key-32-bytes");
+        let signature = rsa_sign(&private, b"signed payload").expect("rsa sign");
+        assert!(rsa_verify(&public, b"signed payload", &signature).expect("rsa verify"));
+        assert!(!rsa_verify(&public, b"tampered payload", &signature).expect("rsa verify tamper"));
+        assert!(rsa_encrypt(&public, b"").is_err());
+    }
+}

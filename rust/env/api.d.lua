@@ -193,6 +193,7 @@ declare syn: {
     is_cached: (obj: Instance) -> boolean,
     write_clipboard: (content: string) -> (),
     queue_on_teleport: (code: string) -> (),
+    clear_teleport_queue: () -> (),
     protect_gui: (gui: Instance) -> (),
     unprotect_gui: (gui: Instance) -> (),
     is_beta: () -> boolean,
@@ -203,5 +204,9 @@ declare syn: {
     create_secure_function: (code: string) -> string,
     run_secure_function: (code: string) -> (),
     secrun: (code: string) -> (),
+    run_secure_lua: (code: string) -> (),
     trampoline_call: (target: (...any) -> ...any, callstack: { TrampolineFrame }, options: TrampolineOptions, ...any) -> (boolean, ...any),
+    run_on_actor: (actor: Instance, source: string, ...any) -> (boolean, any),
+    create_comm_channel: () -> (number, BindableEvent),
+    get_comm_channel: (id: number) -> BindableEvent?,
 }

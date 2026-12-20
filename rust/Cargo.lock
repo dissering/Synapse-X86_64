@@ -1211,6 +1211,7 @@ dependencies = [
  "mimalloc",
  "pcre2",
  "sha1",
+ "sha2",
  "sha3",
  "synapse-decompiler",
  "synapse-x-native-core",

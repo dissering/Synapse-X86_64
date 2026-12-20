@@ -215,6 +215,21 @@ unsafe extern "sysv64" fn set_raw(lua_state: usize) -> i32 {
     push_value(lua_state, u64::from(success), TAG_BOOLEAN)
 }
 
+pub fn apply_performance_defaults() {
+    const FLAGS: &[(&str, &str)] = &[
+        ("FFlagDebugDisableCodegen", "false"),
+        ("FFlagLuauCodegen", "true"),
+        ("FFlagLuauCodegenUseFeedback", "true"),
+        ("FFlagLuauCodegenAutoPromote", "true"),
+        ("FFlagLuauJitInliner", "true"),
+    ];
+    for &(name, value) in FLAGS {
+        if !write_flag(name, value) {
+            crate::logging::trace::warn(&format!("performance FastFlag could not be applied: {name}={value}"));
+        }
+    }
+}
+
 pub fn register() -> Result<(), String> {
     let snapshot = guest::exec::ready_snapshot()?;
     if !plausible_ptr(snapshot.image_base) || !plausible_ptr(snapshot.lua_state) {

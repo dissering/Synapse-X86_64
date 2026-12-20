@@ -416,27 +416,27 @@ fn prepare_environment_on_vm() -> Result<(), String> {
         .unwrap_or_else(|p| p.into_inner()) == Some(generation) {
         return Ok(());
     }
-    for stage in 1..=crate::ENVIRONMENT_STAGE_COUNT {
-        let (ok, message) = crate::scheduler::submit(move || {
-            let result = guest_exec::with_persistent_capability_probe(true,
-                || crate::ensure_environment_stage(stage));
-            match result {
-                Ok(_) => {
-                    if stage == crate::ENVIRONMENT_STAGE_COUNT {
-                        let generation = guest_exec::session_generation();
-                        if generation == 0 {
-                            return (false, "guest session changed during initialization".into());
-                        }
-                        *PERSISTENT_ENV_GENERATION.lock().unwrap_or_else(|p| p.into_inner()) =
-                            Some(generation);
-                    }
-                    (true, String::new())
-                }
-                Err(reason) => (false, reason),
+    let (ok, message) = crate::scheduler::submit(move || {
+        let result = guest_exec::with_persistent_capability_probe(true, || -> Result<(), String> {
+            for stage in 1..=crate::ENVIRONMENT_STAGE_COUNT {
+                crate::ensure_environment_stage(stage)?;
             }
-        })?;
-        if !ok { return Err(message); }
-    }
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                let generation = guest_exec::session_generation();
+                if generation == 0 {
+                    return (false, "guest session changed during initialization".into());
+                }
+                *PERSISTENT_ENV_GENERATION.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(generation);
+                (true, String::new())
+            }
+            Err(reason) => (false, reason),
+        }
+    })?;
+    if !ok { return Err(message); }
     Ok(())
 }
 
