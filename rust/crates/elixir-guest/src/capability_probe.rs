@@ -30,7 +30,9 @@ const IDENTITY8_LOW_BITS: u64 = 0x2000_0000_0000_003f;
 const TLS_CONTEXT_DEFAULT_MASK: u64 = 0x803f_ffff_ffff_ff00;
 
 fn initial_identity_two_tls_mask(mask: u64) -> bool {
-    mask == TLS_CONTEXT_DEFAULT_MASK || mask == NORMAL_GAME_MASK
+    // A freshly registered engine TLS context can still be zeroed before the
+    // first TLS_CONTEXT_FROM_L call; the setter fills it from the Lua state.
+    mask == 0 || mask == TLS_CONTEXT_DEFAULT_MASK || mask == NORMAL_GAME_MASK
 }
 const MAX_PAGES: usize = 8192;
 // Luau lmem.cpp gives oversized GCOs a dedicated header + one object page.
@@ -923,7 +925,7 @@ impl IdentitySetScope {
             if prior_identity != 2 || !initial_identity_two_tls_mask(observed) {
                 return Err(format!(
                     "engine TLS identity-2 context has unexpected mask {observed:#018x} \
-                     (expected {NORMAL_GAME_MASK:#018x} or {TLS_CONTEXT_DEFAULT_MASK:#018x})"
+                     (expected 0x0000000000000000, {NORMAL_GAME_MASK:#018x}, or {TLS_CONTEXT_DEFAULT_MASK:#018x})"
                 ));
             }
         }
