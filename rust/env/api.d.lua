@@ -92,6 +92,7 @@ declare function clonefunction(callback: (...any) -> ...any): (...any) -> ...any
 declare function newcclosure(callback: (...any) -> ...any): (...any) -> ...any
 declare function hookfunction(target: (...any) -> ...any, replacement: (...any) -> ...any): (...any) -> ...any
 declare function restorefunction(target: (...any) -> ...any): ()
+declare function isfunctionhooked(target: (...any) -> ...any): boolean
 declare function hookmetamethod(object: any, method: string, replacement: (...any) -> ...any): (...any) -> ...any
 declare function getrawmetatable(object: any): { [any]: any }
 declare function setrawmetatable(object: any, metatable: { [any]: any }?): any

@@ -8,7 +8,7 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use guest::layout::{LS_BASE, LS_TOP, TAG_NUMBER, TAG_STRING, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
+use guest::layout::{LS_BASE, LS_TOP, TAG_BOOLEAN, TAG_NUMBER, TAG_STRING, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
 use guest::memory::{read_ptr, read_u32, read_window, write_ptr, write_raw};
 
 const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
@@ -19,6 +19,7 @@ const SECURE: u32 = 0x0080_0000;
 const UPGRADE_TO_WEB_SOCKET: u32 = 114;
 const HTTP_QUERY_STATUS_CODE: u32 = 19;
 const HTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+const BINARY_MESSAGE: u32 = 0;
 const UTF8_MESSAGE: u32 = 2;
 const MAX_MESSAGE: usize = 1024 * 1024;
 const MAX_EVENTS: usize = 64;
@@ -212,6 +213,11 @@ fn id_arg(lua_state: usize) -> Option<u64> {
     if !number.is_finite() || number < 1.0 || number > (1u64 << 52) as f64 || number.fract() != 0.0 { return None; }
     Some(number as u64)
 }
+fn bool_arg(lua_state: usize, index: usize) -> bool {
+    let Some(slot) = slot(lua_state, index) else { return false; };
+    if read_u32(slot + 12) != Some(TAG_BOOLEAN) { return false; }
+    read_ptr(slot).unwrap_or(0) != 0
+}
 fn push_number(lua_state: usize, number: f64) -> i32 {
     let Some(top) = read_ptr(lua_state + LS_TOP) else { return 0; };
     let mut cell = [0u8; TVALUE_STRIDE];
@@ -249,14 +255,18 @@ unsafe extern "sysv64" fn send_callback(lua_state: usize) -> i32 {
     let result: Result<(), String> = (|| {
         let id = id_arg(lua_state).ok_or("invalid WebSocket handle")?;
         let message = string_arg(lua_state, 2, MAX_MESSAGE).ok_or("Send expects a string up to 1 MiB")?;
-        std::str::from_utf8(&message).map_err(|_| "Send expects UTF-8 text")?;
+        let is_binary = bool_arg(lua_state, 3);
+        if !is_binary {
+            std::str::from_utf8(&message).map_err(|_| "Send expects UTF-8 text")?;
+        }
         let socket = get_socket(id).ok_or("WebSocket is closed")?;
         let _send = socket.send_lock.lock().unwrap_or_else(|p| p.into_inner());
         if socket.close_requested.load(Ordering::Acquire)
             || socket.state.lock().unwrap_or_else(|p| p.into_inner()).closed {
             return Err("WebSocket is closed".into());
         }
-        let status = unsafe { WinHttpWebSocketSend(socket.websocket.0, UTF8_MESSAGE, message.as_ptr().cast(), message.len() as u32) };
+        let kind = if is_binary { BINARY_MESSAGE } else { UTF8_MESSAGE };
+        let status = unsafe { WinHttpWebSocketSend(socket.websocket.0, kind, message.as_ptr().cast(), message.len() as u32) };
         if status == 0 { Ok(()) } else { Err(format!("WebSocket send failed: {status}")) }
     })();
     fs.restore();

@@ -5,6 +5,8 @@ use std::arch::asm;
 use std::ffi::c_char;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use xxhash_rust::xxh32::xxh32;
+
 use guest::layout::{LS_BASE, LS_BASE_CI, LS_CALL_INFO, LS_STACK, LS_STACK_LAST, LS_TOP, TAG_BOOLEAN, TAG_FUNCTION, TAG_NIL, TAG_NUMBER, TVALUE_STRIDE};
 use guest::memory::{plausible_ptr, read_ptr, read_raw, read_u8, read_u32, write_ptr, write_raw};
 
@@ -183,6 +185,13 @@ fn push_number(lua_state: usize, value: usize) -> i32 {
     push_value(lua_state, &cell)
 }
 
+fn push_signed_number(lua_state: usize, value: i64) -> i32 {
+    let mut cell = [0u8; TVALUE_STRIDE];
+    cell[..8].copy_from_slice(&(value as f64).to_bits().to_le_bytes());
+    cell[12..].copy_from_slice(&TAG_NUMBER.to_le_bytes());
+    push_value(lua_state, &cell)
+}
+
 fn push_nil(lua_state: usize) -> i32 {
     let mut cell = [0u8; TVALUE_STRIDE];
     cell[12..].copy_from_slice(&TAG_NIL.to_le_bytes());
@@ -327,7 +336,11 @@ unsafe extern "sysv64" fn setconstant(lua_state: usize) -> i32 {
             if index <= count {
                 if let Some(array) = read_ptr(proto + PROTO_CONSTANTS).filter(|&ptr| plausible_ptr(ptr)) {
                     if let Some(address) = array.checked_add((index - 1) * TVALUE_STRIDE) {
-                        if write_raw(address, &value) { gc_barrier(lua_state, proto, &value); }
+                        let new_tag = u32::from_le_bytes(value[12..16].try_into().unwrap());
+                        let old_tag = read_u32(address + 12).unwrap_or(u32::MAX);
+                        if new_tag == old_tag && write_raw(address, &value) {
+                            gc_barrier(lua_state, proto, &value);
+                        }
                     }
                 }
             }
@@ -340,6 +353,32 @@ unsafe extern "sysv64" fn numprotos(lua_state: usize) -> i32 {
     let _fs = FsRestore::new();
     let count = proto(lua_state).and_then(|(_, proto)| proto_count(proto, PROTO_SIZEP)).unwrap_or(0);
     push_number(lua_state, count)
+}
+
+unsafe extern "sysv64" fn codehash(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let Some((_, proto)) = proto(lua_state) else { return push_nil(lua_state); };
+    let Some(count) = proto_count(proto, PROTO_SIZECODE) else { return push_nil(lua_state); };
+    if count == 0 || count > MAX_DISASM_CODE_WORDS { return push_nil(lua_state); }
+    let Some(code) = read_ptr(proto + PROTO_CODE).filter(|&p| plausible_ptr(p)) else {
+        return push_nil(lua_state);
+    };
+    let Some(bytes) = count.checked_mul(4) else { return push_nil(lua_state); };
+    let mut buffer = vec![0u8; bytes];
+    if !read_raw(code, &mut buffer) { return push_nil(lua_state); }
+    if let Some(constants_count) = proto_count(proto, PROTO_SIZEK) {
+        if constants_count > 0 {
+            let take = constants_count.min(4096);
+            if let Some(pointer) = read_ptr(proto + PROTO_CONSTANTS).filter(|&p| plausible_ptr(p)) {
+                let constant_bytes = take.saturating_mul(TVALUE_STRIDE);
+                let old_len = buffer.len();
+                buffer.resize(old_len + constant_bytes, 0);
+                let _ = read_raw(pointer, &mut buffer[old_len..]);
+            }
+        }
+    }
+    let hash = xxh32(&buffer, 0) as i32;
+    push_signed_number(lua_state, i64::from(hash))
 }
 
 unsafe extern "sysv64" fn getproto(lua_state: usize) -> i32 {
@@ -794,6 +833,7 @@ pub fn register() -> Result<(), String> {
             (c"__elixir_debug_numprotos", numprotos as unsafe extern "sysv64" fn(usize) -> i32),
             (c"__elixir_debug_getproto", getproto as unsafe extern "sysv64" fn(usize) -> i32),
             (c"__elixir_debug_getactiveprotos", getactiveprotos as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__elixir_debug_codehash_raw", codehash as unsafe extern "sysv64" fn(usize) -> i32),
             (c"__elixir_debug_equalproto", equalproto as unsafe extern "sysv64" fn(usize) -> i32),
             (c"__elixir_disassemble_raw", disassemble_raw as unsafe extern "sysv64" fn(usize) -> i32),
         ] {

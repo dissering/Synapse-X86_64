@@ -434,9 +434,19 @@ fn load_compiled(lua_state: usize, bytecode: &[u8], chunk: &str,
     outcome
 }
 
+fn display_chunk(chunk: &str) -> String {
+    // Luau's '=' chunk-name prefix marks a literal source name; the VM strips
+    // it when reporting debug.info and errors, matching Lua's loadstring.
+    if let Some(stripped) = chunk.strip_prefix('=') {
+        if !stripped.is_empty() { return stripped.to_string(); }
+    }
+    chunk.to_string()
+}
+
 fn format_compile_error(chunk: &str, error: String) -> String {
+    let chunk = display_chunk(chunk);
     let error = error.trim_start_matches('\0').to_string();
-    if error.contains(chunk) { return error; }
+    if error.contains(&chunk) { return error; }
     if error.starts_with(':') { return format!("{chunk}{error}"); }
     format!("{chunk}: {error}")
 }
@@ -716,7 +726,7 @@ unsafe extern "sysv64" fn compile_start(lua_state: usize) -> i32 {
         },
     };
     let source_len = source.len();
-    let chunk = chunk_arg(lua_state);
+    let chunk = display_chunk(&chunk_arg(lua_state));
     {
         let mut jobs = compile_jobs().lock().unwrap_or_else(|p| p.into_inner());
         let Some(job) = jobs.entries.get_mut(&id) else {
@@ -976,7 +986,7 @@ unsafe extern "sysv64" fn compile_poll(lua_state: usize) -> i32 {
 unsafe extern "sysv64" fn loadstring(lua_state: usize) -> i32 {
     let fs_base = GuestFsRestore::new();
     let source = bytes_arg(lua_state, 1);
-    let chunk = chunk_arg(lua_state);
+    let chunk = display_chunk(&chunk_arg(lua_state));
     fs_base.restore();
     match source {
         Some(source) => load_source(lua_state, &source, &chunk, "raw_loadstring"),

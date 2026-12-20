@@ -39,7 +39,7 @@ const PARALLEL_OWNER_STATE: usize = 0xf8;
 const PARALLEL_STATE_ACTIVE: usize = 0x525;
 const LUA_GLOBALSINDEX: i32 = -10002;
 const MAX_SOURCE: usize = 256 * 1024;
-const MAX_WRAPPED_SOURCE: usize = MAX_SOURCE + 2048;
+const MAX_WRAPPED_SOURCE: usize = MAX_SOURCE + 8192;
 const MAX_ARGUMENTS: usize = 64;
 const MAX_STRING_ARGUMENT: usize = 1024 * 1024;
 const MAX_CORE_GUI_CHILDREN: usize = 4096;
@@ -288,8 +288,8 @@ fn identity_arg(state: usize) -> Result<u32, String> {
     let mut raw = [0u8; 8];
     if !read_raw(slot, &mut raw) { return Err("identity argument is unreadable".into()); }
     let value = f64::from_le_bytes(raw);
-    if !value.is_finite() || value.fract() != 0.0 || !(2.0..=8.0).contains(&value) {
-        return Err("identity must be an integer from 2 to 8".into());
+    if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value > 8.0 || value == 1.0 {
+        return Err("identity must be 0 or an integer from 2 to 8".into());
     }
     Ok(value as u32)
 }

@@ -390,7 +390,10 @@ pub(crate) fn new(lua_state: usize, function_slot: usize,
 pub(crate) fn step(&mut self, max_protos: usize) -> Result<bool, String> {
     for _ in 0..max_protos {
         let Some(proto) = self.pending.pop() else { return Ok(true); };
-        if !self.seen.insert(proto) { return Err("loaded Proto graph has a cycle".into()); }
+        // Optimized Luau can share an identical child Proto between parents or
+        // sibling slots. A repeated node is a DAG edge, not a cycle; the seen
+        // set still guarantees bounded traversal and single tagging.
+        if !self.seen.insert(proto) { continue; }
         let mut head = [0u8; PROTO_SIZECODE + 4];
         if self.seen.len() > MAX_PROTOS || !read_raw(proto, &mut head)
             || head[1] != 14
@@ -895,8 +898,11 @@ impl IdentitySetScope {
     }
 
     pub(crate) fn set(&mut self, lua_state: usize, identity: u32) -> Result<(), String> {
-        if lua_state != self.lua_state || !(2..=8).contains(&identity) {
-            return Err("identity setter requires the active executor thread and identity 2..8".into());
+        let Some(target_mask) = identity_mask(identity) else {
+            return Err("identity must be 0 or an integer from 2 to 8".into());
+        };
+        if lua_state != self.lua_state {
+            return Err("identity setter requires the active executor thread".into());
         }
         self.verify_build()?;
         if read_ptr(lua_state + LS_EXTRA_SPACE) != Some(self.extra) {
@@ -906,8 +912,7 @@ impl IdentitySetScope {
             .ok_or("guest identity is unreadable")?;
         let prior_mask = read_u64(self.extra + EXTRA_CAPABILITIES)
             .ok_or("guest capability mask is unreadable")?;
-        if !(2..=8).contains(&prior_identity)
-            || prior_mask != (NORMAL_GAME_MASK | IDENTITY_BITS[(prior_identity - 2) as usize]) {
+        if identity_mask(prior_identity) != Some(prior_mask) {
             return Err("active guest identity context is inconsistent".into());
         }
         let (context, previous_tls) = self.current_tls()?;
@@ -922,9 +927,8 @@ impl IdentitySetScope {
                 ));
             }
         }
-        let target_mask = NORMAL_GAME_MASK | IDENTITY_BITS[(identity - 2) as usize];
-                                                                              
-                                                                        
+                                                                                 
+                                                                                 
         if self.original_tls.is_none() {
             self.original_tls = Some((context, previous_tls));
         }
@@ -948,7 +952,8 @@ impl IdentitySetScope {
             if !called { return Err("engine TLS identity setter faulted".into()); }
             let resulting_tls_mask = read_u64(context + 0x28);
             let tls_mask_matches = resulting_tls_mask == Some(target_mask)
-                || (identity == 2 && resulting_tls_mask == Some(TLS_CONTEXT_DEFAULT_MASK));
+                || ((identity == 0 || identity == 2)
+                    && resulting_tls_mask == Some(TLS_CONTEXT_DEFAULT_MASK));
             if usize::from_le_bytes(engine_save[..8].try_into().unwrap()) != context
                 || engine_save[8..0x18] != previous_tls[..0x10]
                 || engine_save[0x18..0x20] != previous_tls[0x10..0x18]
@@ -987,10 +992,18 @@ impl Drop for IdentitySetScope {
     fn drop(&mut self) { let _ = self.restore(); }
 }
 
-pub(crate) fn set_current_identity(lua_state: usize, image_base: usize, identity: u32) -> Result<(), String> {
-    if !(2..=8).contains(&identity) {
-        return Err("identity must be an integer from 2 to 8".into());
+fn identity_mask(identity: u32) -> Option<u64> {
+    if identity == 0 { return Some(NORMAL_GAME_MASK); }
+    if (2..=8).contains(&identity) {
+        return Some(NORMAL_GAME_MASK | IDENTITY_BITS[(identity - 2) as usize]);
     }
+    None
+}
+
+pub(crate) fn set_current_identity(lua_state: usize, image_base: usize, identity: u32) -> Result<(), String> {
+    let Some(target_mask) = identity_mask(identity) else {
+        return Err("identity must be 0 or an integer from 2 to 8".into());
+    };
     let extra = read_ptr(lua_state + LS_EXTRA_SPACE).filter(|&p| plausible_ptr(p))
         .ok_or("guest extra space is unreadable")?;
     let scope = IdentitySetScope {
@@ -999,13 +1012,11 @@ pub(crate) fn set_current_identity(lua_state: usize, image_base: usize, identity
     scope.verify_build()?;
     let prior_identity = read_u32(extra + EXTRA_IDENTITY).ok_or("guest identity is unreadable")?;
     let prior_mask = read_u64(extra + EXTRA_CAPABILITIES).ok_or("guest capability mask is unreadable")?;
-    if !(2..=8).contains(&prior_identity)
-        || prior_mask != (NORMAL_GAME_MASK | IDENTITY_BITS[(prior_identity - 2) as usize]) {
+    if identity_mask(prior_identity) != Some(prior_mask) {
         return Err("active guest identity context is inconsistent".into());
     }
     let (context, previous_tls) = scope.current_tls()?;
     let _observed = u64::from_le_bytes(previous_tls[0x28..0x30].try_into().unwrap());
-    let target_mask = NORMAL_GAME_MASK | IDENTITY_BITS[(identity - 2) as usize];
     let result = (|| -> Result<(), String> {
         if !write_u32(extra + EXTRA_IDENTITY, identity)
             || !write_u64(extra + EXTRA_CAPABILITIES, target_mask)
@@ -1025,7 +1036,8 @@ pub(crate) fn set_current_identity(lua_state: usize, image_base: usize, identity
         if !called { return Err("engine TLS identity setter faulted".into()); }
         let resulting_tls_mask = read_u64(context + 0x28);
         let tls_mask_matches = resulting_tls_mask == Some(target_mask)
-            || (identity == 2 && resulting_tls_mask == Some(TLS_CONTEXT_DEFAULT_MASK));
+            || ((identity == 0 || identity == 2)
+                && resulting_tls_mask == Some(TLS_CONTEXT_DEFAULT_MASK));
         if usize::from_le_bytes(engine_save[..8].try_into().unwrap()) != context
             || engine_save[8..0x18] != previous_tls[..0x10]
             || engine_save[0x18..0x20] != previous_tls[0x10..0x18]

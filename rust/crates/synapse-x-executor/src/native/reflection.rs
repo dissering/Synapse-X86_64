@@ -52,6 +52,18 @@ fn push_bool(lua_state: usize, value: bool) -> i32 {
     if write_raw(top, &cell) && write_ptr(lua_state + LS_TOP, top + TVALUE_STRIDE) { 1 } else { 0 }
 }
 
+unsafe extern "sysv64" fn property_info(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let status = args(lua_state).and_then(|(instance, name)| {
+        let guest = Guest::new();
+        reflection::is_scriptable(&guest, instance, &name).map(|scriptable| (true, scriptable))
+    });
+    let (exists, scriptable) = status.unwrap_or((false, false));
+    if push_bool(lua_state, exists) == 0 { return 0; }
+    if push_bool(lua_state, scriptable) == 0 { return 0; }
+    2
+}
+
 unsafe extern "sysv64" fn isscriptable(lua_state: usize) -> i32 {
     let _fs = FsRestore::new();
     let value = args(lua_state)
@@ -129,6 +141,8 @@ pub fn register() -> Result<(), String> {
             push(snapshot.lua_state, setscriptable, name.as_ptr(), 0, 0);
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());
         }
+        push(snapshot.lua_state, property_info, c"__synapse_property_info_raw".as_ptr(), 0, 0);
+        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__synapse_property_info_raw".as_ptr());
         push(snapshot.lua_state, property_names_raw, c"__elixir_property_names".as_ptr(), 0, 0);
         set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__elixir_property_names".as_ptr());
         push(snapshot.lua_state, instance_identity_raw, c"__elixir_instance_identity_raw".as_ptr(), 0, 0);

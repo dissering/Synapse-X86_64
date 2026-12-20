@@ -63,27 +63,8 @@ fn callback_ref(lua_state: usize) -> Option<u32> {
     let mut class_name = String::new();
     let instance_adjust = if guest.class_name(instance, &mut class_name)
         && class_name == "DataModel" && property == "OnClose" { 0x1f0 } else { 0 };
-    let mut class = read_ptr(instance + 0x18).filter(|&p| plausible_ptr(p))?;
-    for _ in 0..64 {
-        if class == 0 || !plausible_ptr(class) { break; }
-        let data = read_ptr(class + 0x160).filter(|&p| plausible_ptr(p));
-        if let Some(data) = data {
-            let declared = read_ptr(class + 0x168).unwrap_or(0).clamp(1, 32);
-            for index in 0..declared {
-                let Some(descriptor) = read_ptr(data + index * 8).filter(|&p| plausible_ptr(p)) else { break; };
-                if read_ptr(descriptor + 0x30) != Some(class) { continue; }
-                let mut name = String::new();
-                if read_ptr(descriptor + 8).is_some_and(|p| guest.read_std_string(p, &mut name))
-                    && name == property {
-                    if let Some(reference) = extract_reference(lua_state, instance, descriptor, instance_adjust) {
-                        return Some(reference);
-                    }
-                }
-            }
-        }
-        class = read_ptr(class + 0x1b8).unwrap_or(0);
-    }
-    None
+    let descriptor = guest::reflection::member_descriptor(&guest, instance, &property)?;
+    extract_reference(lua_state, instance, descriptor, instance_adjust)
 }
 
 unsafe extern "sysv64" fn getcallback_ref(lua_state: usize) -> i32 {

@@ -198,6 +198,8 @@ rawset(genv, "__elixir_environment_loaded", nil)
                                                                               
 local EXECUTOR_NAME = "Synapse X"
 local EXECUTOR_VERSION = "2.1.3b"
+rawset(genv, "executorVers", EXECUTOR_VERSION)
+rawset(genv, "executorVersion", EXECUTOR_VERSION)
 
 publish("identifyexecutor", function()
     return EXECUTOR_NAME, EXECUTOR_VERSION
@@ -638,32 +640,29 @@ local MODULE_SCAN_BATCH = 32
 
 publish("getscripts", function(include_core)
     local scripts = {}
-    local server_scripts = {}
     local core_gui = not include_core and game:GetService("CoreGui") or nil
     local core_packages = not include_core and game:GetService("CorePackages") or nil
     local descendants = game:GetDescendants()
     local instances_ok, all_instances = pcall(getinstances)
     if instances_ok and type(all_instances) == "table" then descendants = all_instances end
     local cooperate = new_scan_budget(#descendants)
-                                                                          
-                                                                            
-                                                   
+    local client_context = Enum.RunContext.Client
     for _, instance in ipairs(descendants) do
         local class = instance.ClassName
         if class == "LocalScript" or class == "ModuleScript" or class == "Script" then
             if not ((core_gui and instance:IsDescendantOf(core_gui))
                 or (core_packages and instance:IsDescendantOf(core_packages))) then
                 if class == "Script" then
-                    server_scripts[#server_scripts + 1] = instance
+                    local ok, context = pcall(function() return instance.RunContext end)
+                    if ok and context == client_context then
+                        scripts[#scripts + 1] = instance
+                    end
                 else
                     scripts[#scripts + 1] = instance
                 end
             end
         end
         cooperate()
-    end
-    for _, instance in ipairs(server_scripts) do
-        scripts[#scripts + 1] = instance
     end
     return scripts
 end)
@@ -708,6 +707,12 @@ local function thread_script_environment(thread)
     local owner_environment
     local fallback_environment
     local executor_environment = getfenv()
+    local thread_environment
+    local tenv_provider = rawget(genv, "__elixir_gettenv_raw")
+    if type(tenv_provider) == "function" then
+        local tenv_ok, tenv = pcall(tenv_provider, thread)
+        if tenv_ok and type(tenv) == "table" then thread_environment = tenv end
+    end
     local thread_info = debug.info :: (thread, number, string) -> any
     local MAX_SCRIPT_THREAD_DEPTH = 256
     local level = 0
@@ -737,6 +742,17 @@ local function thread_script_environment(thread)
         level += 1
     end
     if owner_environment == nil then owner_environment = fallback_environment end
+    if owner ~= nil and type(thread_environment) == "table"
+        and not rawequal(thread_environment, genv)
+        and not rawequal(thread_environment, executor_environment) then
+        local renv_ok, renv = pcall(getrenv)
+        if not (renv_ok and rawequal(thread_environment, renv)) then
+            local thread_has_script = script_from_environment(thread_environment) ~= nil
+            if owner_environment == nil or not thread_has_script then
+                owner_environment = thread_environment
+            end
+        end
+    end
     return owner, owner_environment
 end
 
@@ -7479,8 +7495,12 @@ local renderstep_bindings = {}
 function getrendersteppedlist()
     local result = {}
     for _, entry in pairs(renderstep_bindings) do
+        local bound_thread = entry.Thread
+        if type(bound_thread) ~= "thread" then
+            bound_thread = coroutine.create(entry.Function)
+        end
         result[#result + 1] = {Name = entry.Name, Priority = entry.Priority,
-            Function = entry.Function}
+            Function = entry.Function, Thread = bound_thread}
     end
     table.sort(result, function(a, b)
         if a.Priority == b.Priority then return a.Name < b.Name end
@@ -7553,8 +7573,12 @@ original_namecall = install_namecall(function(self, ...)
         if type(name) == "string" then
             if method == "BindToRenderStep" and type(arguments[2]) == "number"
                 and type(arguments[3]) == "function" then
+                local bound_thread = coroutine.running()
+                if type(bound_thread) ~= "thread" then
+                    bound_thread = coroutine.create(arguments[3])
+                end
                 renderstep_bindings[name] = {Name = name, Priority = arguments[2],
-                    Function = arguments[3]}
+                    Function = arguments[3], Thread = bound_thread}
             elseif method == "UnbindFromRenderStep" then
                 renderstep_bindings[name] = nil
             end
@@ -7569,10 +7593,46 @@ end
 -- @section runtime-wrappers
 -- @wrapper callback.WRAPPER
 local callback_ref = __elixir_getcallback_ref
+local tracked_callbacks = setmetatable({}, { __mode = "k" })
+rawset(getgenv(), "__synapse_callback_tracked", tracked_callbacks)
+local callback_property_names = {
+    OnInvoke = true, OnClientInvoke = true, OnServerInvoke = true,
+    OnClientEvent = true, OnServerEvent = true, OnClose = true,
+}
+do
+    local mt_ok, mt = pcall(getrawmetatable, game)
+    if mt_ok and type(mt) == "table" then
+        local previous_newindex = rawget(mt, "__newindex")
+        if type(previous_newindex) == "function" then
+            pcall(rawset, mt, "__newindex", function(self, key, value)
+                local result = previous_newindex(self, key, value)
+                if type(key) == "string" and callback_property_names[key] then
+                    if type(value) == "function" then
+                        local entries = tracked_callbacks[self]
+                        if entries == nil then
+                            entries = {}
+                            tracked_callbacks[self] = entries
+                        end
+                        entries[key] = value
+                    else
+                        local entries = tracked_callbacks[self]
+                        if entries ~= nil then entries[key] = nil end
+                    end
+                end
+                return result
+            end)
+        end
+    end
+end
 local function callback_name_known(instance, property)
     local class = instance.ClassName
     if class == "BindableFunction" then return property == "OnInvoke" end
-    if class == "RemoteFunction" then return property == "OnClientInvoke" end
+    if class == "RemoteFunction" then
+        return property == "OnClientInvoke" or property == "OnServerInvoke"
+    end
+    if class == "RemoteEvent" then
+        return property == "OnClientEvent" or property == "OnServerEvent"
+    end
     if class == "DataModel" then return property == "OnClose" end
     return false
 end
@@ -7581,6 +7641,10 @@ function getcallbackvalue(instance, property)
         "getcallbackvalue expects an Instance and property name")
     if not callback_name_known(instance, property) then
         error("getcallbackvalue: property is not a callback", 2)
+    end
+    local entries = tracked_callbacks[instance]
+    if entries ~= nil and type(entries[property]) == "function" then
+        return entries[property]
     end
     local reference = callback_ref(instance, property)
     if reference == nil then return nil end
@@ -8195,7 +8259,20 @@ for key, value in pairs(builtin) do
     extended[key] = value
 end
 local function_names = setmetatable({}, { __mode = "k" })
+local function_sources = setmetatable({}, { __mode = "k" })
+local function_lines = setmetatable({}, { __mode = "k" })
 local hidden_functions = setmetatable({}, { __mode = "k" })
+local proxy_environment = getgenv()
+local proto_proxies = rawget(proxy_environment, "__synapse_proto_proxies")
+if type(proto_proxies) ~= "table" then
+    proto_proxies = setmetatable({}, { __mode = "k" })
+    rawset(proxy_environment, "__synapse_proto_proxies", proto_proxies)
+end
+local function proto_entry(value)
+    if type(value) ~= "userdata" then return nil end
+    local entry = rawget(proto_proxies, value)
+    return type(entry) == "table" and entry or nil
+end
 local builtin_info = builtin.info
 local builtin_error = error
 local builtin_traceback = builtin.traceback
@@ -8277,15 +8354,19 @@ local function validate_info_options(options, arg_index, supplied)
     end
     return options
 end
-local function remap_info_results(packed, options, name_override)
+local function remap_info_results(packed, options, name_override, source_override, line_override, func_override)
     if packed.n == 0 then return end
     local position = 1
     for index = 1, #options do
         local code = string.byte(options, index)
         if code == 102 and position <= packed.n then
-            packed[position] = resolve_function(packed[position])
+            packed[position] = func_override or resolve_function(packed[position])
         elseif code == 110 and position <= packed.n and name_override ~= nil then
             packed[position] = name_override
+        elseif code == 115 and position <= packed.n and source_override ~= nil then
+            packed[position] = source_override
+        elseif code == 108 and position <= packed.n and line_override ~= nil then
+            packed[position] = line_override
         end
         if code == 97 then position += 2 else position += 1 end
     end
@@ -8404,6 +8485,20 @@ function extended.setinfo(fn, info)
         assert(type(info.name) == "string", "debug.setinfo name must be a string")
         function_names[fn] = info.name
     end
+    if info.source ~= nil then
+        assert(type(info.source) == "string", "debug.setinfo source must be a string")
+        function_sources[fn] = info.source
+    elseif info.short_src ~= nil then
+        assert(type(info.short_src) == "string", "debug.setinfo short_src must be a string")
+        function_sources[fn] = info.short_src
+    end
+    if info.line ~= nil then
+        assert(type(info.line) == "number", "debug.setinfo line must be a number")
+        function_lines[fn] = info.line
+    elseif info.linedefined ~= nil then
+        assert(type(info.linedefined) == "number", "debug.setinfo linedefined must be a number")
+        function_lines[fn] = info.linedefined
+    end
 end
 extended.set_info = extended.setinfo
 setinfo = extended.setinfo
@@ -8426,11 +8521,15 @@ local function info_impl(...)
         if level > MAX_DEBUG_LEVEL then return end
         return remap_info_results(table.pack(builtin_info(first, level, options)), options, nil)
     end
-    if type(first) == "function" then
+    local proxy = proto_entry(first)
+    if type(first) == "function" or proxy ~= nil then
+        local actual = proxy and proxy.source or first
         local options, option_error = validate_info_options(second, 2, argument_count >= 2)
         if options == nil then raise_argument_error(option_error) end
-        local override = function_names[first]
-        return remap_info_results(table.pack(builtin_info(first, options)), options, override)
+        local override = function_names[actual]
+        if proxy ~= nil and type(proxy.name) == "string" then override = proxy.name end
+        return remap_info_results(table.pack(builtin_info(actual, options)), options, override,
+            function_sources[actual], function_lines[actual], proxy and first or nil)
     end
     local level_value = numeric_argument(first)
     if level_value == nil then
@@ -8470,10 +8569,14 @@ local function getinfo_impl(first, second, third)
     local thread = nil
     local target = first
     local arg_base = 0
+    local proxy_func = proto_entry(first) and first or nil
+    if proxy_func ~= nil then target = proto_entry(first).source end
     if type(first) == "thread" then
         thread = first
         target = second
         arg_base = 1
+        proxy_func = proto_entry(second) and second or nil
+        if proxy_func ~= nil then target = proto_entry(second).source end
     end
     local active = current_trampoline_active()
     local active_frame = active ~= nil and thread == nil and builtin_info(3, "f") == active.target
@@ -8536,7 +8639,8 @@ local function getinfo_impl(first, second, third)
     end
     local nparams, isvararg = builtin_info(fn, "a")
     local is_c = native_iscclosure(fn)
-    local defined_line = builtin_info(fn, "l")
+    local defined_line = function_lines[fn] or builtin_info(fn, "l")
+    if function_sources[fn] ~= nil then short_src = function_sources[fn] end
     local current_line = -1
     if is_frame and not is_c then
         current_line = active_or_defined_line or -1
@@ -8550,7 +8654,8 @@ local function getinfo_impl(first, second, third)
             linedefined = active_or_defined_line or -1
         end
     end
-    local info_name = function_names[fn] or frame_name or ""
+    local proxy = proxy_func and proto_entry(proxy_func) or nil
+    local info_name = (proxy and proxy.name) or function_names[fn] or frame_name or ""
     return {
         source = short_src or "",
         short_src = short_src or "",
@@ -8560,7 +8665,7 @@ local function getinfo_impl(first, second, third)
         lastlinedefined = -1,
         name = info_name,
         namewhat = "",
-        func = resolve_function(fn),
+        func = proxy_func or resolve_function(fn),
         nups = __elixir_debug_nups(fn) or 0,
         nparams = nparams or 0,
         numparams = nparams or 0,
@@ -8816,6 +8921,8 @@ local function debug_function(value, operation)
             operation .. ": stack level must be a positive integer")
         value = builtin.info(value + 2, "f")
     end
+    local proxy = proto_entry(value)
+    if proxy ~= nil then value = proxy.source end
     assert(type(value) == "function", operation .. ": expected a Luau function or valid stack level")
     assert(not iscclosure(value), operation .. ": C closures are not supported")
     return value
@@ -8860,6 +8967,10 @@ end
 function extended.setconstant(fn, index, value)
     fn = debug_function(fn, "debug.setconstant")
     debug_index(index, __elixir_debug_numconstants(fn), "debug.setconstant")
+    local current = __elixir_debug_getconstant(fn, index)
+    if type(current) ~= type(value) then
+        error("debug.setconstant: replacement constant type does not match", 2)
+    end
     return __elixir_debug_setconstant(fn, index, value)
 end
 
@@ -9266,24 +9377,46 @@ function getfunctionbytecode(fn)
 end
 
 -- @wrapper hidden.WRAPPER
+local property_info_raw = __synapse_property_info_raw
+local set_scriptable_raw = setscriptable
+local function toggle_property_scriptable(instance, property, enabled)
+    local ok, result = pcall(set_scriptable_raw, instance, property, enabled)
+    return ok and result == true
+end
 function gethiddenproperty(instance, property)
-    local value, second, third, hidden, kind = __synapse_gethiddenproperty_raw(instance, property)
-    if value == nil then error("gethiddenproperty: property or type is unavailable", 2) end
-    if kind == 12 then return Vector3.new(value, second, third), hidden end
-    if kind == 17 then return Color3.new(value, second, third), hidden end
-    return value, second
+    assert(type(property) == "string",
+        "gethiddenproperty expects an Instance and property name")
+    local exists, scriptable = property_info_raw(instance, property)
+    if exists ~= true then
+        error("gethiddenproperty: property or type is unavailable", 2)
+    end
+    local hidden = scriptable ~= true
+    if hidden and not toggle_property_scriptable(instance, property, true) then
+        error("gethiddenproperty: property or type is unavailable", 2)
+    end
+    local ok, value = pcall(function() return instance[property] end)
+    if hidden then pcall(set_scriptable_raw, instance, property, false) end
+    if not ok then
+        error("gethiddenproperty: can't get value (" .. tostring(value) .. ")", 2)
+    end
+    return value, hidden
 end
 function sethiddenproperty(instance, property, value)
-    local valueType = typeof(value)
-    local hidden
-    if valueType == "Vector3" then
-        hidden = __synapse_sethiddenproperty_raw(instance, property, value.X, value.Y, value.Z, 12)
-    elseif valueType == "Color3" then
-        hidden = __synapse_sethiddenproperty_raw(instance, property, value.R, value.G, value.B, 17)
-    else
-        hidden = __synapse_sethiddenproperty_raw(instance, property, value)
+    assert(type(property) == "string",
+        "sethiddenproperty expects an Instance and property name")
+    local exists, scriptable = property_info_raw(instance, property)
+    if exists ~= true then
+        error("sethiddenproperty: property, type, or value is unavailable", 2)
     end
-    if hidden == nil then error("sethiddenproperty: property, type, or value is unavailable", 2) end
+    local hidden = scriptable ~= true
+    if hidden and not toggle_property_scriptable(instance, property, true) then
+        error("sethiddenproperty: property, type, or value is unavailable", 2)
+    end
+    local ok = pcall(function() instance[property] = value end)
+    if hidden then pcall(set_scriptable_raw, instance, property, false) end
+    if not ok then
+        error("sethiddenproperty: property, type, or value is unavailable", 2)
+    end
     return hidden
 end
 
@@ -9321,13 +9454,22 @@ local function hook_debug_table()
     end
     return debug
 end
-local function preserve_function_name(target, name)
-    if type(name) ~= "string" then return end
+local function preserve_function_info(target, name, source, line)
+    local info = {}
+    if type(name) == "string" then info.name = name end
+    if type(source) == "string" then info.source = source end
+    if type(line) == "number" then info.line = line end
+    if next(info) == nil then return end
     local library = hook_debug_table()
     local setinfo_fn = type(library) == "table" and library.setinfo or nil
     if type(setinfo_fn) == "function" then
-        pcall(setinfo_fn, target, { name = name })
+        pcall(setinfo_fn, target, info)
     end
+end
+local function capture_function_info(target)
+    local ok, name, source, line = pcall(debug.info, target, "nsl")
+    if not ok then return nil, nil, nil end
+    return name, source, line
 end
 local function read_function_name(target)
     local library = hook_debug_table()
@@ -9339,12 +9481,9 @@ local function read_function_name(target)
     return nil
 end
 local function install_native(target, replacement, restore_env)
-    local native_original = raw_hook(target, replacement,
+    local _ = restore_env
+    return raw_hook(target, replacement,
         islclosure(target) and lua_dispatcher or nil)
-    if native_original and restore_env ~= nil then
-        pcall(setfenv, target, restore_env)
-    end
-    return native_original
 end
 local function valid_metamethod_call(method, ...)
     local count = select("#", ...)
@@ -9420,7 +9559,8 @@ local function hookfunction_impl(target, replacement, metamethod)
             end
         end
     end
-    local original_name = read_function_name(target)
+    local original_name, original_source, original_line = capture_function_info(target)
+    if original_name == nil then original_name = read_function_name(target) end
     local target_environment
     if state ~= nil then
         target_environment = state.target_environment
@@ -9461,7 +9601,7 @@ local function hookfunction_impl(target, replacement, metamethod)
     state.layers[#state.layers + 1] = layer
     state.current_top = layer
     handle_records[handle] = { state = state, layer = layer, target = target }
-    preserve_function_name(target, original_name)
+    preserve_function_info(target, original_name, original_source, original_line)
     return layer.proxy, handle
 end
 function hookfunction(target, replacement)
@@ -9498,7 +9638,9 @@ function restorefunction(target, handle)
     end
     assert(type(target) == "function", "restorefunction expects a function or hook handle")
     local state = hook_states[target]
-    if state == nil then return false end
+    if state == nil then
+        error("restorefunction: function is not hooked", 2)
+    end
     for _, layer in ipairs(state.layers) do layer.active = false end
     local restored = raw_restore(target)
     if hook_states[target] == state then hook_states[target] = nil end
@@ -9506,6 +9648,17 @@ function restorefunction(target, handle)
     return restored
 end
 restore_func, restore_function, restorefunc, unhook_function, unhookfunction = restorefunction, restorefunction, restorefunction, restorefunction, restorefunction
+function isfunctionhooked(target)
+    assert(type(target) == "function", "isfunctionhooked expects a function")
+    local state = hook_states[target]
+    if state == nil then return false end
+    for _, layer in ipairs(state.layers) do
+        if layer.active then return true end
+    end
+    return false
+end
+is_function_hooked = isfunctionhooked
+ishooked = isfunctionhooked
 
 -- @wrapper http.WRAPPER
 local start_request = __elixir_http_start
@@ -9628,7 +9781,7 @@ local set_identity_raw = __synapse_setthreadidentity_raw
 function setthreadidentity(identity)
     assert(type(identity) == "number", "setthreadidentity expects a number")
     if identity ~= identity or identity == math.huge or identity == -math.huge
-        or identity ~= math.floor(identity) or identity < 2 or identity > 8 then
+        or identity ~= math.floor(identity) or identity == 1 or identity < 0 or identity > 8 then
         return false
     end
     local ok, reason = set_identity_raw(identity)
@@ -9890,22 +10043,15 @@ function getscripthash(script)
     assert(typeof(script) == "Instance" and
         (script:IsA("LocalScript") or script:IsA("ModuleScript") or script:IsA("Script")),
         "getscripthash expects a Script Instance")
-                                                                           
-                                                                               
     local readable, source = pcall(function() return script.Source end)
     if readable and type(source) == "string" and #source > 0 then
         return crypt.hash(source, "sha384")
     end
-                                                                    
-                                                                          
-    local bytecode, reason = raw_getscriptbytecode(script)
+    local bytecode = raw_getscriptbytecode(script)
     if bytecode ~= nil then
         return crypt.hash(bytecode, "sha384")
     end
-                                                                          
-                                 
-    assert(readable and type(source) == "string", reason or "script content unavailable")
-    return crypt.hash(source, "sha384")
+    return nil
 end
 
 function getscriptclosure(script)
@@ -9933,67 +10079,224 @@ getscriptfunction = getscriptclosure
 -- @wrapper signal.WRAPPER
 local raw_getconnections = __elixir_signal_connections_raw
 local raw_setconnectionenabled = __elixir_signal_setenabled_raw
+local signal_wait_states = setmetatable({}, { __mode = "k" })
+local hidden_wait_callbacks = setmetatable({}, { __mode = "k" })
+local function signal_wait_state(signal)
+    local state = signal_wait_states[signal]
+    if state == nil then
+        state = {
+            waiters = {}, order = {}, by_thread = {}, connected = false,
+            hidden_function = nil, connection = nil,
+        }
+        signal_wait_states[signal] = state
+    end
+    return state
+end
+local function detach_waiter(entry)
+    if not entry.active then return false end
+    entry.active = false
+    local state = entry.state
+    state.waiters[entry] = nil
+    if state.by_thread[entry.thread] == entry then state.by_thread[entry.thread] = nil end
+    return true
+end
+local function resume_waiter(entry, arguments)
+    if not detach_waiter(entry) then return end
+    task.spawn(entry.thread, table.unpack(arguments, 1, arguments.n))
+end
+local function wake_signal_waiters(state, arguments)
+    local pending = {}
+    for _, entry in ipairs(state.order) do
+        if entry.active and entry.enabled then pending[#pending + 1] = entry end
+    end
+    for _, entry in ipairs(pending) do resume_waiter(entry, arguments) end
+end
+local function wait_signal(signal)
+    assert(typeof(signal) == "RBXScriptSignal", "Wait expects an RBXScriptSignal")
+    assert(coroutine.isyieldable(), "Wait requires a yieldable thread")
+    local thread = coroutine.running()
+    assert(type(thread) == "thread", "Wait requires a thread")
+    local state = signal_wait_state(signal)
+    if not state.connected then
+        local function hidden_callback(...)
+            wake_signal_waiters(state, table.pack(...))
+        end
+        local ok, connection = pcall(function() return signal:Connect(hidden_callback) end)
+        if not ok or connection == nil then error("Wait could not connect to signal", 2) end
+        state.connected = true
+        state.hidden_function = hidden_callback
+        state.connection = connection
+        hidden_wait_callbacks[hidden_callback] = true
+    end
+    local entry = { thread = thread, state = state, active = true, enabled = true }
+    state.waiters[entry] = true
+    state.by_thread[thread] = entry
+    state.order[#state.order + 1] = entry
+    return coroutine.yield()
+end
+local function waiting_connection(entry)
+    local connection = {
+        Enabled = true,
+        ForeignState = false,
+        LuaConnection = true,
+        Function = nil,
+        Thread = entry.thread,
+    }
+    function connection:Disable()
+        if not entry.active then return end
+        entry.enabled = false
+        self.Enabled = false
+    end
+    function connection:Enable()
+        if not entry.active then return end
+        entry.enabled = true
+        self.Enabled = true
+    end
+    function connection:Disconnect()
+        if not entry.active then return end
+        self.Enabled = false
+        detach_waiter(entry)
+    end
+    function connection:Fire(...)
+        if not entry.active or not entry.enabled then return end
+        resume_waiter(entry, table.pack(...))
+    end
+    function connection:Defer(...)
+        if not entry.active or not entry.enabled then return end
+        local arguments = table.pack(...)
+        task.defer(function() resume_waiter(entry, arguments) end)
+    end
+    return connection
+end
+do
+    local installed = rawget(getgenv(), "__synapse_signal_wait_hook_installed")
+    if not installed then
+        local sample_ok, sample = pcall(function()
+            return game:GetService("RunService").Heartbeat
+        end)
+        if sample_ok and sample ~= nil then
+            local mt_ok, mt = pcall(getrawmetatable, sample)
+            if mt_ok and type(mt) == "table" then
+                local function write_metafield(tbl, key, value)
+                    local frozen = isreadonly(tbl)
+                    if frozen then pcall(setreadonly, tbl, false) end
+                    local ok = pcall(rawset, tbl, key, value)
+                    if frozen then pcall(setreadonly, tbl, true) end
+                    return ok
+                end
+                local wait_entry = function(signal) return wait_signal(signal) end
+                local namecall = rawget(mt, "__namecall")
+                if type(namecall) == "function" then
+                    write_metafield(mt, "__namecall", function(self, ...)
+                        if getnamecallmethod() == "Wait" then return wait_signal(self) end
+                        return namecall(self, ...)
+                    end)
+                end
+                local index = rawget(mt, "__index")
+                if type(index) == "table" then
+                    write_metafield(index, "Wait", wait_entry)
+                elseif type(index) == "function" then
+                    write_metafield(mt, "__index", function(self, key)
+                        if key == "Wait" then return wait_entry end
+                        return index(self, key)
+                    end)
+                end
+            end
+        end
+        rawset(getgenv(), "__synapse_signal_wait_hook_installed", true)
+    end
+end
 function getconnections(signal)
     local raw = raw_getconnections(signal)
     if raw == nil then error("getconnections: this signal class is not verified in this build", 2) end
     local registry = getreg()
     local result = {}
-    for index, row in ipairs(raw) do
+    local state = signal_wait_states[signal]
+    local function append_connection(connection)
+        result[#result + 1] = connection
+    end
+    for _, row in ipairs(raw) do
         local foreign = row[3] == true
         local native = row[4]
         local thread = not foreign and registry[row[1]] or nil
         local callback = not foreign and registry[row[2]] or nil
-        local connection = {
-            Enabled = row[5] == true,
-            ForeignState = foreign,
-            LuaConnection = row[1] ~= 0 and row[2] ~= 0,
-            Function = typeof(callback) == "function" and callback or nil,
-            Thread = typeof(thread) == "thread" and thread or nil,
-        }
-        do
-            local disconnected = false
-            function connection:Disable()
-                if disconnected then return end
-                assert(native ~= nil, "connection has no verified native handle")
-                assert(raw_setconnectionenabled(signal, native, false), "connection could not be disabled")
-                self.Enabled = false
-            end
-            function connection:Enable()
-                assert(not disconnected, "disconnected connection cannot be enabled")
-                assert(native ~= nil, "connection has no verified native handle")
-                assert(raw_setconnectionenabled(signal, native, true), "connection could not be enabled")
-                self.Enabled = true
-            end
-            function connection:Disconnect()
-                if disconnected then return end
-                assert(native ~= nil, "connection has no verified native handle")
-                local current = raw_getconnections(signal)
-                assert(current ~= nil, "connection membership could not be verified")
-                local linked = false
-                for _, item in ipairs(current) do
-                    if item[4] == native then linked = true break end
-                end
-                if linked then
-                    -- Another wrapper can disable this node. Cached Enabled and
-                    -- native.Connected both fail to distinguish that from unlinking.
-                    assert(raw_setconnectionenabled(signal, native, true), "connection could not be disconnected")
-                    native:Disconnect()
-                end
-                disconnected = true
-                self.Enabled = false
-            end
+        local skip = false
+        if type(callback) == "function" and hidden_wait_callbacks[callback] then skip = true end
+        if not skip and state ~= nil and type(thread) == "thread" then
+            local entry = state.by_thread[thread]
+            if entry ~= nil and entry.active then skip = true end
         end
-        if typeof(callback) == "function" then
-            function connection:Fire(...)
-                return callback(...)
+        if not skip then
+            local connection = {
+                Enabled = row[5] == true,
+                ForeignState = foreign,
+                LuaConnection = row[1] ~= 0 and row[2] ~= 0,
+                Function = typeof(callback) == "function" and callback or nil,
+                Thread = typeof(thread) == "thread" and thread or nil,
+            }
+            do
+                local disconnected = false
+                function connection:Disable()
+                    if disconnected then return end
+                    assert(native ~= nil, "connection has no verified native handle")
+                    assert(raw_setconnectionenabled(signal, native, false), "connection could not be disabled")
+                    self.Enabled = false
+                end
+                function connection:Enable()
+                    assert(not disconnected, "disconnected connection cannot be enabled")
+                    assert(native ~= nil, "connection has no verified native handle")
+                    assert(raw_setconnectionenabled(signal, native, true), "connection could not be enabled")
+                    self.Enabled = true
+                end
+                function connection:Disconnect()
+                    if disconnected then return end
+                    assert(native ~= nil, "connection has no verified native handle")
+                    local current = raw_getconnections(signal)
+                    assert(current ~= nil, "connection membership could not be verified")
+                    local linked = false
+                    for _, item in ipairs(current) do
+                        if item[4] == native then linked = true break end
+                    end
+                    if linked then
+                        -- Another wrapper can disable this node. Cached Enabled and
+                        -- native.Connected both fail to distinguish that from unlinking.
+                        assert(raw_setconnectionenabled(signal, native, true), "connection could not be disconnected")
+                        native:Disconnect()
+                    end
+                    disconnected = true
+                    self.Enabled = false
+                end
             end
-            function connection:Defer(...)
-                return task.defer(callback, ...)
+            if typeof(callback) == "function" then
+                function connection:Fire(...)
+                    return callback(...)
+                end
+                function connection:Defer(...)
+                    return task.defer(callback, ...)
+                end
             end
+            append_connection(connection)
         end
-        result[index] = connection
+    end
+    if state ~= nil then
+        for _, entry in ipairs(state.order) do
+            if entry.active then append_connection(waiting_connection(entry)) end
+        end
     end
     return result
+end
+function firesignal(signal, ...)
+    assert(typeof(signal) == "RBXScriptSignal", "firesignal expects an RBXScriptSignal")
+    local arguments = table.pack(...)
+    local connections = getconnections(signal)
+    for _, connection in ipairs(connections) do
+        if connection.Enabled == true and connection.ForeignState == false
+            and type(connection.Function) == "function" then
+            task.spawn(connection.Function, table.unpack(arguments, 1, arguments.n))
+        end
+    end
+    local state = signal_wait_states[signal]
+    if state ~= nil then wake_signal_waiters(state, arguments) end
 end
 
 -- @wrapper teleport.WRAPPER
@@ -10059,10 +10362,10 @@ function WebSocket.connect(url)
     local socket = { OnMessage = on_message, OnClose = on_close }
     local closed = false
     local closing = false
-    function socket:Send(message)
+    function socket:Send(message, is_binary)
         assert(not closed and not closing, "WebSocket is closed")
         assert(type(message) == "string", "Send expects a string")
-        local ok, reason = __elixir_ws_send(id, message)
+        local ok, reason = __elixir_ws_send(id, message, is_binary == true)
         assert(ok, reason)
     end
     function socket:Close()
@@ -10086,6 +10389,8 @@ function WebSocket.connect(url)
     end)
     return socket
 end
+websocket = WebSocket
+rawset(getgenv(), "websocket", WebSocket)
 
 -- @wrapper regex.WRAPPER
 local raw_validate = __synapse_regex_validate_raw
@@ -10131,8 +10436,19 @@ local key_raw = __synapse_proto_identity_raw
 local hook_raw = __synapse_hookproto_raw
 local hooked_raw = __synapse_isprotohooked_raw
 local restore_raw = __synapse_restoreproto_raw
+local codehash_raw = __elixir_debug_codehash_raw
+local environment = getgenv()
 local parents = setmetatable({}, { __mode = "k" })
+local proxies = rawget(environment, "__synapse_proto_proxies")
+if type(proxies) ~= "table" then
+    proxies = setmetatable({}, { __mode = "k" })
+    rawset(environment, "__synapse_proto_proxies", proxies)
+end
 local previous_getproto, previous_getprotos = debug.getproto, debug.getprotos
+local function proxy_guard(proto)
+    local entry = parents[proto]
+    return entry and entry.guard or proto
+end
 local function protect(fn, raw)
     if type(fn) ~= "function" or type(raw) ~= "function" then return raw end
     -- Capture the parameter so the optimizer cannot fold this into one shared closure.
@@ -10145,8 +10461,26 @@ local function protect(fn, raw)
     if type(original_name) == "string" and original_name ~= "" and type(debug.setinfo) == "function" then
         pcall(debug.setinfo, guard, { name = original_name })
     end
-    parents[guard] = { parent = fn, source = raw }
-    return guard
+    local code_hash = 0
+    if type(codehash_raw) == "function" then
+        local ok, value = pcall(codehash_raw, raw)
+        if ok and type(value) == "number" then code_hash = value end
+    end
+    local proxy = newproxy(true)
+    local meta = getmetatable(proxy)
+    local entry = {
+        parent = fn, source = raw, guard = guard, name = original_name,
+        codehash = code_hash, proxy = proxy,
+    }
+    meta.__call = function() return end
+    meta.__index = function(_, key)
+        if key == "CodeHash" then return entry.codehash end
+        return nil
+    end
+    meta.__tostring = function() return "ProtoProxy" end
+    parents[proxy] = entry
+    proxies[proxy] = entry
+    return proxy
 end
 debug.getproto = function(fn, index, active)
     local value = previous_getproto(fn, index, active)
@@ -10159,24 +10493,30 @@ debug.getprotos = function(fn)
     return values
 end
 getproto, getprotos = debug.getproto, debug.getprotos
-local environment = getgenv()
 local roots = rawget(environment, "__synapse_proto_hook_roots_v1")
 if type(roots) ~= "table" then roots = {}; rawset(environment, "__synapse_proto_hook_roots_v1", roots) end
 function hookproto(proto, replacement)
-    local key, reason = key_raw(proto)
     local owner = parents[proto]
-    if key == nil or owner == nil then error(reason or "hookproto expects a debug.getproto result", 2) end
+    if owner == nil then error("hookproto expects a debug.getproto result", 2) end
+    local key, reason = key_raw(owner.guard)
+    if key == nil then error(reason or "hookproto expects a debug.getproto result", 2) end
     local previous = roots[key]
     roots[key] = { proto, replacement, owner.parent, owner.source }
-    local hooked, failure = hook_raw(proto, replacement)
+    local hooked, failure = hook_raw(owner.guard, replacement)
     if not hooked then roots[key] = previous; error(failure or "hookproto failed", 2) end
     return true
 end
-function isprotohooked(proto) return hooked_raw(proto) end
+function isprotohooked(proto)
+    local owner = parents[proto]
+    if owner == nil then return false end
+    return hooked_raw(owner.guard)
+end
 function restoreproto(proto)
-    local key, reason = key_raw(proto)
+    local owner = parents[proto]
+    if owner == nil then error("restoreproto expects a debug.getproto result", 2) end
+    local key, reason = key_raw(owner.guard)
     if key == nil then error(reason or "restoreproto expects a debug.getproto result", 2) end
-    local restored, failure = restore_raw(proto)
+    local restored, failure = restore_raw(owner.guard)
     if not restored then error(failure or "restoreproto failed", 2) end
     roots[key] = nil
     return true
@@ -10238,6 +10578,10 @@ local instance_proxies = setmetatable({}, { __mode = "k" })
 local proxy_targets = setmetatable({}, { __mode = "k" })
 local function typeof_impl(value)
     if type(value) == "table" and instance_proxies[value] then return "Instance" end
+    if type(value) == "userdata" then
+        local proxies = rawget(getgenv(), "__synapse_proto_proxies")
+        if type(proxies) == "table" and rawget(proxies, value) ~= nil then return "ProtoProxy" end
+    end
     return raw_typeof(value)
 end
 typeof = newcclosure(typeof_impl, "typeof")
@@ -10317,7 +10661,7 @@ function trampolinecall(target, callstack, options, ...)
         if identity_option == nil and type(raw_get_thread_identity_thread) == "function" then
             local ok, identity = pcall(raw_get_thread_identity_thread, thread_option)
             if ok and type(identity) == "number" and identity == math.floor(identity)
-                and identity >= 2 and identity <= 8 then
+                and identity >= 0 and identity <= 8 then
                 identity_option = identity
             end
         end
@@ -10331,8 +10675,8 @@ function trampolinecall(target, callstack, options, ...)
     if identity_option ~= nil then
         assert(type(identity_option) == "number", "trampolinecall identity must be a number")
         assert(identity_option == identity_option and identity_option == math.floor(identity_option)
-            and identity_option >= 2 and identity_option <= 8,
-            "trampolinecall identity must be an integer from 2 to 8")
+            and identity_option ~= 1 and identity_option >= 0 and identity_option <= 8,
+            "trampolinecall identity must be 0 or an integer from 2 to 8")
     end
     if line_option ~= nil then
         assert(type(line_option) == "number", "trampolinecall line must be a number")
@@ -11132,7 +11476,38 @@ local function run_bridge(actor, source, ...)
     local wrapped = ARGUMENT_DECODER ..
         "local __synx_bridge_decoded_arguments, __synx_bridge_decoded_count = " ..
         "__synx_bridge_decode_arguments(__synx_bridge_packed_arguments[1], __synx_bridge_packed_arguments)\n" ..
-        "local __synx_bridge_channel = getcommchannel(" .. tostring(id) .. ")\n" ..
+        "local __synx_bridge_channel = __synx_bridge_packed_arguments[__synx_bridge_packed_arguments.n]\n" ..
+        "local __synx_bridge_actor_env = getgenv and getgenv() or getfenv(1)\n" ..
+        "if type(__synx_bridge_actor_env) == 'table' then\n" ..
+        "  local function __synx_actor_find_comm(id)\n" ..
+        "    if type(id) ~= 'number' or id ~= id or id % 1 ~= 0 or id < 1 then return nil end\n" ..
+        "    local storage = game:GetService('ReplicatedStorage')\n" ..
+        "    local folder = storage:FindFirstChild('__SynapseXCommChannels_2_0')\n" ..
+        "    if folder == nil then return nil end\n" ..
+        "    local channel = folder:FindFirstChild(tostring(id))\n" ..
+        "    if channel ~= nil and channel:IsA('BindableEvent') then return channel end\n" ..
+        "    return nil\n" ..
+        "  end\n" ..
+        "  local function __synx_actor_create_comm()\n" ..
+        "    local storage = game:GetService('ReplicatedStorage')\n" ..
+        "    local folder = storage:FindFirstChild('__SynapseXCommChannels_2_0')\n" ..
+        "    if folder == nil then\n" ..
+        "      folder = Instance.new('Folder')\n" ..
+        "      folder.Name = '__SynapseXCommChannels_2_0'\n" ..
+        "      folder.Parent = storage\n" ..
+        "    end\n" ..
+        "    local id\n" ..
+        "    repeat id = math.random(1, 2147483647) until folder:FindFirstChild(tostring(id)) == nil\n" ..
+        "    local channel = Instance.new('BindableEvent')\n" ..
+        "    channel.Name = tostring(id)\n" ..
+        "    channel.Parent = folder\n" ..
+        "    return id, channel\n" ..
+        "  end\n" ..
+        "  rawset(__synx_bridge_actor_env, 'get_comm_channel', __synx_actor_find_comm)\n" ..
+        "  rawset(__synx_bridge_actor_env, 'getcommchannel', __synx_actor_find_comm)\n" ..
+        "  rawset(__synx_bridge_actor_env, 'create_comm_channel', __synx_actor_create_comm)\n" ..
+        "  rawset(__synx_bridge_actor_env, 'createcommchannel', __synx_actor_create_comm)\n" ..
+        "end\n" ..
         "local __synx_bridge_warn = warn\n" ..
         "local __synx_bridge_synchronize = task.synchronize\n" ..
         "local __synx_bridge_ok, __synx_bridge_error = pcall(function(...)\n" ..
@@ -11143,6 +11518,7 @@ local function run_bridge(actor, source, ...)
         "if not __synx_bridge_ok then pcall(__synx_bridge_warn, __synx_bridge_error) end\n"
     local native_arguments = { encoded_arguments }
     for index = 1, #instances do native_arguments[index + 1] = instances[index] end
+    native_arguments[#native_arguments + 1] = channel
     local result = table.pack(pcall(native_runonactor, actor, wrapped,
         table.unpack(native_arguments, 1, #native_arguments)))
     if not result[1] then

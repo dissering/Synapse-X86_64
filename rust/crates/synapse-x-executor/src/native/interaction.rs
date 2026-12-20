@@ -102,7 +102,8 @@ fn instance_arg(lua_state: usize, index: usize, guest: &Guest) -> Result<usize, 
 }
 
 fn parse_touch_toggle(tag: u32, bytes: [u8; 8]) -> Option<bool> {
-    if tag == TAG_BOOLEAN { return Some(bytes[0] != 0); }
+    // `false`/0 starts a touch, `true`/1 ends it.
+    if tag == TAG_BOOLEAN { return Some(bytes[0] == 0); }
     if tag == TAG_NUMBER {
         return match f64::from_le_bytes(bytes) {
             0.0 => Some(true),
