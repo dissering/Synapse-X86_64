@@ -28,7 +28,6 @@ const UNASSIGNED_PEER_ID: u32 = u32::MAX;
 const CLASS_PARENT: usize = 0x1b8;
 const DESCRIPTOR_CLASS_NAME: usize = 0x08;
 const MAX_ANCESTORS: usize = 64;
-const INSTANCE_SELF_REF: usize = 0x08;
 const USERDATA_INSTANCE: usize = 0x10;
 const USERDATA_LENGTH: usize = 0x04;
 const TAG_USERDATA: u32 = 8;

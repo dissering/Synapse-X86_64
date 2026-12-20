@@ -49,7 +49,7 @@ unsafe extern "sysv64" fn get_thread_identity_arg(lua_state: usize) -> i32 {
             .ok_or_else(|| "thread argument is unavailable".to_string())?;
         let top = read_ptr(lua_state + LS_TOP)
             .ok_or_else(|| "thread argument is unavailable".to_string())?;
-        if top < base.checked_add(TVALUE_STRIDE).unwrap_or(usize::MAX)
+        if top < base.saturating_add(TVALUE_STRIDE)
             || read_u32(base + 12) != Some(TAG_THREAD) {
             return Err("expected a thread argument".into());
         }

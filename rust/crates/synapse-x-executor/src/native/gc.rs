@@ -308,7 +308,7 @@ fn push_value_list(lua_state: usize, values: &[(usize, u8)]) -> i32 {
         return 0;
     };
     let mut key = [0u8; TVALUE_STRIDE];
-    key[..8].copy_from_slice(&(1u64 as f64).to_bits().to_le_bytes());
+    key[..8].copy_from_slice(&1_f64.to_bits().to_le_bytes());
     key[12..16].copy_from_slice(&3u32.to_le_bytes());
     let mut value = [0u8; TVALUE_STRIDE];
     for (index, &(object, tag)) in values.iter().enumerate() {

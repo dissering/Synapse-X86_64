@@ -2,6 +2,7 @@
 using System.Drawing;
 using System.IO;
 using System.Net.Http;
+using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Newtonsoft.Json.Linq;
@@ -56,6 +57,7 @@ public class ThemeManager
 
                                                                                                                
         string editorFilePath = Path.Combine(ThemeFolder, "editor.html");
+        EnsureCustomEditorHtmlCurrent(editorFilePath);
         if (File.Exists(editorFilePath))
         {
             GlobalVariables.CurrentEditorHTML = editorFilePath;
@@ -330,9 +332,38 @@ public class ThemeManager
         return _themeSettings["Editor Themes"] as JArray;
     }
 
+    private static void EnsureCustomEditorHtmlCurrent(string editorHtmlPath)
+    {
+        if (!File.Exists(editorHtmlPath))
+        {
+            return;
+        }
+        try
+        {
+            string template = EditorHtmlUpdater.LoadEmbeddedTemplate();
+            string custom = File.ReadAllText(editorHtmlPath, Encoding.UTF8);
+            string merged = EditorHtmlUpdater.Merge(custom, template);
+            string updated = merged ?? template;
+            if (string.Equals(custom, updated, StringComparison.Ordinal))
+            {
+                return;
+            }
+            string backupPath = editorHtmlPath + ".bak";
+            File.Copy(editorHtmlPath, backupPath, true);
+            string temporaryPath = editorHtmlPath + ".tmp";
+            File.WriteAllText(temporaryPath, updated, new UTF8Encoding(false));
+            File.Move(temporaryPath, editorHtmlPath, true);
+        }
+        catch (Exception)
+        {
+            // Leave an unreadable or locked custom theme untouched; the existing editor file still loads.
+        }
+    }
+
     private void CheckAndSetEditorHtml()
     {
         string editorHtmlPath = Path.Combine(ThemeFolder, EditorHtmlFileName);
+        EnsureCustomEditorHtmlCurrent(editorHtmlPath);
 
         if (File.Exists(editorHtmlPath))
         {

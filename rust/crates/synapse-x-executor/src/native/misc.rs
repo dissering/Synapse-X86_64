@@ -34,7 +34,8 @@ const SM_CXVIRTUALSCREEN: i32 = 78;
 const SM_CYVIRTUALSCREEN: i32 = 79;
 const MAX_ACTIVE_DIALOGS: usize = 16;
 static NEXT_DIALOG: AtomicU64 = AtomicU64::new(1);
-static DIALOGS: OnceLock<Mutex<HashMap<u64, Option<Result<i32, String>>>>> = OnceLock::new();
+type DialogResult = Option<Result<i32, String>>;
+static DIALOGS: OnceLock<Mutex<HashMap<u64, DialogResult>>> = OnceLock::new();
 
 
 #[repr(C)]

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     let mut build = cc::Build::new();
-    build.static_crt(true);
+    // Match Rust's default MSVC dynamic CRT so the DLL never mixes LIBCMT and MSVCRT.
 
     let version = if env::var("CARGO_FEATURE_V2").is_ok() {
         "v2"

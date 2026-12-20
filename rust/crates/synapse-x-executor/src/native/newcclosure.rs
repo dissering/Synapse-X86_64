@@ -9,12 +9,11 @@ use std::cell::Cell;
 use std::ffi::c_char;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use guest::layout::{LS_BASE, LS_STACK, LS_TOP, TAG_FUNCTION, TAG_STRING, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
+use guest::layout::{LS_BASE, LS_TOP, TAG_FUNCTION, TAG_STRING, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
 pub(crate) const MAX_BRIDGE_RESULTS: usize = 65535;
 use guest::memory::{plausible_ptr, read_ptr, read_raw, read_u32, read_u8, read_window, write_ptr, write_raw};
 
 const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
-const PUSH_VALUE_RVA: usize = 0x236_45cc;
 const SET_FIELD_RVA: usize = 0x236_4694;
 const LUA_PCALLYIELDABLE_RVA: usize = 0x24C_876D;
 const LUA_PCALLYIELDABLE_BYTES: [u8; 16] = [
@@ -37,7 +36,6 @@ const LUA_THROW_BYTES: [u8; 17] = [
     0x49, 0x89, 0xfe, 0xbf, 0x18, 0x00, 0x00, 0x00,
 ];
 const LUA_GLOBALSINDEX: i32 = -10002;
-const LUA_UPVALUEINDEX_1: i32 = -10003;
 const MAX_ARGUMENTS: usize = 1024;
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static DIRECT_PCALL: AtomicUsize = AtomicUsize::new(0);
@@ -47,9 +45,6 @@ static YIELDABLE_CONTINUATION: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     static SYNC_CALL_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
-
-#[repr(C)]
-struct CallS { func: usize, nresults: i32, padding: i32 }
 
 struct FsRestore(usize);
 impl FsRestore {
@@ -242,7 +237,6 @@ pub fn register() -> Result<(), String> {
         yieldable_continue_inner as *const () as usize, throw)
         .ok_or("yieldable continuation thunk could not be emitted")?;
     let _ = pcall_yieldable;
-    std::mem::forget(page);
     IMAGE_BASE.store(snapshot.image_base, Ordering::Release);
     DIRECT_PCALL.store(snapshot.direct_pcall, Ordering::Release);
     SYNCHRONOUS_CALL.store(snapshot.synchronous_call, Ordering::Release);

@@ -2,7 +2,7 @@
                                                    
 
 use elixir_win::k32;
-use elixir_win::types::{MemoryBasicInformation, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
+use elixir_win::types::{MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
 
 use crate::layout::*;
 use crate::memory::*;
@@ -189,9 +189,8 @@ impl Guest {
         let mut address = info.minimum_application_address as usize;
         let limit = info.maximum_application_address as usize;
 
-        let mut region = MemoryBasicInformation::zeroed();
         while address < limit {
-            region = match query_region(address) {
+            let region = match query_region(address) {
                 Some(value) => value,
                 None => break,
             };

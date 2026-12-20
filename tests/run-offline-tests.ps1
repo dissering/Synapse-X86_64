@@ -173,4 +173,6 @@ if (-not $Filter -or 'debug_fidelity' -like "*$Filter*") {
 if ($failures.Count -ne 0) {
     throw ("Offline test failures: " + ($failures -join ', '))
 }
+& (Join-Path $PSScriptRoot 'check-completions.ps1')
+if ($LASTEXITCODE -ne 0) { throw 'Editor completion sync check failed.' }
 Write-Output 'Offline tests passed.'

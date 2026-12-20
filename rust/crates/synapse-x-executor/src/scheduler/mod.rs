@@ -97,7 +97,7 @@ fn find_job(image: usize, context: usize) -> Result<usize, String> {
                 let size = (next - chunk).min(buffer.len());
                 if read_raw(chunk, &mut buffer[..size]) {
                     for (i, word) in buffer[..size].chunks_exact(8).enumerate() {
-                        if word == &needle {
+                        if word == needle {
                             let candidate = chunk + i * 8;
                             if read_ptr_or(candidate + JOB_CONTEXT, 0) == context {
                                 if found != 0 { return Err("multiple script jobs match the active context".into()); }

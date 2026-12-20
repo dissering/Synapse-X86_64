@@ -665,20 +665,15 @@ pub fn with_guest_fs<T>(call: impl FnOnce() -> T) -> T {
      
  
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OpcodeMode {
                                        
+    #[default]
     Auto,
                                      
     Wire,
                                                 
     Raw,
-}
-
-impl Default for OpcodeMode {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 impl OpcodeMode {
@@ -1565,8 +1560,8 @@ fn load_into_state_format(snapshot: &Snapshot, lua_state: usize, bytecode: &[u8]
                 return Ok(());
             }
         }
-        let error = if new_top == expected_top.unwrap_or(0) && function_slot.is_some() {
-            describe_value(function_slot.unwrap())
+        let error = if new_top == expected_top.unwrap_or(0) {
+            function_slot.map(describe_value).unwrap_or_else(|| format!("guest loader returned {status}"))
         } else {
             format!("guest loader returned {status}")
         };
@@ -1608,6 +1603,7 @@ fn load_into_state_format(snapshot: &Snapshot, lua_state: usize, bytecode: &[u8]
                                                                                
                                                                               
                                             
+#[allow(dead_code)]
 fn call_pcall(
     thunk: usize,
     lua_state: usize,
@@ -1702,7 +1698,6 @@ fn run(snapshot: &Snapshot, bytecode: &[u8], chunk: &str, mode: OpcodeMode) -> O
     };
 
     let mut loaded = false;
-    let mut saw_fault = false;
     let mut last_status = 0i32;
     let mut closure_tag = u32::MAX;
     let script_environment = if chunk.starts_with("elixir_") { 0 }
@@ -1769,7 +1764,6 @@ fn run(snapshot: &Snapshot, bytecode: &[u8], chunk: &str, mode: OpcodeMode) -> O
             notes.push(format!("restored guest FS base {fs_recoveries} time(s) during load"));
         }
         if status == FAULT_IN_LOAD {
-            saw_fault = true;
             notes.push(format!(
                 "luau_load faulted ({}, data={fault_address:#x}, at {}, fs_base={:#x}, fs_entry={:#x}, fs_call={:#x})",
                 hex(fault),
@@ -1855,9 +1849,9 @@ fn run(snapshot: &Snapshot, bytecode: &[u8], chunk: &str, mode: OpcodeMode) -> O
     if !loaded {
         return Outcome {
             ok: false,
-            faulted: saw_fault,
+            faulted: false,
             diagnostic: format!(
-                "guest rejected the chunk (loader status {last_status}, faulted={saw_fault}, closure tag={closure_tag})"
+                "guest rejected the chunk (loader status {last_status}, closure tag={closure_tag})"
             ),
             returned: String::new(),
             notes,
@@ -2138,6 +2132,7 @@ fn run(snapshot: &Snapshot, bytecode: &[u8], chunk: &str, mode: OpcodeMode) -> O
                                                                                  
                                                                                 
                                                 
+#[allow(dead_code)]
 fn run_on_coroutine(
     snapshot: &Snapshot,
     bytecode: &[u8],
@@ -2346,6 +2341,7 @@ fn run_on_coroutine(
 }
 
                                                                
+#[allow(dead_code)]
 fn call_resume(thunk: usize, thread: usize, from: usize) -> (i32, u32, usize, usize) {
     let mut fault: u32 = 0;
     let status = guard::guarded(

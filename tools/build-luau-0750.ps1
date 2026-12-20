@@ -41,7 +41,7 @@ if (-not $Force -and (Test-Path -LiteralPath $library -PathType Leaf) -and
     $hash = (Get-FileHash -LiteralPath $library -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($manifest.tag -eq $tag -and $manifest.commit -eq $commit -and
         $manifest.sha256 -eq $hash -and $manifest.architecture -eq 'x64' -and
-        $manifest.runtime -eq 'static' -and $manifest.externC -eq $false) {
+        $manifest.runtime -eq 'dynamic' -and $manifest.externC -eq $false) {
         Write-Output "Luau $tag verified: $library ($hash)"
         return
     }
@@ -73,7 +73,7 @@ $ninja = Get-Command ninja -ErrorAction SilentlyContinue
 $generatorArgs = if ($ninja) { @('-G', 'Ninja Multi-Config') } else { @('-G', 'Visual Studio 17 2022', '-A', 'x64') }
 & $cmake -S $source -B $build @generatorArgs `
     -DLUAU_BUILD_CLI=OFF -DLUAU_BUILD_TESTS=OFF -DLUAU_BUILD_WEB=OFF `
-    -DLUAU_BUILD_SHARED=OFF -DLUAU_STATIC_CRT=ON -DLUAU_EXTERN_C=OFF
+    -DLUAU_BUILD_SHARED=OFF -DLUAU_STATIC_CRT=OFF -DLUAU_EXTERN_C=OFF
 Assert-Exit 'Luau configure'
 & $cmake --build $build --config Release --target Luau.Compiler Luau.VM --parallel 4
 Assert-Exit 'Luau build'
@@ -95,7 +95,7 @@ $manifest = [ordered]@{
     commit = $commit
     architecture = 'x64'
     configuration = 'Release'
-    runtime = 'static'
+    runtime = 'dynamic'
     externC = $false
     archives = $archiveNames
     sha256 = $hash

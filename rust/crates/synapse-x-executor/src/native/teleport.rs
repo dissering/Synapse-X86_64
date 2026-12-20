@@ -108,13 +108,14 @@ fn watch_teleports() {
         };
         let Some((id, source)) = next else { continue; };
         if STOPPED.load(Ordering::Acquire) { break; }
-        let pending_reason = match {
+        let operation_result = {
             let still_queued = {
                 let queue = QUEUE.lock().unwrap_or_else(|p| p.into_inner());
                 queue.front().is_some_and(|entry| entry.id == id)
             };
             if still_queued { pipe::execute_queued(&source) } else { Ok((true, String::new())) }
-        } {
+        };
+        let pending_reason = match operation_result {
             Err(reason) => Some(reason),
             Ok((ok, diagnostic)) => {
                 let mut queue = QUEUE.lock().unwrap_or_else(|p| p.into_inner());
@@ -125,7 +126,7 @@ fn watch_teleports() {
         };
         if let Some(reason) = pending_reason {
             let now = Instant::now();
-            if last_pending_warn.map_or(true, |previous| now.duration_since(previous) >= Duration::from_secs(5)) {
+            if last_pending_warn.is_none_or(|previous| now.duration_since(previous) >= Duration::from_secs(5)) {
                 last_pending_warn = Some(now);
                 trace::warn(&format!("teleport queue dispatch pending: {reason}"));
             }

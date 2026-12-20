@@ -240,7 +240,7 @@ fn frame_environment(lua_state: usize, mut level: usize) -> Option<usize> {
     None
 }
 
-fn numeric_string_argument(lua_state: usize, cell: usize) -> Option<f64> {
+fn numeric_string_argument(_lua_state: usize, cell: usize) -> Option<f64> {
     let string = read_ptr(cell).filter(|&p| plausible_ptr(p))?;
     if read_u8(string + 1)? != TAG_STRING as u8 { return None; }
     let length = read_u32(string + TSTRING_LEN)? as usize;
@@ -313,7 +313,7 @@ unsafe extern "sysv64" fn gettenv_raw(lua_state: usize) -> i32 {
         return push_nil(lua_state);
     };
     let Some(top) = read_ptr(lua_state + LS_TOP) else { return push_nil(lua_state); };
-    let state = if top >= base.checked_add(TVALUE_STRIDE).unwrap_or(usize::MAX)
+    let state = if top >= base.saturating_add(TVALUE_STRIDE)
         && read_u32(base + 12) != Some(TAG_NIL) {
         if read_u32(base + 12) != Some(TAG_THREAD) { return push_nil(lua_state); }
         let Some(thread) = read_ptr(base).filter(|&p| plausible_ptr(p)

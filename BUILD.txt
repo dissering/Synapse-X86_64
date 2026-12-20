@@ -3,21 +3,25 @@ Synapse X editable source build
 This archive contains the Rust executor (including the built-in Synapse v2.7
 Luau decompiler), C# UI, modified Luau environment, vendor sources and notices,
 pinned manifests, build scripts, the curated offline test harness/cases, the
-GitHub Actions workflow, and the Tovek-derived decompiler source. Standalone
+GitHub Actions workflow, and the built-in Synapse v2.7 decompiler source. Standalone
 probe tools, diagnostic scripts, crash dumps, IDA databases, build outputs, and
 user data are excluded. Rust unit tests in crates/synapse-x-executor are kept
 with the source. Functional Luau markers, strings, and legal notices remain.
 Third-party JavaScript and the embedded SAVEINSTANCE_SOURCE string retain their
 original comments so source semantics and attribution are preserved.
 
-Build on Windows x64 with Rust/Cargo, Git, CMake, Visual Studio 2022 C++ x64
-tools, PowerShell, and a .NET SDK. The first command fetches and verifies
-Luau 0.750 at commit d87dca357ec377579c12e68651356f7d08fbedfb.
+Build on Windows x64 with Rust/Cargo 1.85+, Git, CMake, Visual Studio 2022 C++
+x64 tools, PowerShell, .NET SDK, and Node.js for the editor completion check.
+The first command fetches and verifies Luau 0.750 at commit
+d87dca357ec377579c12e68651356f7d08fbedfb.
 
   .\tools\build-luau-0750.ps1
   .\tests\run-offline-tests.ps1
+  .\tests\check-luau-strict.ps1
+  .\tests\check-theme-merge.ps1
   Push-Location .\rust
   cargo test --release -p synapse-x-executor --lib
+  cargo clippy --release -p synapse-x-executor --lib --no-deps -- -D warnings
   cargo build --release -p synapse-x-executor
   Pop-Location
   .\build-ui.ps1 -SkipNativeBuild -RuntimeDll .\rust\target\release\synapse_x_executor.dll

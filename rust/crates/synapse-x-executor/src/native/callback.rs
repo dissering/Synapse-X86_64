@@ -68,7 +68,7 @@ fn callback_ref(lua_state: usize) -> Option<u32> {
         if class == 0 || !plausible_ptr(class) { break; }
         let data = read_ptr(class + 0x160).filter(|&p| plausible_ptr(p));
         if let Some(data) = data {
-            let declared = read_ptr(class + 0x168).unwrap_or(0).min(32).max(1);
+            let declared = read_ptr(class + 0x168).unwrap_or(0).clamp(1, 32);
             for index in 0..declared {
                 let Some(descriptor) = read_ptr(data + index * 8).filter(|&p| plausible_ptr(p)) else { break; };
                 if read_ptr(descriptor + 0x30) != Some(class) { continue; }

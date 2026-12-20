@@ -1,3 +1,5 @@
+// Vendored upstream petgraph fork; keep dependency build output free of third-party lints.
+#![allow(warnings)]
 //! `petgraph` is a graph data structure library.
 //!
 //! Graphs are collections of nodes, and edges between nodes. `petgraph`

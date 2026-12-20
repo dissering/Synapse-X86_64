@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use guest;
 use guest::layout::{LS_BASE, LS_TOP, TAG_NUMBER, TAG_STRING, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
 use guest::memory::{read_ptr, read_u32, read_window, write_ptr, write_raw};
 
@@ -250,11 +249,6 @@ impl HttpRegistry {
         self.reap_retired();
     }
 
-    fn take_workers(&mut self) -> Vec<JoinHandle<()>> {
-        let jobs = std::mem::take(&mut self.jobs);
-        for (_, job) in jobs { self.retired.push(job.worker); }
-        std::mem::take(&mut self.retired)
-    }
 }
 
 static HTTP_JOBS: OnceLock<Mutex<HttpRegistry>> = OnceLock::new();

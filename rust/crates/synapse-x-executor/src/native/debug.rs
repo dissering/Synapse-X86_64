@@ -159,7 +159,7 @@ fn upvalue_address(closure: usize, index: usize) -> Option<(usize, usize)> {
 
 fn gc_barrier(lua_state: usize, owner: usize, value: &[u8; TVALUE_STRIDE]) {
     let tag = u32::from_le_bytes(value[12..16].try_into().unwrap());
-    if tag < 5 || tag > 12 { return; }
+    if !(5..=12).contains(&tag) { return; }
     let gc = usize::from_le_bytes(value[..8].try_into().unwrap());
     if !plausible_ptr(gc) { return; }
     if read_u8(owner + 2).is_none_or(|marked| marked & 4 == 0)
@@ -289,11 +289,10 @@ unsafe extern "sysv64" fn setstack(lua_state: usize) -> i32 {
          integer_argument(lua_state, 2, MAX_STACK_SLOTS), replacement(lua_state))
     {
         if let Some((base, count)) = stack_frame(lua_state, level) {
-            if slot <= count {
-                if write_raw(base + (slot - 1) * TVALUE_STRIDE, &value) {
+            if slot <= count
+                && write_raw(base + (slot - 1) * TVALUE_STRIDE, &value) {
                     gc_barrier(lua_state, lua_state, &value);
                 }
-            }
         }
     }
     0
@@ -449,7 +448,7 @@ fn format_g14(value: f64) -> String {
     let sign = if value.is_sign_negative() { "-" } else { "" };
     let magnitude = value.abs();
     let exponent = magnitude.log10().floor() as i32;
-    if exponent < -4 || exponent >= 14 {
+    if !(-4..14).contains(&exponent) {
         let mantissa = magnitude / 10f64.powi(exponent);
         let mut text = format!("{mantissa:.13}");
         if text.contains('.') {

@@ -10,7 +10,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use guest;
 use guest::layout::{LS_BASE, LS_GLOBAL, LS_GLOBALS, LS_TOP, TAG_FUNCTION, TAG_NIL, TAG_NUMBER, TAG_STRING, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
 use guest::memory::{plausible_ptr, read_ptr, read_u32, read_u64, write_ptr, write_raw};
 use crate::{logging::trace, scripts::luau};
@@ -429,7 +428,7 @@ fn load_compiled(lua_state: usize, bytecode: &[u8], chunk: &str,
         trace::info(&format!(
             "loadstring VM load/tag route={} job={} source_bytes={} bytecode_bytes={} guest_load_ms={guest_load_ms} tag_ms={} vm_total_ms={} ok={}",
             profile.route, profile.job_id.map_or_else(|| "-".to_string(), |id| id.to_string()),
-            profile.source_len, bytecode.len(), tag_ms.map_or(0, |ms| ms),
+            profile.source_len, bytecode.len(), tag_ms.unwrap_or(0),
             started.elapsed().as_millis(), outcome == 1));
     }
     outcome
@@ -683,7 +682,7 @@ unsafe extern "sysv64" fn compile_start(lua_state: usize) -> i32 {
                 job.last_polled.elapsed() < READY_JOB_RETENTION
             } else {
                 job.ready.as_ref()
-                    .map_or(true, |(finished, _)| finished.elapsed() < READY_JOB_RETENTION)
+                    .is_none_or(|(finished, _)| finished.elapsed() < READY_JOB_RETENTION)
             }
         });
         if jobs.entries.len() >= MAX_COMPILE_JOBS {
@@ -776,6 +775,7 @@ fn discard_loaded_closure(lua_state: usize) -> bool {
                                                                           
                                                                      
 unsafe extern "sysv64" fn compile_poll(lua_state: usize) -> i32 {
+    #[allow(clippy::large_enum_variant)]
     enum Work {
         Missing,
         Pending,

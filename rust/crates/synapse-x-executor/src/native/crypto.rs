@@ -8,7 +8,6 @@ use std::sync::OnceLock;
 use sha2::{Sha224, Sha256};
 use sha3::{Digest, Sha3_224, Sha3_256, Sha3_384, Sha3_512};
 
-use guest;
 use guest::layout::{LS_BASE, LS_TOP, TAG_NIL, TAG_NUMBER, TAG_STRING, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
 use guest::memory::{read_ptr, read_u32, read_window, write_ptr, write_raw};
 
@@ -179,7 +178,7 @@ fn gf_pow(mut value: u8, mut exponent: u8) -> u8 {
     result
 }
 
-fn rotl8(value: u8, amount: u32) -> u8 { (value << amount) | (value >> (8 - amount)) }
+fn rotl8(value: u8, amount: u32) -> u8 { value.rotate_left(amount) }
 
 fn sbox_value(value: u8) -> u8 {
     let inverse = if value == 0 { 0 } else { gf_pow(value, 254) };
@@ -219,7 +218,7 @@ fn aes256_round_keys(key: &[u8; 32]) -> [[u8; 16]; 15] {
 fn aes256_encrypt_block(input: &[u8; 16], keys: &[[u8; 16]; 15]) -> [u8; 16] {
     let mut state = *input;
     for index in 0..16 { state[index] ^= keys[0][index]; }
-    for round in 1..15 {
+    for (round, round_key) in keys.iter().enumerate().take(15).skip(1) {
         for byte in &mut state { *byte = sbox_value(*byte); }
         let previous = state;
         for row in 0..4 {
@@ -238,7 +237,7 @@ fn aes256_encrypt_block(input: &[u8; 16], keys: &[[u8; 16]; 15]) -> [u8; 16] {
                 state[offset + 3] = a[3] ^ mixed ^ gf_mul(a[3] ^ a[0], 2);
             }
         }
-        for index in 0..16 { state[index] ^= keys[round][index]; }
+        for index in 0..16 { state[index] ^= round_key[index]; }
     }
     state
 }
@@ -296,8 +295,7 @@ fn blake2b_compress(h: &mut [u64; 8], block: &[u8; 128], count: u64, last: bool)
     v[8..].copy_from_slice(&BLAKE2B_IV);
     v[12] ^= count;
     if last { v[14] = !v[14]; }
-    for round in 0..12 {
-        let sigma = &BLAKE_SIGMA[round];
+    for sigma in BLAKE_SIGMA.iter().take(12) {
         let mix = |v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64| {
             v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
             v[d] = (v[d] ^ v[a]).rotate_right(32);
@@ -368,8 +366,7 @@ fn blake2s_compress(h: &mut [u32; 8], block: &[u8; 64], count: u64, last: bool) 
     v[12] ^= count as u32;
     v[13] ^= (count >> 32) as u32;
     if last { v[14] = !v[14]; }
-    for round in 0..10 {
-        let sigma = &BLAKE_SIGMA[round];
+    for sigma in BLAKE_SIGMA.iter().take(10) {
         let mix = |v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32| {
             v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
             v[d] = (v[d] ^ v[a]).rotate_right(16);
@@ -759,7 +756,9 @@ unsafe extern "sysv64" fn rsa_keygen_callback(lua_state: usize) -> i32 {
     }
 }
 
-fn pair_bytes_callback(lua_state: usize, operation: fn(&[u8], &[u8]) -> Result<Vec<u8>, String>) -> i32 {
+type PairOperation = fn(&[u8], &[u8]) -> Result<Vec<u8>, String>;
+
+fn pair_bytes_callback(lua_state: usize, operation: PairOperation) -> i32 {
     let fs = FsRestore::new();
     let result = (|| {
         let first = string_arg(lua_state, 1).ok_or("expected first string argument")?;

@@ -92,7 +92,7 @@ fn instance_arg(lua_state: usize, index: usize, guest: &Guest) -> Result<usize, 
     let userdata = read_ptr(cell).filter(|&p| plausible_ptr(p))
         .ok_or("Instance userdata is unreadable")?;
     if read_u8(userdata + 1) != Some(TAG_USERDATA as u8) ||
-        read_u32(userdata + 4).map_or(true, |len| len < 8) {
+        read_u32(userdata + 4).is_none_or(|len| len < 8) {
         return Err("argument must be an Instance".into());
     }
     let instance = read_ptr(userdata + 0x10).filter(|&p| plausible_ptr(p))
@@ -229,7 +229,7 @@ fn invoke(lua_state: usize, prompt: bool) -> Result<(), String> {
     }
     if !begin && (a_kind == TERRAIN_KIND || b_kind == TERRAIN_KIND) {
         let other = if a_kind == TERRAIN_KIND { b } else { a };
-        if read_i16(other + PRIMITIVE_TERRAIN_CONTACTS).map_or(true, |count| count <= 0) {
+        if read_i16(other + PRIMITIVE_TERRAIN_CONTACTS).is_none_or(|count| count <= 0) {
             return Err("cannot end a terrain touch that has not begun".into());
         }
     }

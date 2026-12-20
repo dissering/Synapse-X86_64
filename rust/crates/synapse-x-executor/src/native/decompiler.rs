@@ -306,7 +306,7 @@ fn key_arg(lua_state: usize, index: usize) -> Result<u8, String> {
         Some(TAG_NUMBER) => {
             let bits = read_window(slot, 8);
             let value = f64::from_le_bytes(bits.try_into().map_err(|_| "encode key is unreadable")?);
-            if value.is_finite() && value >= 0.0 && value <= 255.0 && value.fract() == 0.0 {
+            if value.is_finite() && (0.0..=255.0).contains(&value) && value.fract() == 0.0 {
                 Ok(value as u8)
             } else {
                 Err("encode key must be an integer from 0 to 255".into())

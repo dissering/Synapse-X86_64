@@ -15,7 +15,7 @@ pub mod stats;
 pub mod upvalue_analysis;
 
 use ast::{
-    LocalRw, Traverse,
+    Traverse,
     flatten_guards::flatten_guards,
     local_declarations::LocalDeclarer,
     name_locals::{NameLocalOptions, name_locals_with_evidence},

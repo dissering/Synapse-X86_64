@@ -47,8 +47,14 @@ static SESSION_GENERATION: AtomicU64 = AtomicU64::new(0);
 static EPOCH: AtomicU64 = AtomicU64::new(1);
 
 fn decrement(counter: &AtomicUsize) {
-    let _ = counter.fetch_update(Ordering::SeqCst, Ordering::SeqCst,
-        |value| Some(value.saturating_sub(1)));
+    let mut current = counter.load(Ordering::SeqCst);
+    loop {
+        let next = current.saturating_sub(1);
+        match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => break,
+            Err(actual) => current = actual,
+        }
+    }
 }
 
 thread_local! {

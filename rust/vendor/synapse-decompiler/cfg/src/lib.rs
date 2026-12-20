@@ -1,3 +1,4 @@
+#![allow(dead_code, mismatched_lifetime_syntaxes)]
 
 pub mod block;
 pub mod dominators;

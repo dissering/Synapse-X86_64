@@ -37,6 +37,8 @@ jobs:
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Set up MSVC
         uses: ilammy/msvc-dev-cmd@v1
@@ -47,9 +49,17 @@ jobs:
         shell: pwsh
         run: .\tools\build-luau-0750.ps1
 
-      - name: Run offline harness tests
+      - name: Run offline harness tests and completion sync
         shell: pwsh
         run: .\tests\run-offline-tests.ps1
+
+      - name: Run strict Luau checks
+        shell: pwsh
+        run: .\tests\check-luau-strict.ps1
+
+      - name: Run theme merge test
+        shell: pwsh
+        run: .\tests\check-theme-merge.ps1
 
       - name: Run Rust crypto tests
         shell: pwsh
@@ -57,6 +67,14 @@ jobs:
           Push-Location rust
           cargo test --release --locked --lib -p synapse-x-executor -- --nocapture
           if ($LASTEXITCODE -ne 0) { throw 'Rust crypto tests failed.' }
+          Pop-Location
+
+      - name: Run clippy
+        shell: pwsh
+        run: |
+          Push-Location rust
+          cargo clippy --release --locked --offline -p synapse-x-executor --lib --no-deps -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Clippy failed.' }
           Pop-Location
 
       - name: Build executor DLL

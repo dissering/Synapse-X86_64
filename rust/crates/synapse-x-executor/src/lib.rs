@@ -398,7 +398,7 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
     Ok(true)
 }
 
-pub type compile_options_size = scripts::luau::CompileOptions;
+pub type CompileOptionsSize = scripts::luau::CompileOptions;
 
                                                                                     
 pub fn compile_options_layout() -> (usize, usize, usize) {
@@ -544,6 +544,7 @@ unsafe extern "system" fn bootstrap_thread(_parameter: *mut c_void) -> Dword {
                                                                              
                                                                         
 #[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "system" fn DllMain(module: Hmodule, reason: Dword, _reserved: *mut c_void) -> i32 {    if reason == DLL_PROCESS_ATTACH {
         MODULE.store(module as usize, Ordering::SeqCst);
         unsafe {

@@ -523,9 +523,7 @@ impl Replication<'_> {
             for i in 0..count {
                 temporary = Variant::default();
                 let converted = self.convert(first + i, any_type, 0, &mut temporary);
-                if let Err(reason) = converted {
-                    return Err(reason);
-                }
+                converted?;
                 let destination = begin + i * std::mem::size_of::<Variant>();
                 if read_ptr(destination + 8) != Some(0)
                     || !write_ptr(destination, temporary.ty) {
@@ -727,7 +725,6 @@ pub fn register() -> Result<(), String> {
         .ok_or("signal replication ABI bridges are unavailable")?;
                                                                             
                                                             
-    std::mem::forget(page);
     IMAGE_BASE.store(0, Ordering::Release);
     GLOBAL_STATE.store(global, Ordering::Release);
     DATA_MODEL.store(guest.data_model(), Ordering::Release);

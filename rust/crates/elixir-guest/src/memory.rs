@@ -39,7 +39,7 @@ fn remote() -> Option<Handle> {
 
 #[inline]
 pub fn plausible_ptr(value: usize) -> bool {
-    value >= USER_MIN_ADDRESS && value < USER_MAX_ADDRESS
+    (USER_MIN_ADDRESS..USER_MAX_ADDRESS).contains(&value)
 }
 
 pub fn read_raw(address: usize, out: &mut [u8]) -> bool {

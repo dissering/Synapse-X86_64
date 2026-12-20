@@ -6,7 +6,6 @@
 use std::arch::asm;
 use std::ffi::{c_char, CString};
 
-use guest;
 use guest::layout::{LS_BASE, LS_TOP, TAG_FUNCTION, TVALUE_STRIDE};
 use guest::memory::{plausible_ptr, read_ptr, read_u8, read_u32, write_ptr, write_raw};
 

@@ -2,7 +2,6 @@ use anyhow::Result;
 
 use by_address::ByAddress;
 
-use itertools::Itertools;
 use petgraph::visit::EdgeRef;
 use parking_lot::Mutex;
 use petgraph::stable_graph::NodeIndex;
@@ -1823,7 +1822,6 @@ impl<'a> Lifter<'a> {
                         );
                     }
                 },
-                _ => unimplemented!("{:?}", instruction),
             }
             if !self.source_lines.is_empty() {
                 let next_pc = iter.clone().next().map_or(block_end + 1, |(index, _)| block_start + index);

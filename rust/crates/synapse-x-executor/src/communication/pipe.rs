@@ -104,10 +104,6 @@ pub fn stop() {
     trace::info("control pipe stop requested");
 }
 
-pub fn running() -> bool {
-    RUNNING.load(Ordering::SeqCst)
-}
-
 unsafe extern "system" fn worker(_parameter: *mut c_void) -> Dword {
     serve_loop();
     0
@@ -561,7 +557,7 @@ fn serve(pipe: Handle) {
         b'P' => {
             let ok = guest_exec::is_ready();
             trace::info(&format!("probe: ready={ok}"));
-            let _ = write_exact(pipe, &[b'1']);
+            let _ = write_exact(pipe, b"1");
         }
         b'V' => {
             let _ = write_exact(pipe, &[PROTOCOL_VERSION]);
@@ -614,7 +610,7 @@ fn serve(pipe: Handle) {
                 let enabled = flag[0] != 0;
                 guest_exec::set_lift_identity(enabled);
                 trace::info(&format!("identity lift set to {enabled}"));
-                let _ = write_exact(pipe, &[b'1']);
+                let _ = write_exact(pipe, b"1");
             }
         }
         b'B' => {
@@ -622,7 +618,7 @@ fn serve(pipe: Handle) {
             if read_exact(pipe, &mut flag) {
                 crate::set_skip_environment(flag[0] != 0);
                 trace::info(&format!("skip environment set to {}", flag[0] != 0));
-                let _ = write_exact(pipe, &[b'1']);
+                let _ = write_exact(pipe, b"1");
             }
         }
         b'M' => {
@@ -639,25 +635,25 @@ fn serve(pipe: Handle) {
                     "opcode mode set to {:?} (wire {:#04x} {:#04x})",
                     selected, mode[0], mode[1]
                 ));
-                let _ = write_exact(pipe, &[b'1']);
+                let _ = write_exact(pipe, b"1");
             }
         }
         b'Q' => {
             trace::warn("detach requested");
             if !crate::retire_actor_environment() {
                 trace::error("Actor environment is still active; detach refused");
-                let _ = write_exact(pipe, &[b'0']);
+                let _ = write_exact(pipe, b"0");
                 return;
             }
             if !crate::scheduler::uninstall() {
                 trace::error("VM callback still active; detach refused");
-                let _ = write_exact(pipe, &[b'0']);
+                let _ = write_exact(pipe, b"0");
                 return;
             }
                                                                              
                                                                
             crate::ExecutorStop();
-            let _ = write_exact(pipe, &[b'1']);
+            let _ = write_exact(pipe, b"1");
                                                                                 
                                                                             
                                                    

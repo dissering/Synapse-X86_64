@@ -143,8 +143,7 @@ fn executable_image(address: usize) -> Option<usize> {
 fn collect_executable_ranges(base: usize) -> Option<ExecutableImage> {
     let mut address = base;
     let mut ranges = Vec::new();
-    loop {
-        let Some(region) = query_region(address) else { break; };
+    while let Some(region) = query_region(address) {
         if region.allocation_base as usize != base { break; }
         let start = region.base_address as usize;
         let end = start.checked_add(region.region_size)?;
@@ -180,7 +179,7 @@ pub(crate) fn prepare_callback_image() -> Result<usize, String> {
         .filter(|image| callback_belongs_to_image(isexecutorclosure as *const () as usize, image))
         .ok_or("executor executable ranges are unavailable")?;
     let _ = CALLBACK_IMAGE.set(image);
-    if CALLBACK_IMAGE.get().map_or(true, |image| image.base != callback_image) {
+    if CALLBACK_IMAGE.get().is_none_or(|image| image.base != callback_image) {
         return Err("executor callback image changed during registration".into());
     }
     Ok(callback_image)

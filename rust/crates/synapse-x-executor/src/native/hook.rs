@@ -476,7 +476,7 @@ pub fn register() -> Result<(), String> {
             set_field(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());
         }
         // Root both bridge entry points through the executor globals.
-        let _ = synapse_hook_bridge_forward as usize;
+        let _ = synapse_hook_bridge_forward as *const () as usize;
     });
     Ok(())
 }
