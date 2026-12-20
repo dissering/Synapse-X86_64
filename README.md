@@ -8,7 +8,7 @@ Get the latest release from the [Releases](https://github.com/dissering/Synapse-
 
 Release assets:
 
-- `Synapse X.exe` - single-file Windows UI with the executor DLL embedded; no sidecar `Injector.dll` is needed.
+- `Synapse.X.exe` - single-file Windows UI with the executor DLL embedded; no sidecar `Injector.dll` is needed. (The local build script names it `Synapse X.exe`.)
 - `web-server.exe`, `luau-lifter.exe`, `LICENSE.txt` - Tovek runtime files. Put these in a `tovek` folder next to `Synapse X.exe`.
 
 The recipient system needs the Microsoft WebView2 Runtime.
