@@ -7737,6 +7737,17 @@ if type(trampoline_shared) ~= "table" then
     trampoline_shared = {}
     rawset(getgenv(), "__elixir_trampoline_shared", trampoline_shared)
 end
+if type(trampoline_shared.threads) ~= "table" then
+    trampoline_shared.threads = setmetatable({}, { __mode = "k" })
+end
+if type(trampoline_shared.active_for_thread) ~= "function" then
+    trampoline_shared.active_for_thread = function()
+        local thread = coroutine.running()
+        if thread ~= nil then return rawget(trampoline_shared.threads, thread) end
+        return rawget(trampoline_shared, "active")
+    end
+end
+local current_trampoline_active = trampoline_shared.active_for_thread
 local native_iscclosure = iscclosure
 local native_getfenv = rawget(getgenv(), "__elixir_getfenv_raw")
 if type(native_getfenv) ~= "function" then native_getfenv = getfenv end
@@ -7809,26 +7820,79 @@ local function remap_info_results(packed, options, name_override)
     return table.unpack(packed, 1, packed.n)
 end
 local function fake_entry_info(entry, options)
-    local target = entry.func
-    if type(target) ~= "function" then return end
+    local target = type(entry.func) == "function" and entry.func or nil
+    local base_name, base_source, base_arity, base_variadic
+    if target ~= nil then
+        base_name = builtin_info(target, "n")
+        base_source = builtin_info(target, "s")
+        base_arity, base_variadic = builtin_info(target, "a")
+    end
     local results = {}
     for index = 1, #options do
         local code = string.byte(options, index)
         if code == 110 then
-            results[#results + 1] = builtin_info(target, "n")
+            if type(entry.name) == "string" then
+                results[#results + 1] = entry.name
+            else
+                results[#results + 1] = base_name or ""
+            end
         elseif code == 108 then
-            results[#results + 1] = entry.currentline
+            results[#results + 1] = type(entry.currentline) == "number" and entry.currentline or -1
         elseif code == 102 then
             results[#results + 1] = target
         elseif code == 115 then
-            results[#results + 1] = builtin_info(target, "s")
+            if type(entry.source) == "string" then
+                results[#results + 1] = entry.source
+            else
+                results[#results + 1] = base_source or "[C]"
+            end
         elseif code == 97 then
-            local arity, variadic = builtin_info(target, "a")
+            local arity = type(entry.numparams) == "number" and entry.numparams
+                or base_arity or 0
+            local variadic
+            if type(entry.is_vararg) == "boolean" then
+                variadic = entry.is_vararg
+            else
+                variadic = base_variadic == true
+            end
             results[#results + 1] = arity
             results[#results + 1] = variadic
         end
     end
     return table.unpack(results, 1, #results)
+end
+local function getinfo_from_fake_entry(entry)
+    local target = type(entry.func) == "function" and entry.func or nil
+    local base_source, base_line, base_name
+    if target ~= nil then base_source, base_line, base_name = builtin_info(target, "sln") end
+    local source = type(entry.source) == "string" and entry.source or base_source or "[C]"
+    local name = type(entry.name) == "string" and entry.name or base_name or ""
+    local currentline = type(entry.currentline) == "number" and entry.currentline or -1
+    local arity, variadic = 0, false
+    if target ~= nil then
+        arity, variadic = builtin_info(target, "a")
+        arity, variadic = arity or 0, variadic == true
+    end
+    if type(entry.numparams) == "number" then arity = entry.numparams end
+    if type(entry.is_vararg) == "boolean" then variadic = entry.is_vararg end
+    local defined_line = target ~= nil and builtin_info(target, "l") or -1
+    local is_c = target ~= nil and native_iscclosure(target) or false
+    return {
+        source = source,
+        short_src = source,
+        what = is_c and "C" or "Lua",
+        currentline = currentline,
+        linedefined = is_c and -1 or (defined_line or -1),
+        lastlinedefined = -1,
+        name = name,
+        namewhat = "",
+        func = target or entry.func,
+        nups = target ~= nil and (__elixir_debug_nups(target) or 0) or 0,
+        nparams = arity,
+        numparams = arity,
+        isvararg = variadic,
+        is_vararg = variadic and 1 or 0,
+    }
 end
 
 local raw_newcclosure_native = newcclosure
@@ -7896,11 +7960,16 @@ local function info_impl(...)
     local options, option_error = validate_info_options(second, 2, argument_count >= 2)
     if options == nil then raise_argument_error(option_error) end
     if level > MAX_DEBUG_LEVEL then return end
-    local active = trampoline_shared.active
-    if active ~= nil and level >= 2 and builtin_info(3, "f") == active.target then
-        local entry = active.callstack[level - 1]
-        if type(entry) ~= "table" then return end
-        return fake_entry_info(entry, options)
+    local active = current_trampoline_active()
+    if active ~= nil and builtin_info(3, "f") == active.target then
+        if level == 1 and active.line ~= nil then
+            return fake_entry_info({ func = active.target, currentline = active.line }, options)
+        end
+        if level >= 2 then
+            local entry = active.callstack[level - 1]
+            if type(entry) ~= "table" then return end
+            return fake_entry_info(entry, options)
+        end
     end
     local raw = level + 2
     if level > 0 then
@@ -7923,6 +7992,9 @@ local function getinfo_impl(first, second, third)
         target = second
         arg_base = 1
     end
+    local active = current_trampoline_active()
+    local active_frame = active ~= nil and thread == nil and builtin_info(3, "f") == active.target
+    local spoof_current_line = nil
     local fn
     local is_frame = false
     local frame_raw = nil
@@ -7938,6 +8010,14 @@ local function getinfo_impl(first, second, third)
         local level = integer_argument(level_value)
         if level < 0 or level > MAX_DEBUG_LEVEL then return nil end
         is_frame = true
+        if active_frame then
+            if level >= 2 then
+                local entry = active.callstack[level - 1]
+                if type(entry) ~= "table" then return nil end
+                return getinfo_from_fake_entry(entry)
+            end
+            if level == 1 and active.line ~= nil then spoof_current_line = active.line end
+        end
         if thread ~= nil then
             frame_thread = thread
             frame_level = level
@@ -7978,6 +8058,7 @@ local function getinfo_impl(first, second, third)
     if is_frame and not is_c then
         current_line = active_or_defined_line or -1
     end
+    if spoof_current_line ~= nil then current_line = spoof_current_line end
     local linedefined = -1
     if not is_c then
         if is_frame then
@@ -8149,7 +8230,11 @@ local function error_impl(message, level)
 end
 
 local function getfenv_impl(first)
+    local active = current_trampoline_active()
     if type(first) == "function" then
+        if active ~= nil and active.env ~= nil and rawequal(first, active.target) then
+            return active.env
+        end
         if native_iscclosure(first) then
             return native_getfenv(0)
         end
@@ -8172,6 +8257,9 @@ local function getfenv_impl(first)
     local target = builtin_info(level + 2, "f")
     if target == nil then
         raise_argument_error("invalid argument #1 to 'getfenv' (invalid level)")
+    end
+    if active ~= nil and active.env ~= nil and rawequal(target, active.target) then
+        return active.env
     end
     if native_iscclosure(target) then
         return native_getfenv(0)
@@ -9665,33 +9753,49 @@ local raw_setthreadidentity = setthreadidentity
 local raw_checkcaller = checkcaller
 local raw_getcallingscript = getcallingscript
 local raw_getscriptfromthread = getscriptfromthread
+local raw_gettenv = gettenv
 local trampoline_shared = rawget(getgenv(), "__elixir_trampoline_shared")
 if type(trampoline_shared) ~= "table" then
     trampoline_shared = {}
     rawset(getgenv(), "__elixir_trampoline_shared", trampoline_shared)
 end
+if type(trampoline_shared.threads) ~= "table" then
+    trampoline_shared.threads = setmetatable({}, { __mode = "k" })
+end
+if type(trampoline_shared.active_for_thread) ~= "function" then
+    trampoline_shared.active_for_thread = function()
+        local thread = coroutine.running()
+        if thread ~= nil then return rawget(trampoline_shared.threads, thread) end
+        return rawget(trampoline_shared, "active")
+    end
+end
+local current_trampoline_active = trampoline_shared.active_for_thread
 function getthreadidentity()
-    local active = trampoline_shared.active
+    local active = current_trampoline_active()
     if active ~= nil and active.identity ~= nil then return active.identity end
     return raw_getthreadidentity()
 end
 getidentity, getthreadcontext = getthreadidentity, getthreadidentity
 function checkcaller()
-    local active = trampoline_shared.active
-    if active ~= nil and active.fake_thread ~= nil then return false end
+    local active = current_trampoline_active()
+    if active ~= nil and (active.fake_thread ~= nil or active.script ~= nil
+        or active.spoof_caller) then return false end
     return raw_checkcaller()
 end
 function getcallingscript()
-    local active = trampoline_shared.active
-    if active ~= nil and active.fake_thread ~= nil then
-        local ok, script = pcall(raw_getscriptfromthread, active.fake_thread)
-        if ok and script ~= nil then return script end
-        local env_ok, environment = pcall(gettenv, active.fake_thread)
-        if env_ok and type(environment) == "table" then
-            local sc = environment.script
-            if typeof(sc) == "Instance" then return sc end
+    local active = current_trampoline_active()
+    if active ~= nil then
+        if active.script ~= nil then return active.script end
+        if active.fake_thread ~= nil then
+            local ok, script = pcall(raw_getscriptfromthread, active.fake_thread)
+            if ok and script ~= nil then return script end
+            local env_ok, environment = pcall(raw_gettenv, active.fake_thread)
+            if env_ok and type(environment) == "table" then
+                local sc = environment.script
+                if typeof(sc) == "Instance" then return sc end
+            end
+            return nil
         end
-        return nil
     end
     return raw_getcallingscript()
 end
@@ -9699,29 +9803,77 @@ function trampolinecall(target, callstack, options, ...)
     assert(type(target) == "function", "trampolinecall expects a function")
     assert(type(callstack) == "table", "trampolinecall expects a call stack table")
     assert(type(options) == "table", "trampolinecall expects a thread options table")
-    local previous = trampoline_shared.active
-    local actual_target = target
-    local environment_option = rawget(options, "env")
-    if environment_option ~= nil then
-        assert(type(environment_option) == "table", "trampolinecall env must be a table")
-        if islclosure(target) then
-            local cloned = clonefunction(target)
-            assert(type(cloned) == "function", "trampolinecall could not clone the target")
-            local env_ok, reason = pcall(setfenv, cloned, environment_option)
-            assert(env_ok, reason)
-            actual_target = cloned
-        end
-    end
+    local script_option = rawget(options, "script")
     local identity_option = rawget(options, "identity")
     local thread_option = rawget(options, "thread")
+    local environment_option = rawget(options, "env")
+    local line_option = rawget(options, "__line")
+    if thread_option ~= nil then
+        assert(type(thread_option) == "thread", "trampolinecall thread must be a thread")
+        if script_option == nil then
+            local ok, script = pcall(raw_getscriptfromthread, thread_option)
+            if ok and typeof(script) == "Instance" then script_option = script end
+        end
+        if environment_option == nil then
+            local ok, environment = pcall(raw_gettenv, thread_option)
+            if ok and type(environment) == "table" then environment_option = environment end
+        end
+    end
+    if script_option ~= nil then
+        assert(typeof(script_option) == "Instance", "trampolinecall script must be an Instance")
+    end
+    if environment_option ~= nil then
+        assert(type(environment_option) == "table", "trampolinecall env must be a table")
+    end
+    if identity_option ~= nil then
+        assert(type(identity_option) == "number", "trampolinecall identity must be a number")
+        assert(identity_option == identity_option and identity_option == math.floor(identity_option)
+            and identity_option >= 2 and identity_option <= 8,
+            "trampolinecall identity must be an integer from 2 to 8")
+    end
+    if line_option ~= nil then
+        assert(type(line_option) == "number", "trampolinecall line must be a number")
+    end
+    local actual_target = target
+    if environment_option ~= nil and islclosure(target) then
+        local cloned = clonefunction(target)
+        assert(type(cloned) == "function", "trampolinecall could not clone the target")
+        local env_ok, reason = pcall(setfenv, cloned, environment_option)
+        assert(env_ok, reason)
+        actual_target = cloned
+    end
     local original_identity = raw_getthreadidentity()
-    local active = { target = actual_target, callstack = callstack,
-        identity = identity_option, fake_thread = thread_option }
-    trampoline_shared.active = active
-    if identity_option ~= nil then pcall(raw_setthreadidentity, identity_option) end
+    if identity_option ~= nil then
+        local changed, reason = raw_setthreadidentity(identity_option)
+        assert(changed ~= false, reason or "trampolinecall identity is out of range")
+    end
+    local thread = coroutine.running()
+    local function current_slot()
+        if thread ~= nil then return trampoline_shared.threads[thread] end
+        return trampoline_shared.active
+    end
+    local function set_slot(value)
+        if thread ~= nil then
+            trampoline_shared.threads[thread] = value
+        else
+            trampoline_shared.active = value
+        end
+    end
+    local previous = current_slot()
+    local active = {
+        target = actual_target,
+        callstack = callstack,
+        identity = identity_option,
+        fake_thread = thread_option,
+        script = script_option,
+        env = environment_option,
+        line = line_option,
+        spoof_caller = rawget(options, "__spoof_caller") == true,
+    }
+    set_slot(active)
     local results = table.pack(pcall(actual_target, ...))
     if identity_option ~= nil then pcall(raw_setthreadidentity, original_identity) end
-    trampoline_shared.active = previous
+    set_slot(previous)
     if results[1] then
         return true, table.unpack(results, 2, results.n)
     end
@@ -9876,6 +10028,378 @@ do
             rawset(table_, key, value)
         end)
     end
+end
+
+do
+    local syn = rawget(getgenv(), "syn")
+    assert(type(syn) == "table", "syn namespace is unavailable")
+    local value_typeof = typeof
+    local compare_instances = __synapse_compareinstances_raw
+    local invoke_trampoline = trampolinecall
+    local raw_getsenv = getsenv
+    local raw_getmenv = getmenv
+    local raw_getfenv = getfenv
+    local secure_loadstring = loadstring
+    local secure_setstackhidden = setstackhidden
+
+    local SEAL_PREFIX = "SYNSEAL1:"
+    local SEAL_MAX_SOURCE = 1024 * 1024
+    local SEAL_MAX_TOKEN = 2 * 1024 * 1024
+    local SEAL_KEY = "lfM2V79GafknpNcdmnFFEGbCwtIjbEi9G/gWiBn2jjM="
+    local seal_encrypt, seal_decrypt = crypt.encrypt, crypt.decrypt
+    local seal_hmac, seal_random = crypt.hmac, crypt.generatebytes
+
+    local function seal_equal(left, right)
+        if type(left) ~= "string" or type(right) ~= "string" or #left ~= #right then return false end
+        local difference = 0
+        for index = 1, #left do
+            difference = bit32.bor(difference,
+                bit32.bxor(string.byte(left, index), string.byte(right, index)))
+        end
+        return difference == 0
+    end
+
+    local function create_secure_function(source)
+        assert(type(source) == "string",
+            "bad argument #1 to 'create_secure_function' (string expected, got " .. type(source) .. ")")
+        assert(#source <= SEAL_MAX_SOURCE, "create_secure_function source exceeds 1 MiB")
+        local iv = seal_random(16)
+        local ciphertext, used_iv = seal_encrypt(source, SEAL_KEY, iv, "CTR")
+        assert(type(ciphertext) == "string" and type(used_iv) == "string",
+            "create_secure_function encryption failed")
+        local tag = seal_hmac(SEAL_KEY, used_iv .. "." .. ciphertext, "sha256")
+        return SEAL_PREFIX .. used_iv .. "." .. tag .. "." .. ciphertext
+    end
+
+    local function open_secure_function(sealed, operation)
+        assert(type(sealed) == "string",
+            "bad argument #1 to '" .. operation .. "' (string expected, got " .. type(sealed) .. ")")
+        assert(#sealed <= SEAL_MAX_TOKEN, operation .. " code is too large")
+        assert(string.sub(sealed, 1, #SEAL_PREFIX) == SEAL_PREFIX,
+            operation .. " expects code created by syn.create_secure_function")
+        local iv, tag, ciphertext = string.match(string.sub(sealed, #SEAL_PREFIX + 1),
+            "^([%w%+/=]+)%.([%w%+/=]+)%.([%w%+/=]+)$")
+        if iv == nil then error(operation .. " code is malformed", 2) end
+        local expected = seal_hmac(SEAL_KEY, iv .. "." .. ciphertext, "sha256")
+        if not seal_equal(expected, tag) then
+            error(operation .. " code failed integrity verification", 2)
+        end
+        local ok, source = pcall(seal_decrypt, ciphertext, SEAL_KEY, iv, "CTR")
+        if not ok or type(source) ~= "string" then
+            error(operation .. " code could not be opened", 2)
+        end
+        if #source > SEAL_MAX_SOURCE then error(operation .. " source exceeds 1 MiB", 2) end
+        return source
+    end
+
+    local function compile_secure_source(source)
+        local compiled, reason = secure_loadstring(source, "=syn.secure")
+        assert(type(compiled) == "function", reason or "secure function could not be compiled")
+        if type(secure_setstackhidden) == "function" then
+            pcall(secure_setstackhidden, compiled, true)
+        end
+        return compiled
+    end
+
+    local function run_secure_function(sealed)
+        local compiled = compile_secure_source(open_secure_function(sealed, "run_secure_function"))
+        compiled()
+        return nil
+    end
+
+    local function secrun(value)
+        if type(value) == "string" and string.sub(value, 1, #SEAL_PREFIX) == SEAL_PREFIX then
+            return run_secure_function(value)
+        end
+        assert(type(value) == "string",
+            "bad argument #1 to 'secrun' (string expected, got " .. type(value) .. ")")
+        assert(#value <= SEAL_MAX_SOURCE, "secrun source exceeds 1 MiB")
+        local compiled = compile_secure_source(value)
+        compiled()
+        return nil
+    end
+
+    local protect_state = nil
+
+    local function same_instance(left, right)
+        if rawequal(left, right) then return true end
+        if value_typeof(left) ~= "Instance" or value_typeof(right) ~= "Instance" then return false end
+        if type(compare_instances) == "function" then
+            local ok, equal = pcall(compare_instances, left, right)
+            return ok and equal == true
+        end
+        return left == right
+    end
+
+    local function ensure_protect_hook()
+        if protect_state ~= nil then return protect_state end
+        local state = { protected = {}, roots = {}, depth = 0 }
+        local previous_namecall = nil
+        local native_getnamecallmethod = getnamecallmethod
+        local native_is_executor = checkcaller
+        local hook_metamethod = hookmetamethod
+
+        local function is_protected(instance)
+            if state.protected[instance] == true then return true end
+            for _, root in ipairs(state.roots) do
+                if same_instance(root, instance) then return true end
+            end
+            return false
+        end
+        state.is_protected = is_protected
+
+        local function is_hidden_root(instance)
+            local current = instance
+            local steps = 0
+            while current ~= nil and steps < 4096 do
+                if is_protected(current) then return true end
+                local ok, parent = pcall(function() return current.Parent end)
+                if not ok then break end
+                current = parent
+                steps += 1
+            end
+            return false
+        end
+
+        local function raw_children(instance)
+            local ok, result = pcall(function() return instance:GetChildren() end)
+            if ok and type(result) == "table" then return result end
+            return {}
+        end
+
+        local function filter_children(list, root)
+            if type(list) ~= "table" then return list end
+            if is_hidden_root(root) then return {} end
+            local output = table.create(#list)
+            for index = 1, #list do
+                local child = list[index]
+                if not is_protected(child) then output[#output + 1] = child end
+            end
+            return output
+        end
+
+        local function filter_descendants(list, root)
+            if type(list) ~= "table" then return list end
+            if is_hidden_root(root) then return {} end
+            local output = {}
+            for index = 1, #list do
+                local item = list[index]
+                if not is_protected(item) then
+                    local hidden = false
+                    local ok, parent = pcall(function() return item.Parent end)
+                    if ok then
+                        local steps = 0
+                        while parent ~= nil and steps < 4096 do
+                            if same_instance(parent, root) then break end
+                            if is_protected(parent) then hidden = true; break end
+                            local next_ok, next_parent = pcall(function() return parent.Parent end)
+                            if not next_ok then break end
+                            parent = next_parent
+                            steps += 1
+                        end
+                    end
+                    if not hidden then output[#output + 1] = item end
+                end
+            end
+            return output
+        end
+
+        local function find_descendant(root, matcher, recursive)
+            if is_hidden_root(root) then return nil end
+            local queue = raw_children(root)
+            local index = 1
+            while index <= #queue do
+                local child = queue[index]
+                index += 1
+                if not is_protected(child) then
+                    if matcher(child) then return child end
+                    if recursive then
+                        local children = raw_children(child)
+                        for child_index = 1, #children do
+                            queue[#queue + 1] = children[child_index]
+                        end
+                    end
+                end
+            end
+            return nil
+        end
+
+        local function protected_namecall(self, ...)
+            if state.depth > 0 or #state.roots == 0 then return previous_namecall(self, ...) end
+            local method = native_getnamecallmethod()
+            if method ~= "GetChildren" and method ~= "GetDescendants"
+                and method ~= "FindFirstChild" and method ~= "FindFirstChildOfClass"
+                and method ~= "FindFirstChildWhichIsA" then
+                return previous_namecall(self, ...)
+            end
+            if native_is_executor() then return previous_namecall(self, ...) end
+            if method == "GetChildren" or method == "GetDescendants" then
+                local result = previous_namecall(self, ...)
+                if method == "GetChildren" then return filter_children(result, self) end
+                return filter_descendants(result, self)
+            end
+            local recursive
+            local matcher
+            if method == "FindFirstChild" then
+                local name = ...
+                if type(name) ~= "string" then return previous_namecall(self, ...) end
+                if select("#", ...) >= 2 then
+                    local flag = select(2, ...)
+                    if flag ~= nil and type(flag) ~= "boolean" then return previous_namecall(self, ...) end
+                    recursive = flag == true
+                else
+                    recursive = false
+                end
+                matcher = function(child) return child.Name == name end
+            elseif method == "FindFirstChildOfClass" then
+                local class_name = ...
+                if type(class_name) ~= "string" then return previous_namecall(self, ...) end
+                if select("#", ...) >= 2 then
+                    local flag = select(2, ...)
+                    if flag ~= nil and type(flag) ~= "boolean" then return previous_namecall(self, ...) end
+                    recursive = flag == true
+                else
+                    recursive = false
+                end
+                matcher = function(child) return child.ClassName == class_name end
+            elseif method == "FindFirstChildWhichIsA" then
+                local class_name = ...
+                if type(class_name) ~= "string" then return previous_namecall(self, ...) end
+                if select("#", ...) >= 2 then
+                    local flag = select(2, ...)
+                    if flag ~= nil and type(flag) ~= "boolean" then return previous_namecall(self, ...) end
+                    recursive = flag == true
+                else
+                    recursive = false
+                end
+                matcher = function(child) return child:IsA(class_name) == true end
+            else
+                return previous_namecall(self, ...)
+            end
+            state.depth += 1
+            local results = table.pack(pcall(find_descendant, self, matcher, recursive))
+            state.depth -= 1
+            if not results[1] then error(results[2], 0) end
+            return results[2]
+        end
+
+        local ok, hook_result = pcall(hook_metamethod, game, "__namecall", protected_namecall)
+        if not ok then error(hook_result, 0) end
+        previous_namecall = hook_result
+        protect_state = state
+        return state
+    end
+
+    local function protect_gui(gui)
+        assert(value_typeof(gui) == "Instance",
+            "bad argument #1 to 'protect_gui' (Instance expected, got " .. value_typeof(gui) .. ")")
+        local state = protect_state or ensure_protect_hook()
+        if state.is_protected(gui) then return nil end
+        state.protected[gui] = true
+        state.roots[#state.roots + 1] = gui
+        return nil
+    end
+
+    local function unprotect_gui(gui)
+        assert(value_typeof(gui) == "Instance",
+            "bad argument #1 to 'unprotect_gui' (Instance expected, got " .. value_typeof(gui) .. ")")
+        local state = protect_state
+        if state == nil or not state.is_protected(gui) then
+            error("bad argument #1 to 'unprotect_gui' (GUI is not protected)", 2)
+        end
+        local matching_keys = {}
+        for key in pairs(state.protected) do
+            if same_instance(key, gui) then matching_keys[#matching_keys + 1] = key end
+        end
+        for _, key in ipairs(matching_keys) do state.protected[key] = nil end
+        state.protected[gui] = nil
+        for index = #state.roots, 1, -1 do
+            if same_instance(state.roots[index], gui) then table.remove(state.roots, index) end
+        end
+        return nil
+    end
+
+    local function script_environment_for(script)
+        local class = script.ClassName
+        local ok, environment
+        if class == "ModuleScript" then
+            ok, environment = pcall(raw_getmenv, script)
+        else
+            ok, environment = pcall(raw_getsenv, script)
+        end
+        if ok and type(environment) == "table" then return environment end
+        return nil
+    end
+
+    local function script_line_limit(script)
+        local ok, source = pcall(function() return script.Source end)
+        if ok and type(source) == "string" then
+            local count = 1
+            for _ in string.gmatch(source, "\n") do count += 1 end
+            return count
+        end
+        return 1000
+    end
+
+    local function secure_call(func, script_or_options, ...)
+        assert(type(func) == "function",
+            "bad argument #1 to 'secure_call' (function expected, got " .. type(func) .. ")")
+        local script, environment, line_number
+        if value_typeof(script_or_options) == "Instance" then
+            script = script_or_options
+        elseif type(script_or_options) == "table" then
+            script = rawget(script_or_options, "Script")
+            environment = rawget(script_or_options, "Environment")
+            line_number = rawget(script_or_options, "LineNumber")
+        else
+            error("bad argument #2 to 'secure_call' (LocalScript, ModuleScript, or table expected, got "
+                .. value_typeof(script_or_options) .. ")", 2)
+        end
+        assert(value_typeof(script) == "Instance",
+            "bad argument #2 to 'secure_call' (Script must be an Instance)")
+        local class = script.ClassName
+        assert(class == "LocalScript" or class == "ModuleScript" or class == "Script",
+            "bad argument #2 to 'secure_call' (LocalScript or ModuleScript expected, got "
+            .. tostring(class) .. ")")
+        if environment ~= nil then
+            assert(type(environment) == "table", "secure_call Environment must be a table")
+        else
+            environment = script_environment_for(script)
+            if environment == nil then
+                local ok, fallback = pcall(raw_getfenv, func)
+                if ok and type(fallback) == "table" then environment = fallback end
+            end
+        end
+        if environment == nil then error("secure_call could not resolve the script environment", 2) end
+        if line_number ~= nil then
+            assert(type(line_number) == "number" and line_number == line_number
+                and line_number == math.floor(line_number) and line_number >= 1
+                and line_number <= 2147483647,
+                "secure_call LineNumber must be a positive integer")
+        else
+            line_number = math.random(1, script_line_limit(script))
+        end
+        local results = table.pack(invoke_trampoline(func, {}, {
+            script = script,
+            env = environment,
+            identity = 2,
+            __line = line_number,
+            __spoof_caller = true,
+        }, ...))
+        if not results[1] then error(results[2], 0) end
+        return table.unpack(results, 2, results.n)
+    end
+
+    syn.secure_call = secure_call
+    syn.protect_gui = protect_gui
+    syn.unprotect_gui = unprotect_gui
+    syn.create_secure_function = create_secure_function
+    syn.run_secure_function = run_secure_function
+    syn.secrun = secrun
+    syn.run_secure_lua = run_secure_function
+    syn.trampoline_call = invoke_trampoline
+    syn.trampolinecall = invoke_trampoline
+    rawset(getgenv(), "syn", syn)
 end
 
 -- @wrapper actor.WRAPPER

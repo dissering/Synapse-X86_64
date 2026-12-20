@@ -46,6 +46,28 @@ type RequestResponse = {
     Body: string?,
 }
 
+type SecureCallOptions = {
+    Script: LuaSourceContainer,
+    Environment: { [any]: any }?,
+    LineNumber: number?,
+}
+
+type TrampolineFrame = {
+    currentline: number?,
+    func: ((...any) -> ...any)?,
+    source: string?,
+    name: string?,
+    numparams: number?,
+    is_vararg: boolean?,
+}
+
+type TrampolineOptions = {
+    script: LuaSourceContainer?,
+    identity: number?,
+    env: { [any]: any }?,
+    thread: thread?,
+}
+
 -- Native Instance helpers installed before init.lua runs.
 declare function __synapse_cloneref_raw(instance: Instance): Instance
 declare function __synapse_compareinstances_raw(a: Instance, b: Instance): boolean
@@ -161,4 +183,25 @@ declare elixir: {
     NATIVES: { string },
     native: (name: string, ...any) -> ...any,
     has: (name: string) -> boolean,
+}
+
+declare syn: {
+    cache_replace: (obj: Instance, replacement: Instance) -> (),
+    cache_invalidate: (obj: Instance) -> (),
+    set_thread_identity: (identity: number) -> (),
+    get_thread_identity: () -> number,
+    is_cached: (obj: Instance) -> boolean,
+    write_clipboard: (content: string) -> (),
+    queue_on_teleport: (code: string) -> (),
+    protect_gui: (gui: Instance) -> (),
+    unprotect_gui: (gui: Instance) -> (),
+    is_beta: () -> boolean,
+    crypt: any,
+    crypto: any,
+    request: (options: RequestOptions) -> RequestResponse,
+    secure_call: (callback: (...any) -> ...any, scriptOrOptions: (LuaSourceContainer | SecureCallOptions), ...any) -> ...any,
+    create_secure_function: (code: string) -> string,
+    run_secure_function: (code: string) -> (),
+    secrun: (code: string) -> (),
+    trampoline_call: (target: (...any) -> ...any, callstack: { TrampolineFrame }, options: TrampolineOptions, ...any) -> (boolean, ...any),
 }

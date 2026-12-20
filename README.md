@@ -20,6 +20,18 @@ On startup, Synapse X checks the latest release from `https://api.github.com/rep
 
 `decompile` and `decompile_bytecode` use the built-in **Synapse v2.7** decompiler. It runs inside the executor process with dedicated worker and decompile stacks, so there is no local HTTP server, no port 3000, and no temporary executable extraction. The decompiler is fast, parallel, and always available when the executor environment is loaded.
 
+## Syn library
+
+The `syn` namespace covers the Synapse library surface:
+
+- cache helpers: `cache_replace`, `cache_invalidate`, `is_cached`
+- execution context: `get_thread_identity`, `set_thread_identity`, `is_beta`
+- clipboard, teleport queue and HTTP: `write_clipboard`, `queue_on_teleport`, `request`
+- cryptography aliases: `crypt` and `crypto`
+- GUI protection: `protect_gui` and `unprotect_gui` hide a protected GUI subtree from recursive `FindFirstChild`-style queries made by non-executor contexts
+- context spoofing: `secure_call` calls a function with a script's environment, script association, identity and spoofed line number, with `Script` table options plus optional `Environment` and `LineNumber`
+- protected code strings: `create_secure_function`, `run_secure_function` and `secrun` seal, verify and execute source strings
+
 ## Source layout
 
 - `rust/` - Rust workspace: executor, guest VM engine, native modules, modified Luau environment (`rust/env/init.lua`), vendor sources, and the embedded decompiler source under `rust/vendor/synapse-decompiler/`.
