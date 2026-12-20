@@ -9,8 +9,6 @@
     <AssemblyName>Synapse X</AssemblyName>
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
     <UseWindowsForms>True</UseWindowsForms>
-    <UseWPF>true</UseWPF>
-    <ImportWindowsDesktopTargets>true</ImportWindowsDesktopTargets>
     <Platforms>AnyCPU;x64</Platforms>
   </PropertyGroup>
   <PropertyGroup>
@@ -18,7 +16,6 @@
     <PlatformTarget>x64</PlatformTarget>
     <StartupObject>Synapse_X.Program</StartupObject>
     <ExecutorDllPath Condition="'$(ExecutorDllPath)' == ''">$(MSBuildProjectDirectory)\..\..\..\rust\target\release\synapse_x_executor.dll</ExecutorDllPath>
-    <TovekRoot>$(MSBuildProjectDirectory)\..\..\..\tools\tovek\bin\Tovek-V2.7-windows-x86_64</TovekRoot>
   </PropertyGroup>
   <ItemGroup>
     <None Remove="Resources\ace.js" />
@@ -39,26 +36,13 @@
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="$(ExecutorDllPath)" LogicalName="Synapse_X.Payload.Executor" />
-    <Content Include="$(TovekRoot)\web-server.exe" Link="tovek\web-server.exe"
-             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"
-             ExcludeFromSingleFile="true" />
-    <Content Include="$(TovekRoot)\luau-lifter.exe" Link="tovek\luau-lifter.exe"
-             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"
-             ExcludeFromSingleFile="true" />
-    <Content Include="$(TovekRoot)\LICENSE.txt" Link="tovek\LICENSE.txt"
-             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"
-             ExcludeFromSingleFile="true" />
   </ItemGroup>
   <Target Name="VerifyBundledPayloads" BeforeTargets="CoreCompile">
     <Error Condition="!Exists('$(ExecutorDllPath)')" Text="Executor DLL is missing: $(ExecutorDllPath)" />
-    <Error Condition="!Exists('$(TovekRoot)\web-server.exe')" Text="Tovek web server is missing: $(TovekRoot)" />
-    <Error Condition="!Exists('$(TovekRoot)\luau-lifter.exe')" Text="Tovek Luau lifter is missing: $(TovekRoot)" />
   </Target>
   <ItemGroup>
-    <PackageReference Include="Microsoft.CSharp" Version="4.7.0" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2646-prerelease" />
     <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
-    <PackageReference Include="System.Data.DataSetExtensions" Version="4.6.0-preview3.19128.7" />
     <PackageReference Include="TabControl" Version="2.1.2" />
   </ItemGroup>
   <ItemGroup>

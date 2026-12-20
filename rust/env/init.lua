@@ -2347,7 +2347,11 @@ do return elixir end
                                                                              
                                                                            
                                 
-local TOVEK_URL = "http://127.0.0.1:3000/decompile/raw"
+local decompile_start = __elixir_decompile_start
+local decompile_poll = __elixir_decompile_poll
+local decompile_cancel = __elixir_decompile_cancel
+assert(type(decompile_start) == "function" and type(decompile_poll) == "function",
+    "Synapse v2.7 decompiler is unavailable")
 
 function decompile_bytecode(bytecode, script_name, encode_key)
     assert(type(bytecode) == "string", "decompile_bytecode expects bytecode")
@@ -2357,21 +2361,22 @@ function decompile_bytecode(bytecode, script_name, encode_key)
         "encode key must be an odd integer from 1 to 255")
     local name = script_name or "=decompile"
     assert(not string.find(name, "[\r\n]"), "script name cannot contain a newline")
-
-    local response = request({
-        Url = TOVEK_URL,
-        Method = "POST",
-        Headers = {
-            ["Content-Type"] = "application/octet-stream",
-            ["X-Script-Name"] = name,
-            ["X-Encode-Key"] = tostring(key),
-        },
-        Body = bytecode,
-    })
-    assert(type(response) == "table", "Tovek returned no response")
-    assert(response.StatusCode == 200,
-        "Tovek HTTP " .. tostring(response.StatusCode) .. ": " .. tostring(response.Body))
-    return response.Body
+    assert(coroutine.isyieldable(),
+        "Synapse v2.7 decompiler requires a yieldable thread; call it from task.spawn or task.defer")
+    local job, reason = decompile_start(bytecode, name, key)
+    if not job then error(reason or "Synapse v2.7 decompiler could not start", 2) end
+    while true do
+        local ready, ok, payload = decompile_poll(job)
+        if ready then
+            if ok then return payload end
+            error(payload or "Synapse v2.7 decompiler failed", 2)
+        end
+        local waited, wait_error = pcall(task.wait, 0.002)
+        if not waited then
+            if type(decompile_cancel) == "function" then pcall(decompile_cancel, job) end
+            error(wait_error or "Synapse v2.7 decompiler wait failed", 2)
+        end
+    end
 end
 
 local function fallback_decompile(script, bytecode, name)
@@ -2415,16 +2420,8 @@ function decompile(script)
         local ok, full_name = pcall(function() return script:GetFullName() end)
         name = ok and full_name or "=script"
     end
-    local available = false
-    local native_available = rawget(getgenv(), "__elixir_tovek_available_raw")
-    if type(native_available) == "function" then
-        local ok, result = pcall(native_available)
-        available = ok and result == true
-    end
-    if available then
-        local ok, result = pcall(decompile_bytecode, bytecode, name, nil)
-        if ok then return result end
-    end
+    local ok, result = pcall(decompile_bytecode, bytecode, name, nil)
+    if ok then return result end
     return fallback_decompile(script, bytecode, name)
 end
 
@@ -4827,7 +4824,7 @@ local GLOBAL_ENV = getgenv and getgenv() or _G or shared
 --- @field ShowStatus boolean -- ___Default:___ true
 --- @field Callback function -- If set, the serialized data will be sent to the callback function instead of to file. ___Default:___ false
 --- @field mode string -- Valid modes: full, optimized, scripts. Change this to invalid mode like "invalid" if you only want ExtraInstances. "optimized" mode is **NOT** supported with *@Object* option. ___Default:___ `"optimized"`
---- @field Decompile boolean -- Opt-in script decompilation using the configured local Tovek service. ___Default:___ false
+--- @field Decompile boolean -- Opt-in script decompilation using the built-in Synapse v2.7 decompiler. ___Default:___ false
 --- @field scriptcache boolean -- Use decompiled script cache to avoid decompiling duplicate scripts. ___Default:___ true
 --- @field DecompileTimeout number -- If the decompilation run time exceeds this value it gets cancelled. Set to -1 to disable timeout (unreliable). ___Default:___ 10
 --- @field DecompileJobless boolean -- Includes already decompiled code in the output. No new scripts are decompiled. ___Default:___ false
@@ -5088,7 +5085,7 @@ local function synsaveinstance(CustomOptions, CustomOptions2)
 
 	local OPTIONS = {
 		mode = "optimized",
-		Decompile = false, -- Opt in when the local Tovek service is running.
+		Decompile = false, -- Opt in when using the built-in Synapse v2.7 decompiler.
 		scriptcache = true,
 		-- decomptype = "",
 		DecompileTimeout = 10,

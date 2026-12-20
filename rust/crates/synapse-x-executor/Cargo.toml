@@ -8,6 +8,8 @@ rust-version.workspace = true
 elixir-win = { path = "../elixir-win" }
 elixir-guest = { path = "../elixir-guest" }
 synapse-x-native-core = { path = "../synapse-x-native-core" }
+synapse-decompiler = { path = "../../vendor/synapse-decompiler/decompiler" }
+mimalloc = "0.1.52"
 sha3 = "0.10"
 xxhash-rust = { version = "0.8", features = ["xxh32"] }
 zstd = "0.13"

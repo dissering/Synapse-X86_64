@@ -164,13 +164,6 @@ fn result_bool(lua_state: usize, result: Result<(), String>) -> i32 {
         Err(reason) => push_error(lua_state, &reason),
     }
 }
-unsafe extern "sysv64" fn tovek_available_raw(lua_state: usize) -> i32 {
-    let _fs = FsRestore::new();
-    let address = std::net::SocketAddr::from(([127, 0, 0, 1], 3000));
-    let available = std::net::TcpStream::connect_timeout(
-        &address, std::time::Duration::from_millis(30)).is_ok();
-    push_cell(lua_state, u64::from(available), TAG_BOOLEAN)
-}
 fn os_error(operation: &str) -> String { format!("{operation}: {}", std::io::Error::last_os_error()) }
 fn dialogs() -> &'static Mutex<HashMap<u64, Option<Result<i32, String>>>> {
     DIALOGS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -373,7 +366,6 @@ pub fn register() -> Result<(), String> {
             (c"__elixir_message_box_poll", message_box_poll_raw),
             (c"__elixir_mouse_input", mouse_input_raw),
             (c"__elixir_getpid_raw", getpid_raw),
-            (c"__elixir_tovek_available_raw", tovek_available_raw),
         ] {
             push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());

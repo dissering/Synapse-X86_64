@@ -1,0 +1,30 @@
+[package]
+name = "synapse-decompiler"
+version = "2.7.0"
+edition = "2024"
+license = "MIT"
+description = "Built-in Synapse v2.7 Luau decompiler"
+
+[lib]
+name = "synapse_decompiler"
+path = "src/lib.rs"
+
+[dependencies]
+num_enum = "0.5.6"
+nom = "7.1.0"
+nom-leb128 = "0.2.0"
+anyhow = { version = "1.0.53", features = ["backtrace"] }
+cfg = { package = "synapse-decompiler-cfg", path = "../cfg" }
+ast = { package = "synapse-decompiler-ast", path = "../ast" }
+restructure = { package = "synapse-decompiler-restructure", path = "../restructure" }
+rustc-hash = "1.0"
+either = "1.6.1"
+petgraph = { path = "../petgraph" }
+itertools = "0.10.5"
+by_address = "1.1.0"
+rayon = "1.5.3"
+triomphe = "0.1.8"
+parking_lot = "0.12.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"

@@ -38,12 +38,7 @@ namespace Synapse_X
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            try
-            {
-                TovekServer.EnsureStarted();
-                Application.Run(new SynapseX());
-            }
-            finally { TovekServer.StopOwnedServer(); }
+            Application.Run(new SynapseX());
         }
 
         private static Assembly CurrentDomain_AssemblyResolve(object sender, ResolveEventArgs args)

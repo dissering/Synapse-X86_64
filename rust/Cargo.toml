@@ -6,7 +6,13 @@ members = [
     "crates/synapse-x-native-core",
     "crates/synapse-x-executor",
     "crates/elixir-inject",
+    "vendor/synapse-decompiler/ast",
+    "vendor/synapse-decompiler/cfg",
+    "vendor/synapse-decompiler/restructure",
+    "vendor/synapse-decompiler/decompiler",
+    "vendor/synapse-decompiler/petgraph",
 ]
+exclude = ["vendor/libmimalloc-sys"]
 
 [workspace.package]
 version = "1.0.0"
@@ -15,9 +21,11 @@ rust-version = "1.77"
 license = "MIT"
 
 [profile.release]
-opt-level = 2
-debug = 1
-strip = false
-panic = "abort"
-lto = false
-codegen-units = 256
+opt-level = 3
+debug = 0
+strip = "symbols"
+lto = true
+codegen-units = 1
+
+[patch.crates-io]
+libmimalloc-sys = { path = "vendor/libmimalloc-sys" }

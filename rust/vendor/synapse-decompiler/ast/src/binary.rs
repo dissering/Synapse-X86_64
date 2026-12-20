@@ -1,0 +1,444 @@
+use std::fmt;
+
+use crate::{Literal, LocalRw, RValue, RcLocal, Reduce, SideEffects, Traverse};
+
+use super::{Unary, UnaryOperation};
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Copy, Clone)]
+pub enum BinaryOperation {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    Concat,
+    Equal,
+    NotEqual,
+    LessThanOrEqual,
+    GreaterThanOrEqual,
+    LessThan,
+    GreaterThan,
+    And,
+    Or,
+    IDiv,
+}
+
+impl BinaryOperation {
+    pub fn is_comparator(&self) -> bool {
+        matches!(
+            self,
+            BinaryOperation::Equal
+                | BinaryOperation::NotEqual
+                | BinaryOperation::LessThanOrEqual
+                | BinaryOperation::GreaterThanOrEqual
+                | BinaryOperation::LessThan
+                | BinaryOperation::GreaterThan
+        )
+    }
+}
+
+/// True when `r` is statically known to evaluate to a `boolean` value, so that
+/// wrapping/unwrapping it in `and`/`or`/`not` cannot change which concrete value
+/// it produces (only its truthiness, which is already pinned by being boolean).
+///
+/// Conservative by design: an `_ => false` under-approximation is always safe —
+/// callers only use a `true` result to *skip* a coercion that would be a no-op,
+/// never to perform a rewrite that depends on a `false` answer.
+///
+/// `not X` is always boolean regardless of `X`. Method names alone are not type
+/// proofs: an arbitrary table can expose an `IsA` method returning any value.
+/// Whether `r` always yields a boolean.
+pub fn is_boolean(r: &RValue) -> bool {
+    match r {
+        RValue::Binary(binary) if binary.operation.is_comparator() => true,
+        RValue::Binary(Binary {
+            left,
+            right,
+            operation: BinaryOperation::And | BinaryOperation::Or,
+            ..
+        }) => is_boolean(left) && is_boolean(right),
+        RValue::Unary(unary) if unary.operation == crate::UnaryOperation::Not => true,
+        RValue::Literal(Literal::Boolean(_)) => true,
+        // strings, numbers and tables are intentionally not matched: callers run
+        // after reduce_condition, so a constant would already be folded.
+        _ => false,
+    }
+}
+
+impl fmt::Display for BinaryOperation {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "{}",
+            match self {
+                BinaryOperation::Add => "+",
+                BinaryOperation::Sub => "-",
+                BinaryOperation::Mul => "*",
+                BinaryOperation::Div => "/",
+                BinaryOperation::Mod => "%",
+                BinaryOperation::Pow => "^",
+                BinaryOperation::Concat => "..",
+                BinaryOperation::Equal => "==",
+                BinaryOperation::NotEqual => "~=",
+                BinaryOperation::LessThanOrEqual => "<=",
+                BinaryOperation::GreaterThanOrEqual => ">=",
+                BinaryOperation::LessThan => "<",
+                BinaryOperation::GreaterThan => ">",
+                BinaryOperation::And => "and",
+                BinaryOperation::Or => "or",
+                BinaryOperation::IDiv => "//",
+            }
+        )
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Binary {
+    pub node_origin: crate::node_origins::Origin,
+    pub left: Box<RValue>,
+    pub right: Box<RValue>,
+    pub operation: BinaryOperation,
+}
+
+impl Traverse for Binary {
+    fn visit_rvalues<'a>(&'a self, visit: &mut dyn FnMut(&'a crate::RValue) -> bool) -> bool {
+        visit(&self.left) && visit(&self.right)
+    }
+
+    fn visit_rvalues_mut<'a>(&'a mut self, visit: &mut dyn FnMut(&'a mut crate::RValue) -> bool) -> bool {
+        visit(&mut self.left) && visit(&mut self.right)
+    }
+
+    fn rvalues_mut(&mut self) -> Vec<&mut RValue> {
+        vec![&mut self.left, &mut self.right]
+    }
+
+    fn rvalues(&self) -> Vec<&RValue> {
+        vec![&self.left, &self.right]
+    }
+}
+
+impl SideEffects for Binary {
+    fn has_side_effects(&self) -> bool {
+        // An operator on operands that are themselves effect-free is treated as
+        // effect-free. Arithmetic/concat/comparison can in principle invoke a
+        // metamethod, but real (non-adversarial) code operates on numbers and
+        // strings, so propagating effects from the operands matches the And/Or
+        // arm's existing behavior and lets single-use temporaries inline back
+        // into their use site instead of exploding into `local vN = ...` chains.
+        self.left.has_side_effects() || self.right.has_side_effects()
+    }
+}
+
+/// `(p and x) and x` is `p and x` for a pure `x`, and likewise for `or`: once
+/// the first `x` runs, the second repeats its value.
+fn repeats_last_operand(left: &RValue, right: &RValue, operation: BinaryOperation) -> bool {
+    matches!(operation, BinaryOperation::And | BinaryOperation::Or)
+        && matches!(left, RValue::Binary(inner) if inner.operation == operation && *inner.right == *right)
+        && crate::is_total_pure(right)
+}
+
+/// `a and (a and b)` / `a or (a or b)` with a pure `a`: the inner test of
+/// `a` repeats the outer one and decides nothing.
+fn repeats_first_operand(left: &RValue, right: &RValue, operation: BinaryOperation) -> bool {
+    matches!(operation, BinaryOperation::And | BinaryOperation::Or)
+        && matches!(right, RValue::Binary(inner) if inner.operation == operation && *inner.left == *left)
+        && crate::is_total_pure(left)
+}
+
+impl<'a: 'b, 'b> Reduce for Binary {
+    fn reduce(self) -> RValue {
+        // TODO: true == true, true == false, etc.
+        // really anything without side effects should be true if l == r
+        // Retain storage while reducing the owned children. The unchanged
+        // fallback reinstalls them instead of allocating two replacement boxes.
+        let mut left_box = self.left;
+        let mut right_box = self.right;
+        let left = std::mem::replace(left_box.as_mut(), Literal::Nil.into()).reduce();
+        let right = std::mem::replace(right_box.as_mut(), Literal::Nil.into()).reduce();
+        match (left, right, self.operation) {
+            (
+                RValue::Unary(Unary {
+                    operation: UnaryOperation::Not,
+                    value: left,
+                    ..
+                }),
+                RValue::Unary(Unary {
+                    operation: UnaryOperation::Not,
+                    value: right,
+                    ..
+                }),
+                BinaryOperation::And | BinaryOperation::Or,
+            ) => Unary {
+                node_origin: Default::default(),
+                value: Box::new(
+                    Binary {
+                        node_origin: Default::default(),
+                        left,
+                        right,
+                        operation: if self.operation == BinaryOperation::And {
+                            BinaryOperation::Or
+                        } else {
+                            BinaryOperation::And
+                        },
+                    }
+                    .into(),
+                ),
+                operation: UnaryOperation::Not,
+            }
+            .into(),
+            (
+                RValue::Literal(Literal::Boolean(left)),
+                RValue::Literal(Literal::Boolean(right)),
+                BinaryOperation::And | BinaryOperation::Or,
+            ) => Literal::Boolean(if self.operation == BinaryOperation::And {
+                left && right
+            } else {
+                left || right
+            })
+            .into(),
+            (
+                RValue::Literal(Literal::Boolean(left)),
+                right,
+                BinaryOperation::And | BinaryOperation::Or,
+            ) => match self.operation {
+                BinaryOperation::And if !left => RValue::Literal(Literal::Boolean(false)),
+                BinaryOperation::And => right.reduce(),
+                BinaryOperation::Or if left => RValue::Literal(Literal::Boolean(true)),
+                BinaryOperation::Or => right.reduce(),
+                _ => unreachable!(),
+            },
+            // A logical expression snapshots a local before later operands run;
+            // a bare local can instead be read after a callback changes its cell.
+            (left, right, BinaryOperation::And | BinaryOperation::Or)
+                if !matches!(&left, RValue::Local(_))
+                    && crate::is_total_pure(&left) && crate::is_total_pure(&right) && left == right =>
+            {
+                left
+            }
+            (
+                RValue::Binary(binary),
+                RValue::Literal(Literal::Boolean(false)),
+                BinaryOperation::Or,
+            ) if binary.operation == BinaryOperation::And
+                && matches!(
+                    &*binary.left,
+                    RValue::Unary(Unary { operation: UnaryOperation::Not, .. })
+                )
+                && matches!(&*binary.right, RValue::Literal(Literal::Boolean(true))) =>
+            {
+                *binary.left
+            }
+            // TODO: concat numbers
+            (
+                RValue::Literal(Literal::String(left)),
+                RValue::Literal(Literal::String(right)),
+                BinaryOperation::Concat,
+            ) => RValue::Literal(Literal::String(
+                left.into_iter().chain(right.into_iter()).collect(),
+            )),
+            (left, right, operation) if repeats_last_operand(&left, &right, operation) => left,
+            (left, right, operation) if repeats_first_operand(&left, &right, operation) => right,
+            (left, right, operation) => {
+                *left_box = left;
+                *right_box = right;
+                Self { node_origin: Default::default(), left: left_box, right: right_box, operation }.into()
+            }
+        }
+    }
+
+    fn reduce_condition(self) -> RValue {
+        let mut left_box = self.left;
+        let mut right_box = self.right;
+        let conditions = matches!(self.operation, BinaryOperation::And | BinaryOperation::Or);
+        let left = std::mem::replace(left_box.as_mut(), Literal::Nil.into());
+        let left = if conditions { left.reduce_condition() } else { left.reduce() };
+        let right = std::mem::replace(right_box.as_mut(), Literal::Nil.into());
+        let right = if conditions { right.reduce_condition() } else { right.reduce() };
+        match (left, right, self.operation) {
+            (
+                RValue::Unary(Unary {
+                    operation: UnaryOperation::Not,
+                    value: left,
+                    ..
+                }),
+                RValue::Unary(Unary {
+                    operation: UnaryOperation::Not,
+                    value: right,
+                    ..
+                }),
+                BinaryOperation::And | BinaryOperation::Or,
+            ) => Unary {
+                node_origin: Default::default(),
+                value: Box::new(
+                    Binary {
+                        node_origin: Default::default(),
+                        left,
+                        right,
+                        operation: if self.operation == BinaryOperation::And {
+                            BinaryOperation::Or
+                        } else {
+                            BinaryOperation::And
+                        },
+                    }
+                    .into(),
+                ),
+                operation: UnaryOperation::Not,
+            }
+            .into(),
+            (
+                RValue::Literal(Literal::Boolean(left)),
+                RValue::Literal(Literal::Boolean(right)),
+                BinaryOperation::And | BinaryOperation::Or,
+            ) => Literal::Boolean(if self.operation == BinaryOperation::And {
+                left && right
+            } else {
+                left || right
+            })
+            .into(),
+            (
+                RValue::Literal(Literal::Boolean(left)),
+                right,
+                BinaryOperation::And | BinaryOperation::Or,
+            ) => match self.operation {
+                BinaryOperation::And if !left => RValue::Literal(Literal::Boolean(false)),
+                BinaryOperation::And => right.reduce(),
+                BinaryOperation::Or if left => RValue::Literal(Literal::Boolean(true)),
+                BinaryOperation::Or => right.reduce(),
+                _ => unreachable!(),
+            },
+            (
+                left,
+                RValue::Literal(Literal::Boolean(right)),
+                BinaryOperation::And | BinaryOperation::Or,
+            ) => match self.operation {
+                // `X and true` -> X, `X or false` -> X: the literal is the
+                // identity here, so X is preserved.
+                BinaryOperation::And if right => left.reduce(),
+                BinaryOperation::Or if !right => left.reduce(),
+                // `X and false` -> false, `X or true` -> true: the literal decides
+                // the result, but X (the LEFT operand) is ALWAYS evaluated in Lua,
+                // so it may only be dropped when it is both side-effect-free and
+                // unable to raise; otherwise keep `X <op> <literal>` so X still
+                // runs. `has_side_effects()` alone misses indexing, arithmetic,
+                // and dynamic table-key errors.
+                _ if crate::is_total_pure(&left) => RValue::Literal(Literal::Boolean(right)),
+                operation => {
+                    *left_box = left;
+                    *right_box = RValue::Literal(Literal::Boolean(right));
+                    Self { node_origin: Default::default(), left: left_box, right: right_box, operation }.into()
+                }
+            },
+            // TODO: concat numbers
+            (
+                RValue::Literal(Literal::String(left)),
+                RValue::Literal(Literal::String(right)),
+                BinaryOperation::Concat,
+            ) => RValue::Literal(Literal::String(
+                left.into_iter().chain(right.into_iter()).collect(),
+            )),
+            (left, right, operation) if repeats_last_operand(&left, &right, operation) => left,
+            (left, right, operation) if repeats_first_operand(&left, &right, operation) => right,
+            (left, right, operation) => {
+                *left_box = left;
+                *right_box = right;
+                Self { node_origin: Default::default(), left: left_box, right: right_box, operation }.into()
+            }
+        }
+    }
+}
+
+impl Binary {
+    pub fn new(left: RValue, right: RValue, operation: BinaryOperation) -> Self {
+        Self {
+            node_origin: Default::default(),
+            left: Box::new(left),
+            right: Box::new(right),
+            operation,
+        }
+    }
+
+    pub fn precedence(&self) -> usize {
+        match self.operation {
+            BinaryOperation::Pow => 8,
+            BinaryOperation::Mul
+            | BinaryOperation::Div
+            | BinaryOperation::Mod
+            | BinaryOperation::IDiv => 6,
+            BinaryOperation::Add | BinaryOperation::Sub => 5,
+            BinaryOperation::Concat => 4,
+            BinaryOperation::LessThan
+            | BinaryOperation::GreaterThan
+            | BinaryOperation::LessThanOrEqual
+            | BinaryOperation::GreaterThanOrEqual
+            | BinaryOperation::Equal
+            | BinaryOperation::NotEqual => 3,
+            BinaryOperation::And => 2,
+            BinaryOperation::Or => 1,
+        }
+    }
+
+    pub fn right_associative(&self) -> bool {
+        matches!(
+            self.operation,
+            BinaryOperation::Pow | BinaryOperation::Concat
+        )
+    }
+
+    /// Whether the left operand prints parenthesized. A comparison inside a
+    /// comparison is, though left association needs none: `(a == b) == c`
+    /// says what `a == b == c` leaves the reader to work out.
+    pub fn left_group(&self) -> bool {
+        self.precedence() > self.left.precedence()
+            || (self.precedence() == self.left.precedence() && self.right_associative())
+            || (self.operation.is_comparator()
+                && matches!(self.left.as_ref(), RValue::Binary(left) if left.operation.is_comparator()))
+    }
+
+    pub fn right_group(&self) -> bool {
+        self.precedence() > self.right.precedence()
+            || (self.precedence() == self.right.precedence() && !self.right_associative())
+    }
+}
+
+impl LocalRw for Binary {
+    fn visit_local_reads<'a>(&'a self, visit: &mut dyn FnMut(&'a RcLocal) -> bool) -> bool {
+        self.left.visit_local_reads(visit) && self.right.visit_local_reads(visit)
+    }
+
+    fn values_read(&self) -> Vec<&RcLocal> {
+        crate::local::collect_reads(self)
+    }
+
+    fn visit_local_reads_mut<'a>(&'a mut self, visit: &mut dyn FnMut(&'a mut RcLocal) -> bool) -> bool {
+        self.left.visit_local_reads_mut(visit) && self.right.visit_local_reads_mut(visit)
+    }
+
+    fn values_read_mut(&mut self) -> Vec<&mut RcLocal> {
+        crate::local::collect_reads_mut(self)
+    }
+}
+
+impl fmt::Display for Binary {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let parentheses = |group: bool, rvalue: &RValue| {
+            if group {
+                format!("({})", rvalue)
+            } else {
+                format!("{}", rvalue)
+            }
+        };
+
+        write!(
+            f,
+            "{} {} {}",
+            parentheses(self.left_group(), self.left.as_ref()),
+            self.operation,
+            parentheses(self.right_group(), self.right.as_ref()),
+        )
+    }
+}
+
+
+crate::node_origins::semantic_debug!(Binary; left,right,operation);

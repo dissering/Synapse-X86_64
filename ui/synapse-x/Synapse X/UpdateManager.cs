@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -14,9 +13,8 @@ namespace Synapse_X
 {
     internal static class UpdateManager
     {
-        internal const string CurrentVersion = "v0.1.0";
+        internal const string CurrentVersion = "v0.2.0";
         private const string ReleasesApiUrl = "https://api.github.com/repos/dissering/Synapse-X86_64/releases/latest";
-        private static readonly string[] TovekAssetNames = { "web-server.exe", "luau-lifter.exe", "LICENSE.txt" };
         private static int checking;
 
         internal static async Task CheckForUpdatesAsync(IWin32Window owner)
@@ -49,7 +47,9 @@ namespace Synapse_X
                     if (answer != DialogResult.Yes) return;
 
                     JArray assets = release["assets"] as JArray;
-                    JObject exeAsset = FindAsset(assets, "Synapse X.exe");
+                    JObject exeAsset = FindAsset(assets, "Synapse X.exe")
+                        ?? FindAsset(assets, "Synapse.X.exe")
+                        ?? FindAsset(assets, "SynapseX.exe");
                     if (exeAsset == null)
                     {
                         exeAsset = assets?.FirstOrDefault(asset =>
@@ -71,19 +71,10 @@ namespace Synapse_X
 
                     string workingDirectory = Path.Combine(Path.GetTempPath(), "SynapseXUpdate-" + Guid.NewGuid().ToString("N"));
                     string payloadDirectory = Path.Combine(workingDirectory, "payload");
-                    string tovekDirectory = Path.Combine(payloadDirectory, "tovek");
-                    Directory.CreateDirectory(tovekDirectory);
+                    Directory.CreateDirectory(payloadDirectory);
                     try
                     {
                         await DownloadAssetAsync(client, exeAsset, Path.Combine(payloadDirectory, "Synapse X.exe")).ConfigureAwait(true);
-                        foreach (string tovekName in TovekAssetNames)
-                        {
-                            JObject tovekAsset = FindAsset(assets, tovekName);
-                            if (tovekAsset != null)
-                            {
-                                await DownloadAssetAsync(client, tovekAsset, Path.Combine(tovekDirectory, tovekName)).ConfigureAwait(true);
-                            }
-                        }
                     }
                     catch (Exception error)
                     {
@@ -222,13 +213,6 @@ Start-Sleep -Milliseconds 500
 $newExe = Join-Path $PayloadPath 'Synapse X.exe'
 if (Test-Path -LiteralPath $newExe) {
     Copy-Item -LiteralPath $newExe -Destination $TargetPath -Force
-}
-$newTovek = Join-Path $PayloadPath 'tovek'
-if (Test-Path -LiteralPath $newTovek) {
-    $targetDirectory = Split-Path -Parent $TargetPath
-    $tovekDirectory = Join-Path $targetDirectory 'tovek'
-    New-Item -ItemType Directory -Path $tovekDirectory -Force | Out-Null
-    Copy-Item -Path (Join-Path $newTovek '*') -Destination $tovekDirectory -Recurse -Force
 }
 if (Test-Path -LiteralPath $TargetPath) {
     Start-Process -FilePath $TargetPath

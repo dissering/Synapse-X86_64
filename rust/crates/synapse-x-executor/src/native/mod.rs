@@ -8,6 +8,7 @@ pub(crate) mod closure;
 pub(crate) mod console;
 pub(crate) mod crypto;
 pub(crate) mod debug;
+pub(crate) mod decompiler;
 pub(crate) mod deferred;
 pub(crate) mod drawing;
 pub(crate) mod extensions;

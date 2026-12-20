@@ -6,6 +6,9 @@
 
 #![allow(non_snake_case)]
 
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod communication;
 mod logging;
 mod native;
@@ -331,8 +334,9 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
     run_chunk(runtime_wrapper_bytecode("regex.WRAPPER")?, "elixir_regex_wrappers")?;
         }
         if stage == 10 {
-    run_chunk(post_http_bytecode()?, "elixir_tovek_wrappers")?;
-    logging::trace::info("Tovek decompiler client installed");
+    native::decompiler::register()?;
+    run_chunk(post_http_bytecode()?, "elixir_decompiler_wrappers")?;
+    logging::trace::info("Synapse v2.7 decompiler installed");
         }
         if stage == 11 {
     native::closure::register()?;
@@ -494,6 +498,7 @@ pub extern "C" fn ExecutorStop() {
         let _ = retire_actor_environment();
         communication::pipe::stop();
         native::http::stop();
+        native::decompiler::stop();
         native::teleport::stop();
         native::drawing::stop();
         if let Err(reason) = native::proto_hook::restore_active_session() {

@@ -1,0 +1,19 @@
+[package]
+name = "synapse-decompiler-restructure"
+version = "2.7.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "restructure"
+path = "src/lib.rs"
+
+[dependencies]
+petgraph = { path = "../petgraph" }
+ast = { package = "synapse-decompiler-ast", path = "../ast" }
+rustc-hash = "1.0"
+itertools = "0.10.5"
+cfg = { package = "synapse-decompiler-cfg", path = "../cfg" }
+triomphe = "0.1.8"
+parking_lot = "0.12.1"
+

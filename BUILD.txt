@@ -1,12 +1,13 @@
 Synapse X editable source build
 
-This archive contains the Rust executor, C# UI, modified Luau environment,
-third-party Luau source, pinned manifests, build scripts, and required Tovek
-runtime inputs. Standalone tests, probe tools, diagnostic scripts, build
-outputs, and user data are excluded. The packaged Rust source also excludes
-cfg(test) items. Functional Luau markers, strings, and legal notices remain.
-Third-party JavaScript and the embedded SAVEINSTANCE_SOURCE string retain
-their original comments so source semantics and attribution are preserved.
+This archive contains the Rust executor (including the built-in Synapse v2.7
+Luau decompiler), C# UI, modified Luau environment, vendor sources and notices,
+pinned manifests, build scripts, and the Tovek-derived decompiler source.
+Standalone tests, probe tools, diagnostic scripts, build outputs, and user data
+are excluded. The packaged Rust source also excludes cfg(test) items.
+Functional Luau markers, strings, and legal notices remain. Third-party
+JavaScript and the embedded SAVEINSTANCE_SOURCE string retain their original
+comments so source semantics and attribution are preserved.
 
 Build on Windows x64 with Rust/Cargo, Git, CMake, Visual Studio 2022 C++ x64
 tools, PowerShell, and a .NET SDK. The first command fetches and verifies
@@ -18,10 +19,11 @@ Luau 0.750 at commit d87dca357ec377579c12e68651356f7d08fbedfb.
   Pop-Location
   .\build-ui.ps1 -SkipNativeBuild -RuntimeDll .\rust\target\release\synapse_x_executor.dll
 
-The final files are release/Synapse X.exe and release/tovek/. The executor DLL
-is embedded in the EXE and mapped directly into the game process from memory;
-it is not extracted to disk and no sidecar Injector.dll is required. The EXE
-bundles the .NET runtime; recipient systems still need Microsoft WebView2
-Runtime. Cargo and NuGet restore dependencies from the pinned project manifests.
+The final artifact is a single compressed, ReadyToRun file:
+release/Synapse X.exe. The executor DLL and the built-in Synapse v2.7
+decompiler are embedded in the EXE; no sidecar Injector.dll or separate
+decompiler files are required. The EXE bundles the .NET runtime; recipient
+systems still need Microsoft WebView2 Runtime. Cargo and NuGet restore
+dependencies from the pinned project manifests.
 
 See NOTICE.txt and the bundled AGPL/MIT license texts before redistribution.

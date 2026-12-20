@@ -1,0 +1,1392 @@
+use rustc_hash::FxHashMap;
+use std::collections::BTreeSet;
+
+use crate::{
+    deinline_safety::CaptureSafety, Binary, BinaryOperation, Block, If, IfExpression, Index, LValue, Literal, LocalRw, RValue,
+    RcLocal, Select, Statement, Traverse, Unary, UnaryOperation,
+};
+
+#[derive(Default)]
+struct Usage {
+    reads: usize,
+    writes: usize,
+    captured: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UseContext {
+    Direct,
+    IndexReceiver,
+    Nested,
+}
+
+const MAX_NON_OPTIONAL_EXPRESSION_COST: usize = 80;
+
+/// Reconstruct Luau conditional expressions from branch-assigned temporary locals.
+///
+/// This pass intentionally starts with the bytecode shape emitted for
+/// single-value branch assignment:
+///
+/// ```lua
+/// local v
+/// if c then
+///     v = a
+/// else
+///     v = b
+/// end
+/// use(v)
+/// ```
+///
+/// and rewrites only the immediately following single use. That preserves the
+/// branch RHS evaluation point except for expression-order details that are
+/// guarded below.
+pub fn reconstruct_conditional_expressions(block: &mut Block) {
+    if !foldable_anywhere(&block.0) {
+        return;
+    }
+    // Only captures are asked (`uncaptured`, `register_of`).
+    let safety = CaptureSafety::captures(block);
+    reconstruct_with_style(block, true, Scope { safety: &safety, function: None });
+}
+
+/// Reconstruct only value-exact boolean short-circuit idioms. Branch values
+/// outside this subset stay as assignments; this never emits IfExpression.
+pub fn reconstruct_short_circuit_expressions(block: &mut Block) {
+    if !foldable_anywhere(&block.0) {
+        return;
+    }
+    // Only captures are asked (`uncaptured`, `register_of`).
+    let safety = CaptureSafety::captures(block);
+    reconstruct_with_style(block, false, Scope { safety: &safety, function: None });
+}
+
+/// `local v = a; if v then v = b end` is `local v = a and b`, and `if not v
+/// then v = b end` is `local v = a or b`: `b` runs exactly where the operator
+/// evaluates it, and a store or an operand keeps one value of it alike. Luau
+/// compiles `a and f(x)` to the first shape, and a call rebuilt in the branch
+/// (`v = f(args)`) leaves it behind. `b` may not read `v`, which it would see
+/// before the store, nor make a closure.
+pub fn fold_self_guards(block: &mut Block) {
+    let mut index = 0;
+    while index + 1 < block.0.len() {
+        if let Some(folded) = self_guard(&block.0[index], &block.0[index + 1]) {
+            block.0[index] = folded;
+            block.0.remove(index + 1);
+            continue;
+        }
+        index += 1;
+    }
+    for statement in &mut block.0 {
+        let mut functions = Vec::new();
+        statement.post_traverse_rvalues(&mut |rvalue| -> Option<()> {
+            if let RValue::Closure(closure) = rvalue {
+                functions.push(closure.function.clone());
+            }
+            None
+        });
+        for function in functions {
+            fold_self_guards(&mut function.lock().body);
+        }
+        match statement {
+            Statement::If(r#if) => {
+                fold_self_guards(&mut r#if.then_block.lock());
+                fold_self_guards(&mut r#if.else_block.lock());
+            }
+            Statement::While(node) => fold_self_guards(&mut node.block.lock()),
+            Statement::Repeat(node) => fold_self_guards(&mut node.block.lock()),
+            Statement::NumericFor(node) => fold_self_guards(&mut node.block.lock()),
+            Statement::GenericFor(node) => fold_self_guards(&mut node.block.lock()),
+            _ => {}
+        }
+    }
+}
+
+/// `if c and x then r = x elseif d then r = y or r end` is `r = c and x or
+/// d and y or r`: the jumps Luau compiles that value to where `x` may be
+/// falsy, testing `x` after the comparison (`num > high and high or num <
+/// low and low or num`). Every arm stores one value into `r`, the first the
+/// value its condition tests last; the value takes the same arm, evaluating
+/// the same operands in the same order, `x` once where the arm read it
+/// again. Returned right after (`r = value; return r`), the value is
+/// returned itself where no closure holds `r`.
+pub fn fold_value_chains(body: &mut Block) {
+    let mut captured = rustc_hash::FxHashSet::default();
+    crate::synthesize_terminal_helpers::collect_captured_locals(&body.0, &mut captured);
+    fold_chains(body, &captured);
+}
+
+fn fold_chains(block: &mut Block, captured: &rustc_hash::FxHashSet<RcLocal>) {
+    let mut index = 0;
+    while index < block.0.len() {
+        let statement = &mut block.0[index];
+        let mut functions = Vec::new();
+        statement.post_traverse_rvalues(&mut |rvalue| -> Option<()> {
+            if let RValue::Closure(closure) = rvalue {
+                functions.push(closure.function.clone());
+            }
+            None
+        });
+        for function in functions {
+            fold_value_chains(&mut function.lock().body);
+        }
+        match statement {
+            Statement::If(r#if) => {
+                fold_chains(&mut r#if.then_block.lock(), captured);
+                fold_chains(&mut r#if.else_block.lock(), captured);
+            }
+            Statement::While(node) => fold_chains(&mut node.block.lock(), captured),
+            Statement::Repeat(node) => fold_chains(&mut node.block.lock(), captured),
+            Statement::NumericFor(node) => fold_chains(&mut node.block.lock(), captured),
+            Statement::GenericFor(node) => fold_chains(&mut node.block.lock(), captured),
+            _ => {}
+        }
+        if let Some((target, value)) = value_chain(statement) {
+            let returned = matches!(block.0.get(index + 1), Some(Statement::Return(ret))
+                if matches!(ret.values.as_slice(), [RValue::Local(local)] if *local == target));
+            if returned && !captured.contains(&target) {
+                block.0[index] = crate::Return::new(vec![value]).into();
+                block.0.remove(index + 1);
+            } else {
+                block.0[index] = crate::Assign::new(vec![LValue::Local(target)], vec![value]).into();
+            }
+        }
+        index += 1;
+    }
+}
+
+fn value_chain(statement: &Statement) -> Option<(RcLocal, RValue)> {
+    let Statement::If(branch) = statement else { return None };
+    let (target, value) = chain_store(&branch.then_block.lock())?;
+    // The arm stores what the condition tests last (`c and x`), or the
+    // value or what `target` holds (`r = y or r`, `return c and y or r`).
+    let tests_value = matches!(&branch.condition, RValue::Binary(Binary { operation: BinaryOperation::And, right, .. })
+        if **right == value && crate::is_total_pure(&value));
+    let keeps_target = matches!(&value, RValue::Binary(Binary { operation: BinaryOperation::Or, right, .. })
+        if matches!(&**right, RValue::Local(kept) if *kept == target));
+    if !tests_value && !keeps_target {
+        return None;
+    }
+    let value = chain_value(branch, &target)?;
+    Some((target, value))
+}
+
+/// The value `target` holds after `branch`, every arm of which stores one
+/// value into it (none: it keeps the one it has).
+fn chain_value(branch: &If, target: &RcLocal) -> Option<RValue> {
+    let (stored, then_value) = chain_store(&branch.then_block.lock())?;
+    let else_block = branch.else_block.lock();
+    let else_value = match else_block.0.as_slice() {
+        [] => RValue::Local(target.clone()),
+        [Statement::If(nested)] => chain_value(nested, target)?,
+        _ => {
+            let (stored, value) = chain_store(&else_block)?;
+            (&stored == target).then_some(value)?
+        }
+    };
+    if &stored != target {
+        return None;
+    }
+    // `if c then y or e else e` is `c and y or e` whatever `y` is.
+    if let RValue::Binary(Binary { operation: BinaryOperation::Or, left, right, .. }) = &then_value
+        && **right == else_value
+        && crate::is_total_pure(&else_value)
+    {
+        let selected = Binary::new(branch.condition.clone(), (**left).clone(), BinaryOperation::And);
+        return Some(Binary::new(selected.into(), else_value, BinaryOperation::Or).into());
+    }
+    crate::select_value(&mut branch.condition.clone(), then_value, else_value)
+}
+
+/// `[r = v]`, one local and one value.
+fn chain_store(block: &Block) -> Option<(RcLocal, RValue)> {
+    let [Statement::Assign(store)] = block.0.as_slice() else { return None };
+    match (store.left.as_slice(), store.right.as_slice()) {
+        ([LValue::Local(local)], [value]) if !store.prefix && !store.parallel && !store.compound && !matches!(value, RValue::Closure(_)) => {
+            Some((local.clone(), value.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn self_guard(store: &Statement, guard: &Statement) -> Option<Statement> {
+    let Statement::Assign(store) = store else { return None };
+    let ([LValue::Local(local)], [first]) = (store.left.as_slice(), store.right.as_slice()) else { return None };
+    let Statement::If(branch) = guard else { return None };
+    if store.parallel || store.compound || !branch.else_block.lock().0.is_empty() {
+        return None;
+    }
+    let operation = match &branch.condition {
+        RValue::Local(tested) if tested == local => BinaryOperation::And,
+        RValue::Unary(unary) if unary.operation == UnaryOperation::Not
+            && matches!(&*unary.value, RValue::Local(tested) if tested == local) => BinaryOperation::Or,
+        _ => return None,
+    };
+    let then_block = branch.then_block.lock();
+    let [Statement::Assign(update)] = then_block.0.as_slice() else { return None };
+    let ([LValue::Local(updated)], [second]) = (update.left.as_slice(), update.right.as_slice()) else { return None };
+    let mut makes_closure = false;
+    second.traverse_rvalues_ref(&mut |value| makes_closure |= matches!(value, RValue::Closure(_)));
+    if updated != local
+        || update.prefix
+        || update.parallel
+        || update.compound
+        || makes_closure
+        || matches!(second, RValue::Closure(_))
+        || second.any_local_read(&mut |read| read == local)
+    {
+        return None;
+    }
+    let mut folded = store.clone();
+    folded.right = vec![Binary::new(first.clone(), second.clone(), operation).into()];
+    Some(folded.into())
+}
+
+/// Whether some block, in the chunk or any function, declares a candidate
+/// right before an `if` assigning it in both branches: the only shape
+/// [`reconstruct_current_block`] rewrites, and only after asking the census.
+/// Without one, nothing changes and the census is not built. The walk visits
+/// every nested block and every function, a superset of the rewrite's.
+fn foldable_anywhere(statements: &[Statement]) -> bool {
+    statements.iter().enumerate().any(|(index, statement)| {
+        if let Some(local) = candidate_decl(statement)
+            && let Some(Statement::If(r#if)) = statements.get(index + 1)
+            && branch_assignments(r#if, &local).is_some()
+        {
+            return true;
+        }
+        let nested = match statement {
+            Statement::If(r#if) => {
+                foldable_anywhere(&r#if.then_block.lock().0) || foldable_anywhere(&r#if.else_block.lock().0)
+            }
+            Statement::While(node) => foldable_anywhere(&node.block.lock().0),
+            Statement::Repeat(node) => foldable_anywhere(&node.block.lock().0),
+            Statement::NumericFor(node) => foldable_anywhere(&node.block.lock().0),
+            Statement::GenericFor(node) => foldable_anywhere(&node.block.lock().0),
+            _ => false,
+        };
+        if nested {
+            return true;
+        }
+        let mut found = false;
+        collect_closures_in_statement(statement, &mut |closure| {
+            found = found || foldable_anywhere(&closure.function.lock().body.0);
+        });
+        found
+    })
+}
+
+/// Where a block runs: the module's capture census and the function owning
+/// the block (`None`: the chunk). A local a closure anywhere captures,
+/// including an upvalue of that function, may change during any call.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    safety: &'a CaptureSafety,
+    function: Option<usize>,
+}
+
+fn reconstruct_with_style(block: &mut Block, allow_if_expression: bool, scope: Scope) {
+    reconstruct_nested_blocks(block, allow_if_expression, scope);
+    reconstruct_current_block(block, allow_if_expression, scope);
+}
+
+fn reconstruct_nested_blocks(block: &mut Block, allow_if_expression: bool, scope: Scope) {
+    for statement in &mut block.0 {
+        reconstruct_nested_in_statement(statement, allow_if_expression, scope);
+    }
+}
+
+fn reconstruct_nested_in_statement(statement: &mut Statement, allow_if_expression: bool, scope: Scope) {
+    reconstruct_closures_in_statement(statement, allow_if_expression, scope);
+    match statement {
+        Statement::If(r#if) => {
+            reconstruct_with_style(&mut r#if.then_block.lock(), allow_if_expression, scope);
+            reconstruct_with_style(&mut r#if.else_block.lock(), allow_if_expression, scope);
+        }
+        Statement::While(r#while) => reconstruct_with_style(&mut r#while.block.lock(), allow_if_expression, scope),
+        Statement::Repeat(repeat) => reconstruct_with_style(&mut repeat.block.lock(), allow_if_expression, scope),
+        Statement::NumericFor(numeric_for) => {
+            reconstruct_with_style(&mut numeric_for.block.lock(), allow_if_expression, scope)
+        }
+        Statement::GenericFor(generic_for) => {
+            reconstruct_with_style(&mut generic_for.block.lock(), allow_if_expression, scope)
+        }
+        _ => {}
+    }
+}
+
+fn reconstruct_closures_in_statement(statement: &mut Statement, allow_if_expression: bool, scope: Scope) {
+    let mut functions = Vec::new();
+    statement.post_traverse_rvalues(&mut |rvalue| -> Option<()> {
+        if let RValue::Closure(closure) = rvalue {
+            functions.push(closure.function.clone());
+        }
+        None
+    });
+    for function in functions {
+        let scope = Scope { function: Some(triomphe::Arc::as_ptr(&function.0) as usize), ..scope };
+        reconstruct_with_style(&mut function.lock().body, allow_if_expression, scope);
+    }
+}
+
+/// Successful rewrites remove only the candidate binder's one read and three
+/// writes. Every other local occurrence moves intact, including condition
+/// captures; short-circuit construction only discards literal boolean arms.
+/// Thus one usage census remains valid throughout this block's fixed point.
+fn reconstruct_current_block(block: &mut Block, allow_if_expression: bool, scope: Scope) {
+    let len = block.len();
+    if len < 3 { return; }
+    let mut pending: BTreeSet<_> = block.iter().enumerate()
+        .filter_map(|(index, statement)| candidate_decl(statement).map(|_| index)).collect();
+    if pending.is_empty() { return; }
+    let usage = collect_usage(block);
+    let mut next: Vec<_> = (0..len).map(|index| (index + 1 < len).then_some(index + 1)).collect();
+    let mut previous: Vec<_> = (0..len).map(|index| index.checked_sub(1)).collect();
+    let mut removed = vec![false; len];
+    while let Some(declaration) = pending.pop_first() {
+        if removed[declaration] { continue; }
+        let Some(branch) = next[declaration] else { continue; };
+        let Some(use_index) = next[branch] else { continue; };
+        let predecessor = match reconstruct_at(block, declaration, branch, use_index, &usage, allow_if_expression, scope) {
+            Fold::None => continue,
+            Fold::Use => {
+                removed[declaration] = true;
+                block[declaration] = crate::Empty {}.into();
+                previous[declaration]
+            }
+            // The declaration now holds the value and is no candidate.
+            Fold::Declaration => Some(declaration),
+        };
+        removed[branch] = true;
+        block[branch] = crate::Empty {}.into();
+        if let Some(predecessor) = predecessor { next[predecessor] = Some(use_index); }
+        previous[use_index] = predecessor;
+        // Only triples that touch the new adjacency or edited use can change.
+        // Keep the former restart scheduler's earliest-declaration priority.
+        let mut affected = Some(use_index);
+        for _ in 0..3 {
+            let Some(index) = affected else { break; };
+            if candidate_decl(&block[index]).is_some() { pending.insert(index); }
+            affected = previous[index];
+        }
+    }
+    let mut index = 0;
+    block.0.retain(|_| { let keep = !removed[index]; index += 1; keep });
+}
+
+/// Where [`reconstruct_at`] put a branch-assigned value.
+enum Fold {
+    None,
+    /// Into its one use; the declaration and the branch are gone.
+    Use,
+    /// Into the declaration (`local v = c and f()`); the branch is gone.
+    Declaration,
+}
+
+fn reconstruct_at(block: &mut Block, decl_index: usize, if_index: usize, use_index: usize,
+    usage: &FxHashMap<RcLocal, Usage>, allow_if_expression: bool, scope: Scope) -> Fold {
+    let Some(local) = candidate_decl(&block.0[decl_index]) else {
+        return Fold::None;
+    };
+
+    let Some(local_usage) = usage.get(&local) else {
+        return Fold::None;
+    };
+    if local_usage.reads != 1 || local_usage.writes != 3 || local_usage.captured {
+        return Fold::None;
+    }
+
+    let Statement::If(r#if) = &block.0[if_index] else {
+        return Fold::None;
+    };
+    let Some((condition, then_value, else_value)) = branch_assignments(r#if, &local) else {
+        return Fold::None;
+    };
+    if contains_unsupported_value(&then_value) || contains_unsupported_value(&else_value) {
+        return Fold::None;
+    }
+
+    if replaceable_direct_rvalue_read_count(&block.0[use_index], &local) != 1 {
+        return Fold::None;
+    }
+    let Some(use_context) = classify_replaceable_use(&block.0[use_index], &local) else {
+        return Fold::None;
+    };
+    if !is_generated_temp(&local) && use_context != UseContext::IndexReceiver {
+        return Fold::None;
+    }
+    if !complexity_allowed(&condition, &then_value, &else_value) {
+        return Fold::None;
+    }
+
+    let replacement = if allow_if_expression {
+        select_expression(condition, then_value, else_value)
+    } else if let Some(value) = build_short_circuit(condition, then_value, else_value) {
+        value
+    } else {
+        return Fold::None;
+    };
+    let captured = |read: &RcLocal| !scope.safety.uncaptured(read);
+    let register = |read: &RcLocal| scope.safety.register_of(read, scope.function);
+    match replace_direct_rvalue_use(&mut block.0[use_index], &local, replacement, &captured, &register) {
+        Ok(()) => Fold::Use,
+        // In the use it would run after code it ran before, or be skipped
+        // (`v3 or v4`): it stays where the branch computed it.
+        Err(replacement) => {
+            let mut declaration = crate::Assign::new(vec![local.into()], vec![replacement]);
+            declaration.prefix = true;
+            block.0[decl_index] = declaration.into();
+            Fold::Declaration
+        }
+    }
+}
+
+#[cfg(test)]
+fn reconstruct_once(block: &mut Block, allow_if_expression: bool) -> bool {
+    if block.0.len() < 3 {
+        return false;
+    }
+    let safety = CaptureSafety::new(block);
+
+    let usage = collect_usage(block);
+    for decl_index in 0..block.0.len() - 2 {
+        let Some(local) = candidate_decl(&block.0[decl_index]) else {
+            continue;
+        };
+
+        let Some(local_usage) = usage.get(&local) else {
+            continue;
+        };
+        if local_usage.reads != 1 || local_usage.writes != 3 || local_usage.captured {
+            continue;
+        }
+
+        let if_index = decl_index + 1;
+        let Statement::If(r#if) = &block.0[if_index] else {
+            continue;
+        };
+        let Some((condition, then_value, else_value)) = branch_assignments(r#if, &local) else {
+            continue;
+        };
+        if contains_unsupported_value(&then_value) || contains_unsupported_value(&else_value) {
+            continue;
+        }
+
+        let use_index = if_index + 1;
+        if replaceable_direct_rvalue_read_count(&block.0[use_index], &local) != 1 {
+            continue;
+        }
+        let Some(use_context) = classify_replaceable_use(&block.0[use_index], &local) else {
+            continue;
+        };
+        if !is_generated_temp(&local) && use_context != UseContext::IndexReceiver {
+            continue;
+        }
+        if !complexity_allowed(&condition, &then_value, &else_value) {
+            continue;
+        }
+
+        let replacement = if allow_if_expression {
+            select_expression(condition, then_value, else_value)
+        } else if let Some(value) = build_short_circuit(condition, then_value, else_value) {
+            value
+        } else {
+            continue;
+        };
+        match replace_direct_rvalue_use(&mut block.0[use_index], &local, replacement, &|read| !safety.uncaptured(read), &|_| false) {
+            Ok(()) => {
+                block.0.remove(if_index);
+                block.0.remove(decl_index);
+            }
+            Err(replacement) => {
+                let mut declaration = crate::Assign::new(vec![local.into()], vec![replacement]);
+                declaration.prefix = true;
+                block.0[decl_index] = declaration.into();
+                block.0.remove(if_index);
+            }
+        }
+        return true;
+    }
+
+    false
+}
+
+fn candidate_decl(statement: &Statement) -> Option<RcLocal> {
+    let Statement::Assign(assign) = statement else {
+        return None;
+    };
+    if !assign.prefix || assign.parallel || assign.left.len() != 1 {
+        return None;
+    }
+    if !(assign.right.is_empty()
+        || matches!(assign.right.as_slice(), [RValue::Literal(Literal::Nil)]))
+    {
+        return None;
+    }
+    let LValue::Local(local) = &assign.left[0] else {
+        return None;
+    };
+    (!local.preserve_binding()).then(|| local.clone())
+}
+
+fn branch_assignments(r#if: &If, local: &RcLocal) -> Option<(RValue, RValue, RValue)> {
+    let then_value = single_local_assignment_value(&r#if.then_block.lock(), local)?;
+    let else_value = single_local_assignment_value(&r#if.else_block.lock(), local)?;
+    Some((r#if.condition.clone(), then_value, else_value))
+}
+
+fn single_local_assignment_value(block: &Block, local: &RcLocal) -> Option<RValue> {
+    let [Statement::Assign(assign)] = block.0.as_slice() else {
+        return None;
+    };
+    if assign.prefix || assign.parallel || assign.left.len() != 1 || assign.right.len() != 1 {
+        return None;
+    }
+    let LValue::Local(assigned) = &assign.left[0] else {
+        return None;
+    };
+    // The value moves into the use or the declaration, where its own target
+    // would be another variable (`Assign::reads_own_target`).
+    if assigned != local || assign.reads_own_target() {
+        return None;
+    }
+    Some(assign.right[0].clone())
+}
+
+/// The value-exact boolean idiom a select can be written as.
+enum ShortCircuit {
+    /// `if c then false else true` is `not c`.
+    Not,
+    /// `if c then false else e` is `not c and e`.
+    NotAnd,
+    /// `if c then t else true` is `not c or t`.
+    NotOr,
+    /// `if c then true else false` is `c` for a boolean `c`.
+    Condition,
+    /// `if c then t else false` is `c and t` for a boolean `c`.
+    And,
+    /// `if c then true else e` is `c or e` for a boolean `c`.
+    Or,
+}
+
+fn short_circuit_shape(condition: &RValue, then_value: &RValue, else_value: &RValue) -> Option<ShortCircuit> {
+    let then_true = matches!(then_value, RValue::Literal(Literal::Boolean(true)));
+    let then_false = matches!(then_value, RValue::Literal(Literal::Boolean(false)));
+    let else_true = matches!(else_value, RValue::Literal(Literal::Boolean(true)));
+    let else_false = matches!(else_value, RValue::Literal(Literal::Boolean(false)));
+    if then_false && else_true {
+        return Some(ShortCircuit::Not);
+    }
+    // `not C` is always boolean, even when C is nil or a non-boolean value.
+    if then_false {
+        return Some(ShortCircuit::NotAnd);
+    }
+    if else_true {
+        return Some(ShortCircuit::NotOr);
+    }
+    if !crate::binary::is_boolean(condition) {
+        return None;
+    }
+    if then_true && else_false {
+        Some(ShortCircuit::Condition)
+    } else if else_false {
+        Some(ShortCircuit::And)
+    } else if then_true {
+        Some(ShortCircuit::Or)
+    } else {
+        None
+    }
+}
+
+fn build_shape(shape: ShortCircuit, condition: RValue, then_value: RValue, else_value: RValue) -> RValue {
+    let not = |condition| -> RValue { Unary::new(condition, UnaryOperation::Not).into() };
+    match shape {
+        ShortCircuit::Not => not(condition),
+        ShortCircuit::NotAnd => Binary::new(not(condition), else_value, BinaryOperation::And).into(),
+        ShortCircuit::NotOr => Binary::new(not(condition), then_value, BinaryOperation::Or).into(),
+        ShortCircuit::Condition => condition,
+        ShortCircuit::And => Binary::new(condition, then_value, BinaryOperation::And).into(),
+        ShortCircuit::Or => Binary::new(condition, else_value, BinaryOperation::Or).into(),
+    }
+}
+
+fn build_short_circuit(condition: RValue, then_value: RValue, else_value: RValue) -> Option<RValue> {
+    let shape = short_circuit_shape(&condition, &then_value, &else_value)?;
+    Some(build_shape(shape, condition, then_value, else_value))
+}
+
+/// A select written as its value-exact boolean idiom when one exists
+/// (`c and t`, `not c or t`, ...), otherwise as an if-expression. An idiom
+/// whose remaining operand is `nil` (`not c and nil`) says less than the
+/// if-expression it replaces, so that select stays an if-expression.
+pub(crate) fn select_expression(condition: RValue, then_value: RValue, else_value: RValue) -> RValue {
+    let shape = short_circuit_shape(&condition, &then_value, &else_value).filter(|shape| match shape {
+        ShortCircuit::NotAnd => !is_nil(&else_value),
+        ShortCircuit::NotOr => !is_nil(&then_value),
+        _ => true,
+    });
+    match shape {
+        Some(shape) => build_shape(shape, condition, then_value, else_value),
+        None => build_if_expression(condition, then_value, else_value),
+    }
+}
+
+fn build_if_expression(condition: RValue, then_value: RValue, else_value: RValue) -> RValue {
+    let (condition, then_value, else_value) = if is_nil(&then_value) && !is_nil(&else_value) {
+        (negate_condition(condition), else_value, then_value)
+    } else {
+        (condition, then_value, else_value)
+    };
+    IfExpression::new(condition, then_value, else_value).into()
+}
+
+fn is_nil(value: &RValue) -> bool {
+    matches!(value, RValue::Literal(Literal::Nil))
+}
+
+fn negate_condition(condition: RValue) -> RValue {
+    match condition {
+        RValue::Unary(unary) if unary.operation == UnaryOperation::Not => *unary.value,
+        RValue::Binary(binary)
+            if matches!(
+                binary.operation,
+                BinaryOperation::Equal | BinaryOperation::NotEqual
+            ) =>
+        {
+            let operation = match binary.operation {
+                BinaryOperation::Equal => BinaryOperation::NotEqual,
+                BinaryOperation::NotEqual => BinaryOperation::Equal,
+                _ => unreachable!(),
+            };
+            Binary {
+                node_origin: Default::default(),
+                left: binary.left,
+                right: binary.right,
+                operation,
+            }
+            .into()
+        }
+        other => Unary::new(other, UnaryOperation::Not).into(),
+    }
+}
+
+fn contains_unsupported_value(value: &RValue) -> bool {
+    match value {
+        RValue::VarArg(_) | RValue::Select(Select::VarArg(_)) | RValue::Closure(_) => true,
+        _ => !value.visit_rvalues(&mut |child| !contains_unsupported_value(child)),
+    }
+}
+
+fn complexity_allowed(condition: &RValue, then_value: &RValue, else_value: &RValue) -> bool {
+    is_nil(then_value)
+        || is_nil(else_value)
+        || 1 + crate::expression_budget::expression_cost(condition)
+            + crate::expression_budget::expression_cost(then_value)
+            + crate::expression_budget::expression_cost(else_value)
+            <= MAX_NON_OPTIONAL_EXPRESSION_COST
+}
+
+fn collect_usage(block: &Block) -> FxHashMap<RcLocal, Usage> {
+    let mut usage = FxHashMap::default();
+    collect_usage_in_block(block, &mut usage);
+    usage
+}
+
+fn collect_usage_in_block(block: &Block, usage: &mut FxHashMap<RcLocal, Usage>) {
+    for statement in &block.0 {
+        collect_usage_in_statement(statement, usage);
+    }
+}
+
+fn collect_usage_in_statement(statement: &Statement, usage: &mut FxHashMap<RcLocal, Usage>) {
+    statement.visit_local_reads(&mut |local| { usage.entry(local.clone()).or_default().reads += 1; true });
+    for local in statement.values_written() {
+        usage.entry(local.clone()).or_default().writes += 1;
+    }
+
+    let mut functions = Vec::new();
+    collect_closures_in_statement(statement, &mut |closure| {
+        for upvalue in &closure.upvalues {
+            let local = match upvalue {
+                crate::Upvalue::Copy(local) | crate::Upvalue::Ref(local) => local,
+            };
+            usage.entry(local.clone()).or_default().captured = true;
+        }
+        functions.push(closure.function.clone());
+    });
+    for function in functions {
+        collect_usage_in_block(&function.lock().body, usage);
+    }
+
+    match statement {
+        Statement::If(r#if) => {
+            collect_usage_in_block(&r#if.then_block.lock(), usage);
+            collect_usage_in_block(&r#if.else_block.lock(), usage);
+        }
+        Statement::While(r#while) => collect_usage_in_block(&r#while.block.lock(), usage),
+        Statement::Repeat(repeat) => collect_usage_in_block(&repeat.block.lock(), usage),
+        Statement::NumericFor(numeric_for) => {
+            collect_usage_in_block(&numeric_for.block.lock(), usage)
+        }
+        Statement::GenericFor(generic_for) => {
+            collect_usage_in_block(&generic_for.block.lock(), usage)
+        }
+        _ => {}
+    }
+}
+
+fn collect_closures_in_statement(statement: &Statement, f: &mut impl FnMut(&crate::Closure)) {
+    statement.visit_rvalues(&mut |rvalue| { collect_closures_in_rvalue(rvalue, f); true });
+    statement.visit_lvalues(&mut |lvalue| lvalue.visit_rvalues(&mut |rvalue| { collect_closures_in_rvalue(rvalue, f); true }));
+}
+
+fn collect_closures_in_rvalue(rvalue: &RValue, f: &mut impl FnMut(&crate::Closure)) {
+    if let RValue::Closure(closure) = rvalue {
+        f(closure);
+        return;
+    }
+    rvalue.visit_rvalues(&mut |child| { collect_closures_in_rvalue(child, f); true });
+}
+
+fn replaceable_direct_rvalue_read_count(statement: &Statement, local: &RcLocal) -> usize {
+    match statement {
+        Statement::Assign(assign) => assign
+            .right
+            .iter()
+            .map(|value| replaceable_rvalue_read_count(value, local))
+            .sum(),
+        Statement::Return(return_) => return_
+            .values
+            .iter()
+            .map(|value| replaceable_rvalue_read_count(value, local))
+            .sum(),
+        Statement::Call(call) => call
+            .arguments
+            .iter()
+            .map(|value| replaceable_rvalue_read_count(value, local))
+            .sum(),
+        Statement::MethodCall(method_call) => method_call
+            .arguments
+            .iter()
+            .map(|value| replaceable_rvalue_read_count(value, local))
+            .sum(),
+        Statement::SetList(set_list) => set_list
+            .values
+            .iter()
+            .chain(set_list.tail.iter())
+            .map(|value| replaceable_rvalue_read_count(value, local))
+            .sum(),
+        _ => 0,
+    }
+}
+
+fn classify_replaceable_use(statement: &Statement, local: &RcLocal) -> Option<UseContext> {
+    match statement {
+        Statement::Assign(assign) => assign
+            .right
+            .iter()
+            .find_map(|value| classify_rvalue_use(value, local)),
+        Statement::Return(return_) => return_
+            .values
+            .iter()
+            .find_map(|value| classify_rvalue_use(value, local)),
+        Statement::Call(call) => call
+            .arguments
+            .iter()
+            .find_map(|value| classify_rvalue_use(value, local)),
+        Statement::MethodCall(method_call) => method_call
+            .arguments
+            .iter()
+            .find_map(|value| classify_rvalue_use(value, local)),
+        Statement::SetList(set_list) => set_list
+            .values
+            .iter()
+            .chain(set_list.tail.iter())
+            .find_map(|value| classify_rvalue_use(value, local)),
+        _ => None,
+    }
+}
+
+fn classify_rvalue_use(value: &RValue, local: &RcLocal) -> Option<UseContext> {
+    if matches!(value, RValue::Local(read) if read == local) {
+        return Some(UseContext::Direct);
+    }
+
+    match value {
+        RValue::Binary(binary) => classify_rvalue_use(&binary.left, local)
+            .or_else(|| classify_rvalue_use(&binary.right, local))
+            .map(nest_direct_use),
+        RValue::Unary(unary) => classify_rvalue_use(&unary.value, local).map(nest_direct_use),
+        RValue::Index(index) => {
+            if matches!(index.left.as_ref(), RValue::Local(read) if read == local) {
+                Some(UseContext::IndexReceiver)
+            } else {
+                classify_rvalue_use(&index.left, local)
+                    .or_else(|| classify_rvalue_use(&index.right, local))
+                    .map(nest_direct_use)
+            }
+        }
+        RValue::Call(call) => call
+            .arguments
+            .iter()
+            .find_map(|value| classify_rvalue_use(value, local))
+            .map(nest_direct_use),
+        RValue::MethodCall(method_call) => method_call
+            .arguments
+            .iter()
+            .find_map(|value| classify_rvalue_use(value, local))
+            .map(nest_direct_use),
+        RValue::Table(table) => table
+            .0
+            .iter()
+            .find_map(|(_, value)| classify_rvalue_use(value, local))
+            .map(nest_direct_use),
+        _ => None,
+    }
+}
+
+fn nest_direct_use(use_context: UseContext) -> UseContext {
+    match use_context {
+        UseContext::Direct => UseContext::Nested,
+        other => other,
+    }
+}
+
+fn replaceable_rvalue_read_count(value: &RValue, local: &RcLocal) -> usize {
+    if matches!(value, RValue::Local(read) if read == local) {
+        return 1;
+    }
+
+    match value {
+        RValue::Binary(binary) => {
+            replaceable_rvalue_read_count(&binary.left, local)
+                + replaceable_rvalue_read_count(&binary.right, local)
+        }
+        RValue::Unary(unary) => replaceable_rvalue_read_count(&unary.value, local),
+        RValue::Index(index) => {
+            replaceable_rvalue_read_count(&index.left, local)
+                + replaceable_rvalue_read_count(&index.right, local)
+        }
+        RValue::Call(call) => call
+            .arguments
+            .iter()
+            .map(|value| replaceable_rvalue_read_count(value, local))
+            .sum(),
+        RValue::MethodCall(method_call) => method_call
+            .arguments
+            .iter()
+            .map(|value| replaceable_rvalue_read_count(value, local))
+            .sum(),
+        RValue::Table(table) => table
+            .0
+            .iter()
+            .map(|(_, value)| replaceable_rvalue_read_count(value, local))
+            .sum(),
+        _ => 0,
+    }
+}
+
+fn replace_direct_rvalue_use(
+    statement: &mut Statement,
+    local: &RcLocal,
+    replacement: RValue,
+    captured: &dyn Fn(&RcLocal) -> bool,
+    register: &dyn Fn(&RcLocal) -> bool,
+) -> Result<(), RValue> {
+    // Keep one owned replacement while searching. A failed position only
+    // borrows it; the accepted position either moves it or makes the single
+    // real copy required by the legacy path's diagnostic origin policy.
+    let mut replacement = Some(replacement);
+    let replaced = replace_in_statement(statement, local, &mut replacement, captured, register);
+    match replacement {
+        Some(replacement) if !replaced => Err(replacement),
+        _ => Ok(()),
+    }
+}
+
+fn replace_in_statement(
+    statement: &mut Statement,
+    local: &RcLocal,
+    replacement: &mut Option<RValue>,
+    captured: &dyn Fn(&RcLocal) -> bool,
+    register: &dyn Fn(&RcLocal) -> bool,
+) -> bool {
+    match statement {
+        Statement::Assign(assign) => {
+            let mut before_unsafe = assign
+                .left
+                .iter()
+                .any(|left| lvalue_prior_unsafe(left, captured, register));
+            replace_in_rvalue_list(
+                &mut assign.right,
+                local,
+                replacement,
+                captured,
+                &mut before_unsafe,
+            )
+        }
+        Statement::Return(return_) => {
+            let mut before_unsafe = false;
+            replace_in_rvalue_list(
+                &mut return_.values,
+                local,
+                replacement,
+                captured,
+                &mut before_unsafe,
+            )
+        }
+        Statement::Call(call) => {
+            let mut before_unsafe = rvalue_prior_unsafe(&call.value, captured);
+            replace_in_rvalue_list(
+                &mut call.arguments,
+                local,
+                replacement,
+                captured,
+                &mut before_unsafe,
+            )
+        }
+        Statement::MethodCall(method_call) => {
+            let mut before_unsafe = rvalue_prior_unsafe(&method_call.value, captured);
+            replace_in_rvalue_list(
+                &mut method_call.arguments,
+                local,
+                replacement,
+                captured,
+                &mut before_unsafe,
+            )
+        }
+        Statement::SetList(set_list) => {
+            let mut before_unsafe = false;
+            if replace_in_rvalue_list(
+                &mut set_list.values,
+                local,
+                replacement,
+                captured,
+                &mut before_unsafe,
+            ) {
+                return true;
+            }
+            if let Some(tail) = &mut set_list.tail {
+                return replace_first_rvalue_use(
+                    tail,
+                    local,
+                    replacement,
+                    captured,
+                    &mut before_unsafe,
+                    false,
+                );
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn replace_in_rvalue_list(
+    values: &mut [RValue],
+    local: &RcLocal,
+    replacement: &mut Option<RValue>,
+    captured: &dyn Fn(&RcLocal) -> bool,
+    before_unsafe: &mut bool,
+) -> bool {
+    for value in values {
+        if replace_first_rvalue_use(value, local, replacement, captured, before_unsafe, true) {
+            return true;
+        }
+        if rvalue_prior_unsafe(value, captured) {
+            *before_unsafe = true;
+        }
+    }
+    false
+}
+
+fn replace_first_rvalue_use(
+    value: &mut RValue,
+    local: &RcLocal,
+    replacement: &mut Option<RValue>,
+    captured: &dyn Fn(&RcLocal) -> bool,
+    before_unsafe: &mut bool,
+    copied: bool,
+) -> bool {
+    if matches!(value, RValue::Local(read) if read == local) {
+        if !can_replace_after_prior_eval(replacement.as_ref().unwrap(), *before_unsafe, captured) {
+            return false;
+        }
+        let replacement = replacement.take().unwrap();
+        *value = if copied { clone_replacement(&replacement) } else { replacement };
+        return true;
+    }
+
+    match value {
+        RValue::Binary(binary) => {
+            if replace_first_rvalue_use(
+                &mut binary.left,
+                local,
+                replacement,
+                captured,
+                before_unsafe,
+                true,
+            ) {
+                return true;
+            }
+            if rvalue_prior_unsafe(&binary.left, captured) {
+                *before_unsafe = true;
+            }
+            // The right operand of `and`/`or` may be skipped: a value that
+            // can run code must not move from its own statement into it.
+            if skippable_operand(binary.operation) && crate::is_observable(replacement.as_ref().unwrap()) {
+                return false;
+            }
+            replace_first_rvalue_use(&mut binary.right, local, replacement, captured, before_unsafe, copied)
+        }
+        RValue::Unary(unary) => {
+            replace_first_rvalue_use(&mut unary.value, local, replacement, captured, before_unsafe, copied)
+        }
+        RValue::Index(index) => {
+            if replace_first_rvalue_use(
+                &mut index.left,
+                local,
+                replacement,
+                captured,
+                before_unsafe,
+                true,
+            ) {
+                return true;
+            }
+            if rvalue_prior_unsafe(&index.left, captured) {
+                *before_unsafe = true;
+            }
+            replace_first_rvalue_use(&mut index.right, local, replacement, captured, before_unsafe, copied)
+        }
+        RValue::Call(call) => {
+            if rvalue_prior_unsafe(&call.value, captured) {
+                *before_unsafe = true;
+            }
+            replace_in_rvalue_list(
+                &mut call.arguments,
+                local,
+                replacement,
+                captured,
+                before_unsafe,
+            )
+        }
+        RValue::MethodCall(method_call) => {
+            if rvalue_prior_unsafe(&method_call.value, captured) {
+                *before_unsafe = true;
+            }
+            replace_in_rvalue_list(
+                &mut method_call.arguments,
+                local,
+                replacement,
+                captured,
+                before_unsafe,
+            )
+        }
+        RValue::Table(table) => {
+            for (key, table_value) in &mut table.0 {
+                if key
+                    .as_ref()
+                    .is_some_and(|key| rvalue_prior_unsafe(key, captured))
+                {
+                    *before_unsafe = true;
+                }
+                if replace_first_rvalue_use(
+                    table_value,
+                    local,
+                    replacement,
+                    captured,
+                    before_unsafe,
+                    true,
+                ) {
+                    return true;
+                }
+                if entry_prior_unsafe(key.as_ref(), table_value, captured) {
+                    *before_unsafe = true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn clone_replacement(value: &RValue) -> RValue {
+    #[cfg(test)]
+    REPLACEMENT_CLONES.with(|clones| clones.set(clones.get() + 1));
+    value.clone()
+}
+
+#[cfg(test)]
+thread_local! { static REPLACEMENT_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+fn replace_direct_rvalue_use_reference(
+    statement: &mut Statement,
+    local: &RcLocal,
+    replacement: RValue,
+    captured: &dyn Fn(&RcLocal) -> bool,
+    register: &dyn Fn(&RcLocal) -> bool,
+) -> bool {
+    match statement {
+        Statement::Assign(assign) => {
+            let mut before_unsafe = assign
+                .left
+                .iter()
+                .any(|left| lvalue_prior_unsafe(left, captured, register));
+            replace_in_rvalue_list_reference(
+                &mut assign.right,
+                local,
+                replacement,
+                captured,
+                &mut before_unsafe,
+            )
+        }
+        Statement::Return(return_) => {
+            let mut before_unsafe = false;
+            replace_in_rvalue_list_reference(
+                &mut return_.values,
+                local,
+                replacement,
+                captured,
+                &mut before_unsafe,
+            )
+        }
+        Statement::Call(call) => {
+            let mut before_unsafe = rvalue_prior_unsafe(&call.value, captured);
+            replace_in_rvalue_list_reference(
+                &mut call.arguments,
+                local,
+                replacement,
+                captured,
+                &mut before_unsafe,
+            )
+        }
+        Statement::MethodCall(method_call) => {
+            let mut before_unsafe = rvalue_prior_unsafe(&method_call.value, captured);
+            replace_in_rvalue_list_reference(
+                &mut method_call.arguments,
+                local,
+                replacement,
+                captured,
+                &mut before_unsafe,
+            )
+        }
+        Statement::SetList(set_list) => {
+            let mut before_unsafe = false;
+            if replace_in_rvalue_list_reference(
+                &mut set_list.values,
+                local,
+                clone_replacement(&replacement),
+                captured,
+                &mut before_unsafe,
+            ) {
+                return true;
+            }
+            if let Some(tail) = &mut set_list.tail {
+                return replace_first_rvalue_use_reference(
+                    tail,
+                    local,
+                    replacement,
+                    captured,
+                    &mut before_unsafe,
+                );
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+fn replace_in_rvalue_list_reference(
+    values: &mut [RValue],
+    local: &RcLocal,
+    replacement: RValue,
+    captured: &dyn Fn(&RcLocal) -> bool,
+    before_unsafe: &mut bool,
+) -> bool {
+    for value in values {
+        if replace_first_rvalue_use_reference(value, local, clone_replacement(&replacement), captured, before_unsafe) {
+            return true;
+        }
+        if rvalue_prior_unsafe(value, captured) {
+            *before_unsafe = true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+fn replace_first_rvalue_use_reference(
+    value: &mut RValue,
+    local: &RcLocal,
+    replacement: RValue,
+    captured: &dyn Fn(&RcLocal) -> bool,
+    before_unsafe: &mut bool,
+) -> bool {
+    if matches!(value, RValue::Local(read) if read == local) {
+        if !can_replace_after_prior_eval(&replacement, *before_unsafe, captured) {
+            return false;
+        }
+        *value = replacement;
+        return true;
+    }
+
+    match value {
+        RValue::Binary(binary) => {
+            if replace_first_rvalue_use_reference(
+                &mut binary.left,
+                local,
+                clone_replacement(&replacement),
+                captured,
+                before_unsafe,
+            ) {
+                return true;
+            }
+            if rvalue_prior_unsafe(&binary.left, captured) {
+                *before_unsafe = true;
+            }
+            if skippable_operand(binary.operation) && crate::is_observable(&replacement) {
+                return false;
+            }
+            replace_first_rvalue_use_reference(&mut binary.right, local, replacement, captured, before_unsafe)
+        }
+        RValue::Unary(unary) => {
+            replace_first_rvalue_use_reference(&mut unary.value, local, replacement, captured, before_unsafe)
+        }
+        RValue::Index(index) => {
+            if replace_first_rvalue_use_reference(
+                &mut index.left,
+                local,
+                clone_replacement(&replacement),
+                captured,
+                before_unsafe,
+            ) {
+                return true;
+            }
+            if rvalue_prior_unsafe(&index.left, captured) {
+                *before_unsafe = true;
+            }
+            replace_first_rvalue_use_reference(&mut index.right, local, replacement, captured, before_unsafe)
+        }
+        RValue::Call(call) => {
+            if rvalue_prior_unsafe(&call.value, captured) {
+                *before_unsafe = true;
+            }
+            replace_in_rvalue_list_reference(
+                &mut call.arguments,
+                local,
+                replacement,
+                captured,
+                before_unsafe,
+            )
+        }
+        RValue::MethodCall(method_call) => {
+            if rvalue_prior_unsafe(&method_call.value, captured) {
+                *before_unsafe = true;
+            }
+            replace_in_rvalue_list_reference(
+                &mut method_call.arguments,
+                local,
+                replacement,
+                captured,
+                before_unsafe,
+            )
+        }
+        RValue::Table(table) => {
+            for (key, table_value) in &mut table.0 {
+                if key
+                    .as_ref()
+                    .is_some_and(|key| rvalue_prior_unsafe(key, captured))
+                {
+                    *before_unsafe = true;
+                }
+                if replace_first_rvalue_use_reference(
+                    table_value,
+                    local,
+                    clone_replacement(&replacement),
+                    captured,
+                    before_unsafe,
+                ) {
+                    return true;
+                }
+                if entry_prior_unsafe(key.as_ref(), table_value, captured) {
+                    *before_unsafe = true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+
+fn skippable_operand(operation: BinaryOperation) -> bool {
+    matches!(operation, BinaryOperation::And | BinaryOperation::Or)
+}
+
+fn can_replace_after_prior_eval(
+    replacement: &RValue,
+    before_unsafe: bool,
+    captured: &dyn Fn(&RcLocal) -> bool,
+) -> bool {
+    !before_unsafe
+        || !(crate::is_observable(replacement)
+            || contains_global(replacement)
+            || reads_captured_local(replacement, captured))
+}
+
+/// A constructor entry, once evaluated and stored: storing under a key that
+/// may be nil or NaN raises (`{[key] = 1, value}` with `key` nil never
+/// evaluates `value`).
+fn entry_prior_unsafe(key: Option<&RValue>, value: &RValue, captured: &dyn Fn(&RcLocal) -> bool) -> bool {
+    rvalue_prior_unsafe(value, captured) || key.is_some_and(|key| !crate::is_total_table_key(key))
+}
+
+fn rvalue_prior_unsafe(value: &RValue, captured: &dyn Fn(&RcLocal) -> bool) -> bool {
+    crate::is_observable(value) || contains_global(value) || reads_captured_local(value, captured)
+}
+
+/// `register`: the locals the statement's function holds in registers.
+fn lvalue_prior_unsafe(lvalue: &LValue, captured: &dyn Fn(&RcLocal) -> bool, register: &dyn Fn(&RcLocal) -> bool) -> bool {
+    match lvalue {
+        LValue::Local(_) => false,
+        LValue::Global(_) => true,
+        LValue::Index(index) => !stable_address(index, captured, register),
+    }
+}
+
+/// Whether a store address reads the same whether the assigned value is
+/// computed before or inside the statement: a literal; a register local,
+/// which SETTABLE reads after the value either way; a local nothing can
+/// change. An upvalue base is fetched (GETUPVAL) before the value, and a
+/// nested base (`object.sub[1] = v`) is a GETTABLE there, which may run
+/// `__index`.
+fn stable_address(index: &Index, captured: &dyn Fn(&RcLocal) -> bool, register: &dyn Fn(&RcLocal) -> bool) -> bool {
+    [&*index.left, &*index.right].into_iter().all(|component| match component {
+        RValue::Local(local) => register(local) || !captured(local),
+        RValue::Literal(_) => true,
+        _ => false,
+    })
+}
+
+fn reads_captured_local(value: &RValue, captured: &dyn Fn(&RcLocal) -> bool) -> bool {
+    value.any_local_read(&mut |local| captured(local))
+}
+
+fn contains_global(value: &RValue) -> bool {
+    if matches!(value, RValue::Global(_)) {
+        return true;
+    }
+    !value.visit_rvalues(&mut |child| !contains_global(child))
+}
+
+fn is_generated_temp(local: &RcLocal) -> bool {
+    let Some(name) = local.0 .0.lock().0.clone() else {
+        return false;
+    };
+    name == "v"
+        || name
+            .strip_prefix('v')
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
