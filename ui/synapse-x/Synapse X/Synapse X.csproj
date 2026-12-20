@@ -13,6 +13,7 @@
   </PropertyGroup>
   <PropertyGroup>
     <ApplicationIcon>syn_GlE_icon.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
     <PlatformTarget>x64</PlatformTarget>
     <StartupObject>Synapse_X.Program</StartupObject>
     <ExecutorDllPath Condition="'$(ExecutorDllPath)' == ''">$(MSBuildProjectDirectory)\..\..\..\rust\target\release\synapse_x_executor.dll</ExecutorDllPath>

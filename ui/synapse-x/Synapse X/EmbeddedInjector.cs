@@ -51,6 +51,7 @@ namespace Synapse_X
         private const int DataDirReloc = 5;
         private const int DataDirTls = 9;
         private const int MaxForwarderDepth = 8;
+        private const int MaxTlsCallbacks = 64;
 
         private static readonly Lazy<uint> LdrpHandleTlsDataRva = new Lazy<uint>(FindLdrpHandleTlsDataRva);
 
@@ -111,9 +112,10 @@ namespace Synapse_X
                 remote.FlushInstructionCache(remoteBase, pe.SizeOfImage);
 
                 uint? tlsRva = null;
+                ulong[] tlsCallbacks = Array.Empty<ulong>();
                 if (pe.Directories[DataDirTls].Size != 0)
                 {
-                    tlsRva = ValidateTlsDirectory(image, pe, remoteBase);
+                    tlsRva = ValidateTlsDirectory(image, pe, remoteBase, out tlsCallbacks);
                     fakeTlsEntry = AllocateFakeTlsEntry(remote, remoteBase, pe.SizeOfImage);
                 }
 
@@ -156,6 +158,8 @@ namespace Synapse_X
                     tlsRegistered = tlsRva.HasValue;
                 }
 
+                if (tlsCallbacks.Length != 0)
+                    RunTlsCallbacks(remote, remoteBase, tlsCallbacks);
                 RunDllMain(remote, remoteBase, pe);
             }
             catch
@@ -244,22 +248,77 @@ namespace Synapse_X
             }
         }
 
-        private static uint ValidateTlsDirectory(byte[] image, PeImage pe, ulong remoteBase)
+        private static uint ValidateTlsDirectory(byte[] image, PeImage pe, ulong remoteBase,
+            out ulong[] callbackAddresses)
         {
             var tls = pe.Directories[DataDirTls];
             if (tls.Rva > (uint)image.Length || tls.Size < 40 || tls.Rva > (uint)image.Length - 40)
                 throw new InvalidDataException("Embedded executor TLS directory is invalid.");
             int offset = checked((int)tls.Rva);
             ulong callbacks = ReadU64(image, offset + 24);
+            var parsed = new List<ulong>();
             if (callbacks != 0)
             {
                 if (callbacks < remoteBase || callbacks - remoteBase > (ulong)image.Length - 8)
                     throw new InvalidDataException("TLS callback array is outside the embedded image.");
-                int callbackOffset = checked((int)(callbacks - remoteBase));
-                if (ReadU64(image, callbackOffset) != 0)
-                    throw new InvalidDataException("TLS callbacks in the embedded executor are unsupported.");
+                ulong arrayOffset = callbacks - remoteBase;
+                bool terminated = false;
+                for (int index = 0; index < MaxTlsCallbacks; index++)
+                {
+                    ulong entryOffset = arrayOffset + (ulong)index * 8;
+                    if (entryOffset > (ulong)image.Length || (ulong)image.Length - entryOffset < 8)
+                        throw new InvalidDataException("TLS callback array exceeds the embedded image.");
+                    ulong callback = ReadU64(image, checked((int)entryOffset));
+                    if (callback == 0)
+                    {
+                        terminated = true;
+                        break;
+                    }
+                    if (callback < remoteBase || callback - remoteBase >= (ulong)image.Length)
+                        throw new InvalidDataException("A TLS callback points outside the embedded image.");
+                    parsed.Add(callback);
+                }
+                if (!terminated)
+                    throw new InvalidDataException("TLS callback array is not terminated within the supported limit.");
             }
+            callbackAddresses = parsed.ToArray();
             return tls.Rva;
+        }
+
+        private static void RunTlsCallbacks(RemoteProcess remote, ulong imageBase, ulong[] callbacks)
+        {
+            if (callbacks == null || callbacks.Length == 0) return;
+            if (callbacks.Length > MaxTlsCallbacks)
+                throw new InvalidDataException("Too many TLS callbacks in the embedded executor.");
+            ulong page = remote.Allocate(0, 0x1000, PageExecuteReadWrite);
+            if (page == 0)
+                throw new IOException("VirtualAllocEx failed for the executor TLS callback stub: " + Win32Message());
+            try
+            {
+                var code = new List<byte>(callbacks.Length * 40 + 16);
+                code.AddRange(new byte[] { 0x48, 0x83, 0xEC, 0x28 });
+                foreach (ulong callback in callbacks)
+                {
+                    EmitMovImm64(code, 0xB9, imageBase);
+                    code.AddRange(new byte[] { 0xBA, 0x01, 0x00, 0x00, 0x00 });
+                    code.AddRange(new byte[] { 0x4D, 0x31, 0xC0 });
+                    EmitMovImm64(code, 0xB8, callback);
+                    code.AddRange(new byte[] { 0xFF, 0xD0 });
+                }
+                code.AddRange(new byte[] { 0x31, 0xC0 });
+                code.AddRange(new byte[] { 0x48, 0x83, 0xC4, 0x28, 0xC3 });
+                if (code.Count > 0x1000)
+                    throw new InvalidDataException("Executor TLS callback stub exceeds its page.");
+                remote.WriteBytes(page, code.ToArray());
+                remote.FlushInstructionCache(page, 0x1000);
+                uint result = remote.RunThread(page, 0, FinalizerThreadTimeoutMs);
+                if (result != 0)
+                    throw new InvalidOperationException("Executor TLS callback failed with exit code " + result + ".");
+            }
+            finally
+            {
+                remote.Free(page);
+            }
         }
 
         private static ulong AllocateFakeTlsEntry(RemoteProcess remote, ulong imageBase, uint imageSize)

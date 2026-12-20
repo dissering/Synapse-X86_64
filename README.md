@@ -8,7 +8,7 @@ Windows x86-64 Synapse X release with a single `Synapse.X.exe`, built-in **Synap
 
 ## Requirements
 
-- Windows 10/11 x64
+- Windows 10/11 x64 with administrator rights (the executable requests elevation through UAC)
 - [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) to run the UI
 - [Rust](https://www.rust-lang.org/tools/install) 1.85+ with Cargo (and the `clippy` component)
 - [Visual Studio 2022 C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with x64 C++ tools
