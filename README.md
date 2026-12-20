@@ -8,32 +8,6 @@ Windows x86-64 Synapse X release packaged as a single `Synapse.X.exe`, with the 
 > [!IMPORTANT]
 > Need help? Start with [BUILD.txt](BUILD.txt) for full build notes and [NOTICE.txt](NOTICE.txt) for attribution and license terms. For a ready-to-run build, download the [latest release](https://github.com/dissering/Synapse-X86_64/releases/latest).
 
-## Alert legend
-
-| Alert | Color | Best used for |
-| --- | --- | --- |
-| `[!NOTE]` | Blue | General context or background info |
-| `[!TIP]` | Green | Helpful advice, shortcuts, or best practices |
-| `[!IMPORTANT]` | Purple | Crucial information required to succeed |
-| `[!WARNING]` | Yellow | Urgent info to avoid potential issues |
-| `[!CAUTION]` | Red | Dangerous actions or data-loss risks |
-
-```markdown
-> [!NOTE]
-> General context or background info
-
-> [!TIP]
-> Helpful advice, shortcuts, or best practices
-
-> [!IMPORTANT]
-> Crucial information required to succeed
-
-> [!WARNING]
-> Urgent info to avoid potential issues
-
-> [!CAUTION]
-> Dangerous actions or data-loss risks
-```
 
 ## Download
 
