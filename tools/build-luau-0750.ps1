@@ -69,7 +69,9 @@ if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
 }
 if (-not (Test-Path -LiteralPath $libTool -PathType Leaf)) { throw "lib.exe not found: $libTool" }
 
-& $cmake -S $source -B $build -G 'Visual Studio 17 2022' -A x64 `
+$ninja = Get-Command ninja -ErrorAction SilentlyContinue
+$generatorArgs = if ($ninja) { @('-G', 'Ninja Multi-Config') } else { @('-G', 'Visual Studio 17 2022', '-A', 'x64') }
+& $cmake -S $source -B $build @generatorArgs `
     -DLUAU_BUILD_CLI=OFF -DLUAU_BUILD_TESTS=OFF -DLUAU_BUILD_WEB=OFF `
     -DLUAU_BUILD_SHARED=OFF -DLUAU_STATIC_CRT=ON -DLUAU_EXTERN_C=OFF
 Assert-Exit 'Luau configure'

@@ -38,7 +38,9 @@ function Find-CMake {
 $harness = Join-Path $buildDir 'Release\synapse_offline_tests.exe'
 if (-not $SkipBuild -or -not (Test-Path -LiteralPath $harness -PathType Leaf)) {
     $cmake = Find-CMake
-    & $cmake -S (Join-Path $repo 'tests') -B $buildDir -G 'Visual Studio 17 2022' -A x64 `
+    $ninja = Get-Command ninja -ErrorAction SilentlyContinue
+    $generatorArgs = if ($ninja) { @('-G', 'Ninja Multi-Config') } else { @('-G', 'Visual Studio 17 2022', '-A', 'x64') }
+    & $cmake -S (Join-Path $repo 'tests') -B $buildDir @generatorArgs `
         "-DLUAU_SRC=$luauSrc" "-DLUAU_LIB=$luauLib"
     if ($LASTEXITCODE -ne 0) { throw 'Offline harness configure failed.' }
     & $cmake --build $buildDir --config Release --parallel 4
