@@ -15,6 +15,10 @@ namespace Synapse_X
         private DateTime lastQueuedAtUtc;
         private System.Windows.Forms.Timer clientRefreshTimer;
         private bool clientRefreshRunning;
+        private System.Windows.Forms.Timer scriptErrorTimer;
+        private bool scriptErrorPollRunning;
+        private readonly Dictionary<int, ulong> lastScriptErrorIds = new Dictionary<int, ulong>();
+        private ScriptErrorConsole scriptErrorConsole;
         private readonly Dictionary<int, DateTime> observedRuntimeStarts = new Dictionary<int, DateTime>();
         private readonly Dictionary<int, DateTime> lastAttachProbe = new Dictionary<int, DateTime>();
 
@@ -49,6 +53,9 @@ namespace Synapse_X
             clientRefreshTimer = new System.Windows.Forms.Timer { Interval = 2000 };
             clientRefreshTimer.Tick += (_, _) => RefreshAttachedClients();
             clientRefreshTimer.Start();
+            scriptErrorTimer = new System.Windows.Forms.Timer { Interval = 750 };
+            scriptErrorTimer.Tick += async (_, _) => await PollScriptErrorsAsync();
+            scriptErrorTimer.Start();
             RefreshAttachedClients();
         }
 
@@ -57,6 +64,9 @@ namespace Synapse_X
             clientRefreshTimer?.Stop();
             clientRefreshTimer?.Dispose();
             clientRefreshTimer = null;
+            scriptErrorTimer?.Stop();
+            scriptErrorTimer?.Dispose();
+            scriptErrorTimer = null;
         }
 
         internal async void RefreshAttachedClients()
@@ -82,6 +92,8 @@ namespace Synapse_X
                     {
                         removedSelected |= GlobalVariables.ExecutionPIDS[pid];
                         GlobalVariables.RemoveExecutionPID(pid);
+                        if (int.TryParse(pid, out var removedPid))
+                            lock (lastScriptErrorIds) lastScriptErrorIds.Remove(removedPid);
                     }
                 }
 
@@ -177,25 +189,21 @@ namespace Synapse_X
                 lastQueuedSource = source;
                 lastQueuedAtUtc = DateTime.UtcNow;
 
-                var errors = new List<string>();
+                var errors = new List<ScriptErrorInfo>();
                 foreach (var pid in selected)
                 {
                     try
                     {
                         var result = await Backend.ExecuteAsync(pid, source);
                         if (result.Success) continue;
-                        var reason = string.IsNullOrWhiteSpace(result.Output)
-                            ? result.Message : result.Output;
-                        errors.Add($"PID {pid}: {reason}");
+                        errors.Add(ScriptErrorInfo.FromExecutionFailure(pid, result.Output, result.Message));
                     }
                     catch (Exception ex)
                     {
-                        errors.Add($"PID {pid}: {ex.Message}");
+                        errors.Add(ScriptErrorInfo.FromException(pid, ex));
                     }
                 }
-                if (errors.Count > 0)
-                    MessageBox.Show(string.Join(Environment.NewLine, errors), "Synapse X",
-                                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+                if (errors.Count > 0) ShowErrorReports(errors);
                 return errors.Count == 0;
             }
             finally
@@ -203,6 +211,66 @@ namespace Synapse_X
                 try { SetExecuteButtonEnabled(true); }
                 finally { executionGate.Release(); }
             }
+        }
+
+        private async Task PollScriptErrorsAsync()
+        {
+            if (scriptErrorPollRunning || IsDisposed || !IsHandleCreated) return;
+            scriptErrorPollRunning = true;
+            try
+            {
+                var selected = GlobalVariables.ExecutionPIDS
+                    .Where(entry => entry.Value && int.TryParse(entry.Key, out _))
+                    .Select(entry => int.Parse(entry.Key)).ToArray();
+                if (selected.Length == 0) return;
+                var reports = new List<ScriptErrorInfo>();
+                foreach (var pid in selected)
+                {
+                    ulong lastId;
+                    lock (lastScriptErrorIds)
+                    {
+                        lastScriptErrorIds.TryGetValue(pid, out lastId);
+                    }
+                    var batch = await Backend.PollScriptErrorsAsync(pid, lastId);
+                    if (batch.Count == 0) continue;
+                    ulong newest = lastId;
+                    foreach (var report in batch)
+                    {
+                        reports.Add(report);
+                        if (report.Id > newest) newest = report.Id;
+                    }
+                    lock (lastScriptErrorIds) lastScriptErrorIds[pid] = newest;
+                }
+                if (reports.Count > 0) ShowErrorReports(reports);
+            }
+            catch (Exception) { }
+            finally { scriptErrorPollRunning = false; }
+        }
+
+        private void ShowErrorReports(IEnumerable<ScriptErrorInfo> reports)
+        {
+            var list = reports?.Where(report => report != null).ToList();
+            if (list == null || list.Count == 0) return;
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(() => ShowErrorReports(list)));
+                return;
+            }
+            ScriptErrorLog.Write(list);
+            if (scriptErrorConsole == null || scriptErrorConsole.IsDisposed)
+                scriptErrorConsole = new ScriptErrorConsole();
+            scriptErrorConsole.AppendReports(list);
+            if (!scriptErrorConsole.Visible) scriptErrorConsole.Show(this);
+            scriptErrorConsole.BringToFront();
+        }
+
+        private void DisposeErrorConsole()
+        {
+            if (scriptErrorConsole == null) return;
+            try { scriptErrorConsole.Dispose(); }
+            catch (ObjectDisposedException) { }
+            scriptErrorConsole = null;
         }
 
         private void SetExecuteButtonEnabled(bool enabled)

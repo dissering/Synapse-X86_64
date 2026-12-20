@@ -11245,11 +11245,28 @@ do
     end
 end
 task.defer(function(...)
-local ok, reason = pcall(function(...)
+local function __synx_actor_error_handler(reason)
+    local message = "unknown error"
+    local message_ok, text = pcall(tostring, reason)
+    if message_ok and type(text) == "string" and #text > 0 then message = text end
+    local trace = message
+    pcall(function()
+        if type(debug) == "table" and type(debug.traceback) == "function" then
+            local traced = debug.traceback(message, 2)
+            if type(traced) == "string" and #traced > 0 then trace = traced end
+        end
+    end)
+    local report = rawget(getgenv(), "__elixir_report_script_error_raw")
+    if type(report) == "function" then
+        pcall(report, "runtime", "Synapse X User Script", message, trace)
+    end
+    pcall(warn, "[Synapse X] Runtime Error\n" .. trace)
+    return trace
+end
+xpcall(function(...)
 
 -- @wrapper actor.SOURCE_SUFFIX
-end, ...)
-if not ok then warn(reason) end
+end, __synx_actor_error_handler, ...)
 end, ...)
 return "queued"
 

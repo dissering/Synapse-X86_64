@@ -10,6 +10,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::arch::asm;
 use std::sync::{Mutex, OnceLock};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 
 use elixir_win::guard;
@@ -1437,7 +1438,7 @@ where F: FnOnce(usize) -> Result<(), String> {
         return Err("foreign VM returned an unexpected stack".into());
     }
     if status != 0 {
-        return Err(format!("Actor chunk raised: {}", describe_value(result_slot)));
+        return Err(format!("Actor chunk raised: {}", error_value(result_slot)));
     }
     let queued = value_tag(result_slot) == TAG_STRING
         && read_ptr(result_slot).and_then(read_guest_string).as_deref() == Some("queued");
@@ -2081,6 +2082,7 @@ fn run(snapshot: &Snapshot, bytecode: &[u8], chunk: &str, mode: OpcodeMode) -> O
             returned: String::new(), notes };
     }
     let returned = describe_value(result_slot);
+    let raised = if status != 0 { Some(error_value(result_slot)) } else { None };
     if !restore_top(lua_state, slot_offset) {
         return Outcome::fail("could not release the guest result slot");
     }
@@ -2104,13 +2106,12 @@ fn run(snapshot: &Snapshot, bytecode: &[u8], chunk: &str, mode: OpcodeMode) -> O
     notes.push(format!("timing chunk_total_ms={}", run_started.elapsed().as_millis()));
 
     if status != 0 {
-                                                                            
-                                                                    
+        let message = raised.unwrap_or(returned);
         return Outcome {
             ok: false,
             faulted: false,
-            diagnostic: format!("chunk raised (pcall status {status}): {returned}"),
-            returned,
+            diagnostic: message.clone(),
+            returned: message,
             notes,
         };
     }
@@ -2389,6 +2390,17 @@ fn describe_value(slot: usize) -> String {
 }
 
                                                                                 
+fn error_value(slot: usize) -> String {
+    if value_tag(slot) == TAG_STRING {
+        if let Some(raw) = read_u64(slot) {
+            if let Some(text) = read_guest_string(raw as usize) {
+                return text;
+            }
+        }
+    }
+    describe_value(slot)
+}
+
 fn read_guest_string(pointer: usize) -> Option<String> {
     if !plausible_ptr(pointer) {
         return None;
@@ -2527,8 +2539,36 @@ pub fn execute_bytecode(bytecode: &[u8], chunk: &str, mode: OpcodeMode) -> Outco
     {
         return Outcome::fail("another chunk is still running in the guest");
     }
-    let outcome = run(&snapshot, bytecode, chunk, mode);
-    BUSY.store(false, Ordering::SeqCst);
+    struct BusyReset;
+    impl Drop for BusyReset {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::SeqCst);
+        }
+    }
+    let _busy = BusyReset;
+    let outcome = match catch_unwind(AssertUnwindSafe(|| run(&snapshot, bytecode, chunk, mode))) {
+        Ok(outcome) => outcome,
+        Err(payload) => {
+            let detail = if let Some(text) = payload.downcast_ref::<&str>() {
+                (*text).to_string()
+            } else if let Some(text) = payload.downcast_ref::<String>() {
+                text.clone()
+            } else {
+                "non-string panic payload".to_string()
+            };
+            let diagnostic = format!("internal panic while running chunk: {detail}");
+            let mut engine = lock_engine();
+            engine.invalidate(diagnostic.clone());
+            drop(engine);
+            Outcome {
+                ok: false,
+                faulted: true,
+                diagnostic,
+                returned: String::new(),
+                notes: Vec::new(),
+            }
+        }
+    };
 
     if outcome.faulted {
         let mut engine = lock_engine();

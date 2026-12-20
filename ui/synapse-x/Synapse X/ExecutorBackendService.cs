@@ -498,6 +498,79 @@ namespace Synapse_X
             { return new BackendExecutionResult { Pid = pid, Message = "Executor pipe error: " + ex.Message }; }
         }
 
+        public async Task<IReadOnlyList<ScriptErrorInfo>> PollScriptErrorsAsync(int pid, ulong afterId,
+            CancellationToken cancellationToken = default)
+        {
+            if (!IsProcessAlive(pid)) return Array.Empty<ScriptErrorInfo>();
+            string tag = preparedRuntimes.TryGetValue(pid, out var prepared)
+                ? prepared.Tag
+                : (attachedPipeTags.TryGetValue(pid, out var attached) ? attached : pipeTag);
+            var gate = executionLocks.GetOrAdd(pid, _ => new SemaphoreSlim(1, 1));
+            bool acquired = false;
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(TimeSpan.FromMilliseconds(750));
+                acquired = await gate.WaitAsync(TimeSpan.FromMilliseconds(150), timeout.Token).ConfigureAwait(false);
+                if (!acquired) return Array.Empty<ScriptErrorInfo>();
+                using var pipe = await OpenPipeAsync(pid, tag, 150, timeout.Token).ConfigureAwait(false);
+                var request = new byte[9];
+                request[0] = (byte)'R';
+                BinaryPrimitives.WriteUInt64LittleEndian(request.AsSpan(1), afterId);
+                await pipe.WriteAsync(request, timeout.Token).ConfigureAwait(false);
+                await pipe.FlushAsync(timeout.Token).ConfigureAwait(false);
+                var countBytes = new byte[4];
+                await ReadExactlyAsync(pipe, countBytes, timeout.Token).ConfigureAwait(false);
+                uint count = BinaryPrimitives.ReadUInt32LittleEndian(countBytes);
+                if (count > 64) throw new IOException("The executor returned an invalid error batch.");
+                var results = new List<ScriptErrorInfo>((int)count);
+                for (uint index = 0; index < count; index++)
+                {
+                    var header = new byte[9];
+                    await ReadExactlyAsync(pipe, header, timeout.Token).ConfigureAwait(false);
+                    ulong id = BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(0, 8));
+                    byte kindCode = header[8];
+                    string source = await ReadBlobAsync(pipe, timeout.Token).ConfigureAwait(false);
+                    string message = await ReadBlobAsync(pipe, timeout.Token).ConfigureAwait(false);
+                    string traceback = await ReadBlobAsync(pipe, timeout.Token).ConfigureAwait(false);
+                    results.Add(new ScriptErrorInfo
+                    {
+                        Pid = pid,
+                        Id = id,
+                        Kind = ParseScriptErrorKind(kindCode),
+                        Source = string.IsNullOrWhiteSpace(source) ? "Synapse X User Script" : source,
+                        Message = message,
+                        Traceback = traceback,
+                        TimestampUtc = DateTime.UtcNow
+                    });
+                }
+                return results;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (Exception ex) when (IsTransientPipeException(ex) ||
+                                       ex is OperationCanceledException ||
+                                       ex is System.ComponentModel.Win32Exception)
+            {
+                return Array.Empty<ScriptErrorInfo>();
+            }
+            finally
+            {
+                if (acquired) gate.Release();
+            }
+        }
+
+        private static ScriptErrorKind ParseScriptErrorKind(byte code)
+        {
+            switch (code)
+            {
+                case 0: return ScriptErrorKind.Syntax;
+                case 1: return ScriptErrorKind.Runtime;
+                case 2: return ScriptErrorKind.Timeout;
+                case 3: return ScriptErrorKind.Environment;
+                default: return ScriptErrorKind.Internal;
+            }
+        }
+
         private static bool IsTransientPipeException(Exception exception) =>
             exception is IOException || exception is TimeoutException ||
             exception is UnauthorizedAccessException || exception is DecoderFallbackException;

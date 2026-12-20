@@ -14,6 +14,7 @@
 
 use core::ffi::c_void;
 use std::borrow::Cow;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -21,10 +22,12 @@ use elixir_win::types::*;
 use elixir_win::k32;
 use guest::exec as guest_exec;
 
+use crate::communication::error;
 use crate::logging::trace;
 
 const MAX_SOURCE: usize = 10 * 1024 * 1024;
-const MAX_DIAGNOSTIC: usize = 4096;
+const MAX_DIAGNOSTIC: usize = 16 * 1024;
+const MAX_ERROR_BATCH: usize = 32;
 const PROTOCOL_VERSION: u8 = b'3';
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -105,7 +108,9 @@ pub fn stop() {
 }
 
 unsafe extern "system" fn worker(_parameter: *mut c_void) -> Dword {
-    serve_loop();
+    if catch_unwind(AssertUnwindSafe(serve_loop)).is_err() {
+        trace::error("control pipe worker panicked; control channel stopped");
+    }
     0
 }
 
@@ -135,8 +140,10 @@ fn serve_loop() {
         let connected = unsafe { k32::ConnectNamedPipe(pipe, core::ptr::null_mut()) } != 0
             || k32::last_error() == ERROR_PIPE_CONNECTED;
 
-        if connected && RUNNING.load(Ordering::SeqCst) {
-            serve(pipe);
+        if connected && RUNNING.load(Ordering::SeqCst)
+            && catch_unwind(AssertUnwindSafe(|| serve(pipe))).is_err()
+        {
+            trace::error("control pipe request handler panicked; connection dropped");
         }
 
         unsafe {
@@ -189,14 +196,26 @@ fn write_exact(pipe: Handle, buffer: &[u8]) -> bool {
     true
 }
 
-fn write_blob(pipe: Handle, text: &str) {
-    let bytes = utf8_prefix(text, MAX_DIAGNOSTIC).as_bytes();
+fn write_bounded_blob(pipe: Handle, text: &str, limit: usize) -> bool {
+    let bytes = utf8_prefix(text, limit).as_bytes();
     let length = bytes.len() as u32;
     if !write_exact(pipe, &length.to_le_bytes()) {
-        return;
+        return false;
     }
-    if !bytes.is_empty() {
-        let _ = write_exact(pipe, bytes);
+    bytes.is_empty() || write_exact(pipe, bytes)
+}
+
+fn write_blob(pipe: Handle, text: &str) {
+    let _ = write_bounded_blob(pipe, text, MAX_DIAGNOSTIC);
+}
+
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "non-string panic payload".to_string()
     }
 }
 
@@ -280,6 +299,17 @@ fn user_chunk(source: &str, persistent: bool) -> &'static str {
  
 
 fn execute_on_vm_with_bytecode(source: &str, bytecode: Option<&[u8]>) -> (bool, String) {
+    match catch_unwind(AssertUnwindSafe(|| execute_on_vm_with_bytecode_inner(source, bytecode))) {
+        Ok(result) => result,
+        Err(payload) => {
+            let detail = panic_text(payload);
+            trace::error(&format!("execution panicked: {detail}"));
+            (false, truncate(error::format_internal_error("script execution", &detail)))
+        }
+    }
+}
+
+fn execute_on_vm_with_bytecode_inner(source: &str, bytecode: Option<&[u8]>) -> (bool, String) {
                                                                            
                                                                        
     let bounded_probe = source.starts_with("-- @capability-probe\n")
@@ -301,10 +331,10 @@ fn execute_on_vm_with_bytecode(source: &str, bytecode: Option<&[u8]>) -> (bool, 
         || execute_on_vm_inner(source, bytecode, persistent))
 }
 
-fn compile_user_source(source: &str) -> Result<Vec<u8>, String> {
+fn compile_user_source(source: &str, source_name: &str) -> Result<Vec<u8>, String> {
     crate::scripts::luau::compile_user(source).map_err(|error| {
         trace::error(&format!("compile failed: {error}"));
-        truncate(format!("compilation failed: {error}"))
+        truncate(error::format_compile_error(source_name, &error))
     })
 }
 
@@ -317,9 +347,10 @@ fn execute_on_vm_inner(source: &str, precompiled: Option<&[u8]>, persistent: boo
         }
     }
 
+    let chunk = user_chunk(source, persistent);
     let bytecode = match precompiled {
         Some(bytes) => Cow::Borrowed(bytes),
-        None => match compile_user_source(source) {
+        None => match compile_user_source(source, chunk) {
             Ok(chunk) => Cow::Owned(chunk),
             Err(error) => return (false, error),
         },
@@ -330,15 +361,15 @@ fn execute_on_vm_inner(source: &str, precompiled: Option<&[u8]>, persistent: boo
     ));
 
     let mode = guest_exec::active_mode();
-    let chunk = user_chunk(source, persistent);
     let outcome = guest_exec::execute_bytecode(bytecode.as_ref(), chunk, mode);
     trace::notes("guest", &outcome.notes);
     if outcome.ok {
         trace::info("guest execution reported success");
         (true, truncate(outcome.returned))
     } else {
-        trace::error(&format!("guest execution failed: {}", outcome.diagnostic));
-        (false, truncate(outcome.diagnostic))
+        let report = error::format_guest_failure(chunk, outcome.faulted, &outcome.diagnostic);
+        trace::error(&format!("guest execution failed: {}", outcome.diagnostic.replace('\n', " | ")));
+        (false, truncate(report))
     }
 }
 
@@ -346,7 +377,7 @@ fn execute(source: &str) -> (bool, String) {
                                                                             
                                                                                
                               
-    let bytecode = match compile_user_source(source) {
+    let bytecode = match compile_user_source(source, "Synapse X User Script") {
         Ok(chunk) => chunk,
         Err(error) => return (false, error),
     };
@@ -370,7 +401,7 @@ fn execute(source: &str) -> (bool, String) {
                                                                               
                                                                               
 pub(crate) fn execute_queued(source: &str) -> Result<(bool, String), String> {
-    let bytecode = match compile_user_source(source) {
+    let bytecode = match compile_user_source(source, "Synapse X User Script") {
         Ok(chunk) => chunk,
         Err(error) => return Ok((false, error)),
     };
@@ -512,25 +543,52 @@ fn prepare_environment_on_vm() -> Result<(), String> {
  
 
 fn deferred_user_source(source: &str) -> String {
-                                                                        
-                                                                        
-    let mut wrapped = String::with_capacity(source.len() + 540);
-    wrapped.push_str("task.defer(function(...)\n\
-        local initial_identity = getthreadidentity()\n\
-        local target_identity = initial_identity\n\
-        if initial_identity ~= 8 then\n\
-            local elevated = pcall(setthreadidentity, 8)\n\
-            if elevated and getthreadidentity() == 8 then target_identity = 8 end\n\
-        end\n\
-        local ok, result = pcall(function(...)\n");
+    let mut wrapped = String::with_capacity(source.len() + 1700);
+    wrapped.push_str(r#"task.defer(function(...)
+        local __synx_initial_identity = getthreadidentity()
+        local __synx_target_identity = __synx_initial_identity
+        if __synx_initial_identity ~= 8 then
+            local __synx_elevated = pcall(setthreadidentity, 8)
+            if __synx_elevated and getthreadidentity() == 8 then __synx_target_identity = 8 end
+        end
+        local function __synx_error_handler(__synx_reason)
+            local __synx_message = "unknown error"
+            local __synx_message_ok, __synx_text = pcall(tostring, __synx_reason)
+            if __synx_message_ok and type(__synx_text) == "string" and #__synx_text > 0 then
+                __synx_message = __synx_text
+            end
+            local __synx_trace = __synx_message
+            pcall(function()
+                if type(debug) == "table" and type(debug.traceback) == "function" then
+                    local __synx_traced = debug.traceback(__synx_message, 2)
+                    if type(__synx_traced) == "string" and #__synx_traced > 0 then __synx_trace = __synx_traced end
+                end
+            end)
+            local __synx_report = rawget(getgenv(), "__elixir_report_script_error_raw")
+            if type(__synx_report) == "function" then
+                pcall(__synx_report, "runtime", "Synapse X User Script", __synx_message, __synx_trace)
+            end
+            pcall(warn, "[Synapse X] Runtime Error\n" .. __synx_trace)
+            return __synx_trace
+        end
+        local __synx_ok = xpcall(function(...)
+"#);
     wrapped.push_str(source);
-    wrapped.push_str("\nend, ...)\n\
-        if getthreadidentity() ~= target_identity then\n\
-            local restored, reason = pcall(setthreadidentity, target_identity)\n\
-            if not restored then error(reason, 0) end\n\
-        end\n\
-        if not ok then error(result, 0) end\n\
-        end)\nreturn \"queued\"");
+    wrapped.push_str(r#"
+end, __synx_error_handler, ...)
+        if getthreadidentity() ~= __synx_target_identity then
+            local __synx_restored, __synx_restore_reason = pcall(setthreadidentity, __synx_target_identity)
+            if not __synx_restored then
+                local __synx_report = rawget(getgenv(), "__elixir_report_script_error_raw")
+                if type(__synx_report) == "function" then
+                    pcall(__synx_report, "internal", "Synapse X User Script", "identity restore failed", tostring(__synx_restore_reason))
+                end
+                pcall(warn, "[Synapse X] Internal Executor Error\nidentity restore failed: " .. tostring(__synx_restore_reason))
+            end
+        end
+        if not __synx_ok then return end
+        end)
+return "queued""#);
     wrapped
 }
 
@@ -539,12 +597,13 @@ fn execute_deferred(source: &str) -> (bool, String) {
     if !ok {
         return (false, result);
     }
-                                                                          
-                                                                        
     if result == "\"queued\"" {
         (true, "queued".into())
     } else {
-        (false, "deferred user chunk did not acknowledge task queueing".into())
+        (false, truncate(error::format_internal_error(
+            "deferred execution",
+            "deferred user chunk did not acknowledge task queueing",
+        )))
     }
 }
 
@@ -597,6 +656,27 @@ fn serve(pipe: Handle) {
             let _ = write_exact(pipe, &[status]);
             if detailed {
                 write_blob(pipe, &diagnostic);
+            }
+        }
+        b'R' => {
+            let mut request = [0u8; 8];
+            if !read_exact(pipe, &mut request) {
+                return;
+            }
+            let after_id = u64::from_le_bytes(request);
+            let batch: Vec<_> = error::errors_since(after_id)
+                .into_iter().take(MAX_ERROR_BATCH).collect();
+            if !write_exact(pipe, &(batch.len() as u32).to_le_bytes()) {
+                return;
+            }
+            for record in batch {
+                if !write_exact(pipe, &record.id.to_le_bytes())
+                    || !write_exact(pipe, &[record.kind.code()])
+                    || !write_bounded_blob(pipe, &record.source, error::MAX_ERROR_SOURCE)
+                    || !write_bounded_blob(pipe, &record.message, error::MAX_ERROR_MESSAGE)
+                    || !write_bounded_blob(pipe, &record.traceback, error::MAX_ERROR_TRACEBACK) {
+                    return;
+                }
             }
         }
         b'T' => {
@@ -664,5 +744,33 @@ fn serve(pipe: Handle) {
     }
     unsafe {
         k32::FlushFileBuffers(pipe);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_wrapper_reports_errors_with_traceback() {
+        let wrapped = deferred_user_source("error('boom')");
+        assert!(wrapped.contains("xpcall(function(...)"));
+        assert!(wrapped.contains("__elixir_report_script_error_raw"));
+        assert!(wrapped.contains("debug.traceback"));
+        assert!(wrapped.contains("[Synapse X] Runtime Error"));
+        let bytecode = crate::scripts::luau::compile(&wrapped);
+        assert!(bytecode.is_ok(), "deferred wrapper failed to compile: {:?}", bytecode.err());
+    }
+
+    #[test]
+    fn error_text_formatting_round_trips_through_guest_failure() {
+        let report = error::format_guest_failure(
+            "Synapse X User Script",
+            false,
+            "chunk raised (pcall status 1): Synapse X User Script:4: attempt to call a nil value",
+        );
+        assert!(report.contains("Kind: runtime"));
+        assert!(report.contains("Source: Synapse X User Script"));
+        assert!(report.contains("attempt to call a nil value"));
     }
 }

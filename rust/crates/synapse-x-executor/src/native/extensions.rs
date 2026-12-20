@@ -130,6 +130,24 @@ fn optional_string(lua_state: usize, index: usize) -> String {
     string_arg(lua_state, index).unwrap_or_default()
 }
 
+fn lossy_string(lua_state: usize, index: usize) -> String {
+    match bytes_arg(lua_state, index) {
+        Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        None => String::new(),
+    }
+}
+
+unsafe extern "sysv64" fn report_script_error_raw(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let kind = crate::communication::error::ScriptErrorKind::from_name(&lossy_string(lua_state, 1))
+        .unwrap_or(crate::communication::error::ScriptErrorKind::Runtime);
+    let source = lossy_string(lua_state, 2);
+    let message = lossy_string(lua_state, 3);
+    let traceback = lossy_string(lua_state, 4);
+    let _ = crate::communication::error::record(kind, &source, &message, &traceback);
+    0
+}
+
 fn integer_arg(lua_state: usize, index: usize) -> Option<i64> {
     let (cell, tag) = argument(lua_state, index)?;
     if tag != TAG_NUMBER { return None; }
@@ -498,6 +516,7 @@ unsafe extern "sysv64" fn abs_makefolder_raw(lua_state: usize) -> i32 {
 
 pub fn register() -> Result<(), String> {
     let snapshot = guest::exec::ready_snapshot()?;
+    crate::communication::error::clear();
     guest::exec::with_guest_fs(|| unsafe {
         let push: unsafe extern "sysv64" fn(usize, unsafe extern "sysv64" fn(usize) -> i32,
             *const c_char, i32, usize) = std::mem::transmute(snapshot.image_base + PUSH_CCLOSURE_RVA);
@@ -512,6 +531,7 @@ pub fn register() -> Result<(), String> {
             (c"__elixir_abs_isfolder_raw", abs_isfolder_raw),
             (c"__elixir_abs_list_raw", abs_list_raw),
             (c"__elixir_abs_makefolder_raw", abs_makefolder_raw),
+            (c"__elixir_report_script_error_raw", report_script_error_raw),
         ] {
             push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());

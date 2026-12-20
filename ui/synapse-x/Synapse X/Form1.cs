@@ -211,6 +211,7 @@ namespace Synapse_X
             if (!e.Cancel)
             {
                 StopClientRefresh();
+                DisposeErrorConsole();
                 GlobalVariables.ExecutionPIDSChanged -= OnExecutionPIDSChangedHandler;
                 fileSystemWatcher?.Dispose();
                 fileSystemWatcher = null;
