@@ -10,6 +10,7 @@ elixir-guest = { path = "../elixir-guest" }
 synapse-x-native-core = { path = "../synapse-x-native-core" }
 synapse-decompiler = { path = "../../vendor/synapse-decompiler/decompiler" }
 mimalloc = "0.1.52"
+sha2 = "0.10"
 sha3 = "0.10"
 xxhash-rust = { version = "0.8", features = ["xxh32"] }
 zstd = "0.13"
