@@ -47,6 +47,26 @@ jobs:
         with:
           components: clippy
 
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      # build.rs links the pinned Luau 0.750 library, so the Rust job needs the
+      # same cached Luau build as the C++ job.
+      - name: Cache pinned Luau 0.750
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build/luau-0.750-src
+            .build/luau-0.750-build
+          key: ${{ runner.os }}-luau-0750-${{ hashFiles('tools/build-luau-0750.ps1') }}
+          restore-keys: |
+            ${{ runner.os }}-luau-0750-
+
+      - name: Build pinned Luau 0.750
+        shell: pwsh
+        run: .\tools\build-luau-0750.ps1
+
       # Caches the cargo registry and rust/target; the release+LTO build is the
       # dominant cost of this job and is fully reused when Cargo.lock is stable.
       - uses: Swatinem/rust-cache@v2
