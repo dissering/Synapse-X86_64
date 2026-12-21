@@ -180,7 +180,7 @@ declare Drawing: {
     new: (kind: string) -> DrawingObject,
 }
 
-declare elixir: {
+declare synx: {
     NATIVES: { string },
     native: (name: string, ...any) -> ...any,
     has: (name: string) -> boolean,

@@ -263,8 +263,8 @@ pub fn register() -> Result<(), String> {
         let set: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
             std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
         push(snapshot.lua_state, fireclickdetector_raw,
-            c"__elixir_fireclickdetector_raw".as_ptr(), 0, 0);
-        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__elixir_fireclickdetector_raw".as_ptr());
+            c"__synx_fireclickdetector_raw".as_ptr(), 0, 0);
+        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__synx_fireclickdetector_raw".as_ptr());
     });
     Ok(())
 }

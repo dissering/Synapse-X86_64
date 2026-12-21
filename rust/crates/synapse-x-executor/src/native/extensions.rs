@@ -523,15 +523,15 @@ pub fn register() -> Result<(), String> {
         let set: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
             std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
         for (name, callback) in [
-            (c"__elixir_file_dialog_raw", file_dialog_raw as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_abs_read_raw", abs_read_raw),
-            (c"__elixir_abs_write_raw", abs_write_raw),
-            (c"__elixir_abs_delete_raw", abs_delete_raw),
-            (c"__elixir_abs_isfile_raw", abs_isfile_raw),
-            (c"__elixir_abs_isfolder_raw", abs_isfolder_raw),
-            (c"__elixir_abs_list_raw", abs_list_raw),
-            (c"__elixir_abs_makefolder_raw", abs_makefolder_raw),
-            (c"__elixir_report_script_error_raw", report_script_error_raw),
+            (c"__synx_file_dialog_raw", file_dialog_raw as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_abs_read_raw", abs_read_raw),
+            (c"__synx_abs_write_raw", abs_write_raw),
+            (c"__synx_abs_delete_raw", abs_delete_raw),
+            (c"__synx_abs_isfile_raw", abs_isfile_raw),
+            (c"__synx_abs_isfolder_raw", abs_isfolder_raw),
+            (c"__synx_abs_list_raw", abs_list_raw),
+            (c"__synx_abs_makefolder_raw", abs_makefolder_raw),
+            (c"__synx_report_script_error_raw", report_script_error_raw),
         ] {
             push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());

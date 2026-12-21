@@ -22,7 +22,7 @@ use elixir_win::types::*;
 use elixir_win::k32;
 use guest::exec as guest_exec;
 
-use crate::communication::error;
+use crate::communication::{console_log, error};
 use crate::logging::trace;
 
 const MAX_SOURCE: usize = 10 * 1024 * 1024;
@@ -264,11 +264,11 @@ fn user_chunk(source: &str, persistent: bool) -> &'static str {
     let namecall_generic_probe = source.starts_with("-- @namecall-generic-probe\n")
         || source.starts_with("-- @namecall-generic-probe\r\n");
     if identity8_user_probe(source) { "external_ui_identity8_probe" }
-    else if namecall_generic_probe { "elixir_namecall_generic_probe" }
+    else if namecall_generic_probe { "synx_namecall_generic_probe" }
     else if persistent { "Synapse X User Script" }
-    else if identity_probe { "elixir_capability_probe_identity2" }
-    else if tls_probe { "elixir_capability_probe_tls8" }
-    else if probe { "elixir_capability_probe" }
+    else if identity_probe { "synx_capability_probe_identity2" }
+    else if tls_probe { "synx_capability_probe_tls8" }
+    else if probe { "synx_capability_probe" }
     else { "external_ui" }
 }
 
@@ -401,7 +401,12 @@ fn execute(source: &str) -> (bool, String) {
                                                                               
                                                                               
 pub(crate) fn execute_queued(source: &str) -> Result<(bool, String), String> {
-    let bytecode = match compile_user_source(source, "Synapse X User Script") {
+    // Teleport-queued scripts are top-level user scripts too: schedule them
+    // through the same task.defer wrapper as the UI so waits, WaitForChild and
+    // bridge yields run on a real yieldable Roblox thread.
+    let wrapped = deferred_user_source(source);
+    let persistent = !crate::environment_skipped();
+    let bytecode = match compile_user_source(&wrapped, user_chunk(&wrapped, persistent)) {
         Ok(chunk) => chunk,
         Err(error) => return Ok((false, error)),
     };
@@ -411,9 +416,8 @@ pub(crate) fn execute_queued(source: &str) -> Result<(bool, String), String> {
         prepare_environment_on_vm()
             .map_err(|reason| truncate(format!("environment prelude failed: {reason}")))?;
     }
-    let owned = source.to_owned();
     let result = crate::scheduler::submit(move || {
-        execute_on_vm_with_bytecode(&owned, Some(&bytecode))
+        execute_on_vm_with_bytecode(&wrapped, Some(&bytecode))
     })?;
     if !result.0 && result.1.starts_with("executor environment changed before user execution") {
         return Err(truncate(format!("environment prelude failed: {}", result.1)));
@@ -558,17 +562,32 @@ fn deferred_user_source(source: &str) -> String {
                 __synx_message = __synx_text
             end
             local __synx_trace = __synx_message
-            pcall(function()
-                if type(debug) == "table" and type(debug.traceback) == "function" then
-                    local __synx_traced = debug.traceback(__synx_message, 2)
-                    if type(__synx_traced) == "string" and #__synx_traced > 0 then __synx_trace = __synx_traced end
+            if type(debug) == "table" and type(debug.traceback) == "function" then
+                local __synx_trace_ok, __synx_traced = pcall(debug.traceback, __synx_message, 2)
+                if __synx_trace_ok and type(__synx_traced) == "string" and #__synx_traced > 0 then
+                    local __synx_kept = {}
+                    local __synx_first = true
+                    for __synx_line in string.gmatch(__synx_traced, "[^\r\n]+") do
+                        if __synx_first then
+                            __synx_kept[#__synx_kept + 1] = __synx_line
+                            __synx_first = false
+                        elseif string.sub(__synx_line, 1, 5) ~= "synx_"
+                            and string.sub(__synx_line, 1, 9) ~= "__synx_"
+                            and string.sub(__synx_line, 1, 7) ~= "elixir_"
+                            and not string.find(__synx_line, "function __synx_", 1, true)
+                            and not string.find(__synx_line, "function synx_", 1, true) then
+                            __synx_kept[#__synx_kept + 1] = __synx_line
+                        end
+                    end
+                    __synx_trace = table.concat(__synx_kept, "\n")
                 end
-            end)
-            local __synx_report = rawget(getgenv(), "__elixir_report_script_error_raw")
+            end
+            local __synx_report = rawget(getgenv(), "__synx_report_script_error_raw")
             if type(__synx_report) == "function" then
                 pcall(__synx_report, "runtime", "Synapse X User Script", __synx_message, __synx_trace)
+            else
+                pcall(warn, "[Synapse X] Runtime Error\n" .. __synx_trace)
             end
-            pcall(warn, "[Synapse X] Runtime Error\n" .. __synx_trace)
             return __synx_trace
         end
         local __synx_ok = xpcall(function(...)
@@ -579,7 +598,7 @@ end, __synx_error_handler, ...)
         if getthreadidentity() ~= __synx_target_identity then
             local __synx_restored, __synx_restore_reason = pcall(setthreadidentity, __synx_target_identity)
             if not __synx_restored then
-                local __synx_report = rawget(getgenv(), "__elixir_report_script_error_raw")
+                local __synx_report = rawget(getgenv(), "__synx_report_script_error_raw")
                 if type(__synx_report) == "function" then
                     pcall(__synx_report, "internal", "Synapse X User Script", "identity restore failed", tostring(__synx_restore_reason))
                 end
@@ -679,6 +698,25 @@ fn serve(pipe: Handle) {
                 }
             }
         }
+        b'O' => {
+            let mut request = [0u8; 8];
+            if !read_exact(pipe, &mut request) {
+                return;
+            }
+            let after_id = u64::from_le_bytes(request);
+            let batch: Vec<_> = console_log::output_since(after_id)
+                .into_iter().take(console_log::MAX_OUTPUT_BATCH).collect();
+            if !write_exact(pipe, &(batch.len() as u32).to_le_bytes()) {
+                return;
+            }
+            for record in batch {
+                if !write_exact(pipe, &record.id.to_le_bytes())
+                    || !write_exact(pipe, &[record.level.code()])
+                    || !write_bounded_blob(pipe, &record.text, console_log::MAX_OUTPUT_TEXT) {
+                    return;
+                }
+            }
+        }
         b'T' => {
             let text = crate::probe_layout();
             trace::info(&format!("layout probe:\n{text}"));
@@ -755,7 +793,7 @@ mod tests {
     fn deferred_wrapper_reports_errors_with_traceback() {
         let wrapped = deferred_user_source("error('boom')");
         assert!(wrapped.contains("xpcall(function(...)"));
-        assert!(wrapped.contains("__elixir_report_script_error_raw"));
+        assert!(wrapped.contains("__synx_report_script_error_raw"));
         assert!(wrapped.contains("debug.traceback"));
         assert!(wrapped.contains("[Synapse X] Runtime Error"));
         let bytecode = crate::scripts::luau::compile(&wrapped);

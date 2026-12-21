@@ -226,8 +226,8 @@ pub fn register() -> Result<(), String> {
         let set: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
             std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
         for (name, callback) in [
-            (c"__elixir_getfunctionhash_raw", hash_raw as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_getfunctionbytecode_raw", bytecode_raw as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_getfunctionhash_raw", hash_raw as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_getfunctionbytecode_raw", bytecode_raw as unsafe extern "sysv64" fn(usize) -> i32),
         ] {
             push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());

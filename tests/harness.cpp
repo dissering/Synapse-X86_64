@@ -130,15 +130,15 @@ int main(int argc, char** argv) {
     lua_setglobal(L, "newcclosure");
     lua_pushcclosure(L, iscclosure_native, "iscclosure", 0);
     lua_setglobal(L, "iscclosure");
-    lua_pushcclosure(L, nups_native, "__elixir_debug_nups", 0);
-    lua_setglobal(L, "__elixir_debug_nups");
+    lua_pushcclosure(L, nups_native, "__synx_debug_nups", 0);
+    lua_setglobal(L, "__synx_debug_nups");
     lua_pushcclosure(L, getgenv_native, "getgenv", 0);
     lua_setglobal(L, "getgenv");
     lua_pushcclosure(L, loadstring_native, "loadstring", 0);
     lua_setglobal(L, "loadstring");
     const char* bootstrap =
         "local raw_getfenv = getfenv\n"
-        "__elixir_getfenv_raw = raw_getfenv\n"
+        "__synx_getfenv_raw = raw_getfenv\n"
         "function _G.getreg() return {} end\n";
     if (!run_source(L, bootstrap, "harness_bootstrap", false)) return 2;
     bool stock = argc > 3 && std::string(argv[3]) == "stock";

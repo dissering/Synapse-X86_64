@@ -2,7 +2,7 @@
                                                                         
                                                                             
                           
-use std::{arch::asm, ffi::c_char, sync::{Mutex, atomic::{AtomicUsize, Ordering}}};
+use std::{arch::asm, collections::HashMap, ffi::c_char, sync::{Mutex, atomic::{AtomicUsize, Ordering}}};
 
 use guest::{Guest, layout::{LS_BASE, LS_EXTRA_SPACE, LS_GLOBAL, LS_GLOBALS,
     LS_STACK, LS_STACK_LAST, LS_TOP, TAG_BOOLEAN, TAG_NIL, TAG_NUMBER,
@@ -26,17 +26,30 @@ const WEAK_LOCK_RVA: usize = 0x2c9_ee50;
 const PAIR_RELEASE_RVA: usize = 0x1bd_8cb0;
 const ACTOR_VM_BASE: usize = 0x180;
 const ACTOR_VM_STATE_SLOT: usize = 0x210;
-const ACTOR_VM_ENABLED: usize = 0x280;
+// Selector initializes record + 0xD8 to a qword 1 when the VM is usable.
+const ACTOR_VM_ENABLED: usize = 0xD8;
 const ACTOR_EXTRA_PAIR: usize = 0x90;
 const SCRIPT_EXTRA_PAIR: usize = 0x68;
 const INSTANCE_PAIR_OFFSET: usize = 0x10;
 const USERDATA_TAG: u32 = 8;
 const LIGHTUSERDATA_TAG: u32 = 2;
 const CLOSURE_CALLBACK: usize = 0x28;
+// Pinned Roblox 2.750.0.2046 (build 25104) thread context layout:
+// ExtraSpace+0x18 -> 56-byte shared context; context+0x28 ScriptContext;
+// context+0x30 ActorVm (u8 +0x228 marks an Actor VM); ScriptContext+0xf8 ->
+// parallel state; +0x555 is the active parallel-phase byte used by
+// task.synchronize / task.desynchronize.
 const EXTRA_PARALLEL_CONTEXT: usize = 0x18;
-const PARALLEL_CONTEXT_OWNER: usize = 0x08;
+const PARALLEL_CONTEXT_ACTOR_VM: usize = 0x30;
+const PARALLEL_CONTEXT_SCRIPT_CONTEXT: usize = 0x28;
+const PARALLEL_CONTEXT_SIZE: usize = 0x38;
+const ACTOR_VM_IS_ACTOR: usize = 0x228;
 const PARALLEL_OWNER_STATE: usize = 0xf8;
-const PARALLEL_STATE_ACTIVE: usize = 0x525;
+const PARALLEL_STATE_ACTIVE: usize = 0x555;
+const ACTOR_EXTRA_SIZE: usize = 0xb8;
+const _: () = assert!(EXTRA_PARALLEL_CONTEXT + 16 <= ACTOR_EXTRA_SIZE);
+const _: () = assert!(PARALLEL_CONTEXT_ACTOR_VM + 8 <= PARALLEL_CONTEXT_SIZE);
+const _: () = assert!(PARALLEL_CONTEXT_SCRIPT_CONTEXT + 8 <= PARALLEL_CONTEXT_SIZE);
 const LUA_GLOBALSINDEX: i32 = -10002;
 const MAX_SOURCE: usize = 256 * 1024;
 const MAX_WRAPPED_SOURCE: usize = MAX_SOURCE + 8192;
@@ -66,6 +79,8 @@ static ROOT_GLOBAL: AtomicUsize = AtomicUsize::new(0);
 static CALLBACK_IMAGE: AtomicUsize = AtomicUsize::new(0);
 static SNAPSHOT: Mutex<Option<guest::exec::Snapshot>> = Mutex::new(None);
 static ACTOR_ENVIRONMENTS: Mutex<Vec<ActorEnvironment>> = Mutex::new(Vec::new());
+static RECOVERED_ACTOR_KEYS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+static RECOVERED_ACTOR_SEQUENCE: AtomicUsize = AtomicUsize::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ActorEnvironment { state: usize, global: usize, game: usize, executor: usize, ready: bool }
@@ -141,7 +156,7 @@ fn instance_pair(game: &Guest, state: usize, index: usize) -> Option<[usize; 2]>
 }
 
 fn decode_actor_state(record: usize) -> Option<usize> {
-    if !plausible_ptr(record) || read_u8(record + ACTOR_VM_ENABLED) != Some(1) {
+    if !plausible_ptr(record) || read_i64(record + ACTOR_VM_ENABLED) != Some(1) {
         return None;
     }
     let slot = record.checked_add(ACTOR_VM_STATE_SLOT)?;
@@ -153,6 +168,16 @@ fn decode_actor_state(record: usize) -> Option<usize> {
         .then_some(state)
 }
 
+fn recovered_actor_key(actor_instance: usize, advance: bool) -> usize {
+    let mut guard = RECOVERED_ACTOR_KEYS.lock().unwrap_or_else(|p| p.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    let sequence = RECOVERED_ACTOR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let key = 0x9000_0000_0000_0000usize | (sequence & 0x0fff_ffff_ffff_ffff);
+    let entry = map.entry(actor_instance).or_insert(key);
+    if advance { *entry = key; }
+    *entry
+}
+
 fn select_actor_state(game: &Guest, image: usize, actor: &[usize; 2],
     main_global: usize) -> Result<usize, String> {
     let context = game.find_child_by_class(game.data_model(), "ScriptContext");
@@ -162,16 +187,33 @@ fn select_actor_state(game: &Guest, image: usize, actor: &[usize; 2],
     let descriptor = [2u64, 0, 0];
     let selector: unsafe extern "sysv64" fn(usize, *const u64, *const usize) -> usize =
         unsafe { std::mem::transmute(image + ACTOR_SELECTOR_RVA) };
-    let record = guarded(|| unsafe { selector(context + ACTOR_VM_BASE,
-        descriptor.as_ptr(), actor.as_ptr()) }, 0, "Actor VM selector")?;
-    let state = decode_actor_state(record)
-        .ok_or("Actor VM selector did not return a distinct active Lua VM")?;
-    let actor_global = read_ptr(state + LS_GLOBAL).filter(|&p| plausible_ptr(p))
-        .ok_or("Actor VM selector did not return a distinct active Lua VM")?;
-    if actor_global == main_global {
-        return Err("Actor VM selector did not return a distinct active Lua VM".into());
+    let query = |key_value: usize| -> Result<usize, String> {
+        let key_pair = [key_value, 0usize];
+        let record = guarded(|| unsafe { selector(context + ACTOR_VM_BASE,
+            descriptor.as_ptr(), key_pair.as_ptr()) }, 0, "Actor VM selector")?;
+        let state = decode_actor_state(record)
+            .ok_or("Actor VM selector did not return a distinct active Lua VM")?;
+        let actor_global = read_ptr(state + LS_GLOBAL).filter(|&p| plausible_ptr(p))
+            .ok_or("Actor VM selector did not return a distinct active Lua VM")?;
+        if actor_global == main_global {
+            return Err("Actor VM selector did not return a distinct active Lua VM".into());
+        }
+        Ok(state)
+    };
+    match query(actor[0]) {
+        Ok(state) => Ok(state),
+        Err(first_error) => {
+            // The engine selector caches an Actor VM record per Actor pointer
+            // and never evicts an idle/dead record. A synthetic key allocates
+            // a fresh Actor VM for the same Actor instance; keep the key stable
+            // for reuse until that VM also retires.
+            for attempt in 0..4 {
+                let key = recovered_actor_key(actor[0], attempt > 0);
+                if let Ok(state) = query(key) { return Ok(state); }
+            }
+            Err(first_error)
+        }
     }
-    Ok(state)
 }
 
 fn register_callback(state: usize, image: usize, name: &'static std::ffi::CStr,
@@ -188,26 +230,24 @@ fn register_callback(state: usize, image: usize, name: &'static std::ffi::CStr,
 }
 
 fn push_saved_environment(state: usize, selected: usize) -> i32 {
-    if !plausible_ptr(selected) { return 0; }
-    let image = IMAGE_BASE.load(Ordering::Acquire);
-    if image == 0 { return 0; }
-    let result = guarded(|| unsafe {
-        let push: unsafe extern "sysv64" fn(usize, i32) =
-            std::mem::transmute(image + PUSH_VALUE_RVA);
-        push(state, LUA_GLOBALSINDEX);
-    }, (), "Actor environment push");
-    if result.is_err() { return 0; }
-    let Some(slot) = read_ptr(state + LS_TOP).and_then(|p| p.checked_sub(TVALUE_STRIDE))
+    if !plausible_ptr(selected) || read_u8(selected + 1) != Some(TAG_TABLE as u8) {
+        return 0;
+    }
+    let Some(top) = read_ptr(state + LS_TOP).filter(|&p| plausible_ptr(p)) else { return 0; };
+    let Some(last) = read_ptr(state + LS_STACK_LAST).filter(|&p| plausible_ptr(p) && p >= top)
         else { return 0; };
-    i32::from(read_u32(slot + 12) == Some(TAG_TABLE)
-        && write_ptr(slot, selected))
+    if last - top < TVALUE_STRIDE { return 0; }
+    let mut value = [0u8; TVALUE_STRIDE];
+    value[..8].copy_from_slice(&(selected as u64).to_le_bytes());
+    value[12..16].copy_from_slice(&TAG_TABLE.to_le_bytes());
+    i32::from(write_raw(top, &value) && write_ptr(state + LS_TOP, top + TVALUE_STRIDE))
 }
 
 unsafe extern "sysv64" fn actor_getgenv(state: usize) -> i32 {
     let _fs = FsRestore::new();
     let global = read_ptr(state + LS_GLOBAL).unwrap_or(0);
     let selected = ACTOR_ENVIRONMENTS.lock().unwrap_or_else(|p| p.into_inner())
-        .iter().find(|e| e.global == global).map(|e| e.executor).unwrap_or(0);
+        .iter().find(|e| e.global == global && e.ready).map(|e| e.executor).unwrap_or(0);
     push_saved_environment(state, selected)
 }
 
@@ -215,7 +255,7 @@ unsafe extern "sysv64" fn actor_getrenv(state: usize) -> i32 {
     let _fs = FsRestore::new();
     let global = read_ptr(state + LS_GLOBAL).unwrap_or(0);
     let selected = ACTOR_ENVIRONMENTS.lock().unwrap_or_else(|p| p.into_inner())
-        .iter().find(|e| e.global == global).map(|e| e.game).unwrap_or(0);
+        .iter().find(|e| e.global == global && e.ready).map(|e| e.game).unwrap_or(0);
     push_saved_environment(state, selected)
 }
 
@@ -249,9 +289,10 @@ fn executor_closure(closure: usize) -> bool {
     match closure_is_c(closure) {
         Some(false) => read_ptr(closure + CLOSURE_PROTO)
             .is_some_and(guest::exec::is_executor_source_proto),
-        Some(true) => read_ptr(closure + CLOSURE_CALLBACK)
-            .is_some_and(|callback| callback_belongs_to_image(callback,
-                CALLBACK_IMAGE.load(Ordering::Acquire))),
+        Some(true) => !crate::native::hook::is_console_hooked(closure)
+            && read_ptr(closure + CLOSURE_CALLBACK)
+                .is_some_and(|callback| callback_belongs_to_image(callback,
+                    CALLBACK_IMAGE.load(Ordering::Acquire))),
         None => false,
     }
 }
@@ -312,14 +353,20 @@ unsafe extern "sysv64" fn actor_setidentity(state: usize) -> i32 {
 }
 
 fn parallel_state(state: usize) -> Option<bool> {
-    let extra = read_ptr(state + LS_EXTRA_SPACE).filter(|&p| plausible_ptr(p))?;
-    let context = read_ptr(extra + EXTRA_PARALLEL_CONTEXT)
+    let extra = read_ptr(state.checked_add(LS_EXTRA_SPACE)?)
         .filter(|&p| plausible_ptr(p))?;
-    let owner = read_ptr(context + PARALLEL_CONTEXT_OWNER)
+    let context = read_ptr(extra.checked_add(EXTRA_PARALLEL_CONTEXT)?)
         .filter(|&p| plausible_ptr(p))?;
-    let phase = read_ptr(owner + PARALLEL_OWNER_STATE)
+    let actor_vm = read_ptr(context.checked_add(PARALLEL_CONTEXT_ACTOR_VM)?)
         .filter(|&p| plausible_ptr(p))?;
-    Some(read_u8(phase + PARALLEL_STATE_ACTIVE)? != 0)
+    if read_u8(actor_vm.checked_add(ACTOR_VM_IS_ACTOR)?)? == 0 {
+        return Some(false);
+    }
+    let script_context = read_ptr(context.checked_add(PARALLEL_CONTEXT_SCRIPT_CONTEXT)?)
+        .filter(|&p| plausible_ptr(p))?;
+    let Some(parallel) = read_ptr(script_context.checked_add(PARALLEL_OWNER_STATE)?)
+        .filter(|&p| plausible_ptr(p)) else { return Some(false); };
+    Some(read_u8(parallel.checked_add(PARALLEL_STATE_ACTIVE)?)? != 0)
 }
 
 unsafe extern "sysv64" fn actor_isparallel(state: usize) -> i32 {
@@ -334,6 +381,65 @@ fn current_game() -> Option<Guest> {
     (image != 0 && game.attach_at(image)
         && game.data_model() == DATA_MODEL.load(Ordering::Acquire))
         .then_some(game)
+}
+
+// Resolve the actor that owns a thread in another VM and push its Instance
+// onto the caller's stack. Used by signal dispatch to route foreign
+// connection handlers into the owning actor VM.
+pub(crate) fn push_actor_from_thread(caller: usize, thread: usize) -> bool {
+    let image = IMAGE_BASE.load(Ordering::Acquire);
+    let Some(game) = current_game() else { return false; };
+    if image == 0 || !plausible_ptr(thread)
+        || read_u8(thread + 1) != Some(TAG_THREAD as u8) {
+        return false;
+    }
+    let Some(extra) = read_ptr(thread + LS_EXTRA_SPACE).filter(|&p| plausible_ptr(p))
+        else { return false; };
+    let pair = [read_ptr(extra + ACTOR_EXTRA_PAIR),
+        read_ptr(extra + ACTOR_EXTRA_PAIR + 8)];
+    let [Some(instance), Some(control)] = pair else { return false; };
+    if instance == 0 && control == 0 { return false; }
+    if !plausible_ptr(instance) || !plausible_ptr(control) { return false; }
+    let Some(owners) = read_i64(control + 8)
+        .filter(|&value| value >= -1 && value != i64::MAX) else { return false; };
+    if owners == -1 { return false; }
+    let Some(stack) = read_ptr(caller + LS_STACK).filter(|&p| plausible_ptr(p))
+        else { return false; };
+    let Some(top) = read_ptr(caller + LS_TOP).filter(|&p| p >= stack)
+        else { return false; };
+    let offset = top - stack;
+    if offset % TVALUE_STRIDE != 0 { return false; }
+    let lock: unsafe extern "sysv64" fn(usize) -> usize =
+        unsafe { std::mem::transmute(image + WEAK_LOCK_RVA) };
+    let Ok(acquired) = guarded(|| unsafe { lock(control) }, 0, "Actor weak lock") else {
+        return false;
+    };
+    if acquired != control { return false; }
+    let mut strong = [instance, control];
+    let result = (|| -> Result<(), String> {
+        if read_ptr(thread + LS_EXTRA_SPACE) != Some(extra)
+            || read_ptr(extra + ACTOR_EXTRA_PAIR) != Some(instance)
+            || read_ptr(extra + ACTOR_EXTRA_PAIR + 8) != Some(control) {
+            return Err("Actor thread association changed".into());
+        }
+        let mut class_name = String::new();
+        if !game.is_instance(instance) || !game.class_name(instance, &mut class_name)
+            || class_name != "Actor" {
+            return Err("thread does not belong to an Actor".into());
+        }
+        push_instance(caller, &strong, image)
+    })();
+    let release: unsafe extern "sysv64" fn(*mut usize) -> usize =
+        unsafe { std::mem::transmute(image + PAIR_RELEASE_RVA) };
+    let released = guarded(|| unsafe { release(strong.as_mut_ptr()) }, 0,
+        "Actor weak release");
+    if result.is_err() || released.is_err() {
+        if let Some(top) = stack.checked_add(offset) {
+            let _ = write_ptr(caller + LS_TOP, top);
+        }
+        return false;
+    }
+    true
 }
 
 unsafe extern "sysv64" fn actor_cloneref(state: usize) -> i32 {
@@ -451,11 +557,11 @@ fn register_actor_environment(state: usize, image: usize) -> Result<(), String> 
         (c"hookfunction", actor_hookfunction as unsafe extern "sysv64" fn(usize) -> i32),
         (c"getgenv", actor_getgenv as unsafe extern "sysv64" fn(usize) -> i32),
         (c"getrenv", actor_getrenv),
-        (c"__elixir_getrenv_raw", actor_getrenv),
+        (c"__synx_getrenv_raw", actor_getrenv),
         (c"getactorfromthread", actor_from_thread_raw),
         (c"getcurrentactor", actor_from_thread_raw),
         (c"get_current_actor", actor_from_thread_raw),
-        (c"__elixir_getscriptfromthread_raw", script_from_thread_raw),
+        (c"__synx_getscriptfromthread_raw", script_from_thread_raw),
         (c"checkcaller", actor_checkcaller),
         (c"iscclosure", actor_iscclosure),
         (c"islclosure", actor_islclosure),
@@ -469,6 +575,8 @@ fn register_actor_environment(state: usize, image: usize) -> Result<(), String> 
         (c"setidentity", actor_setidentity),
         (c"setthreadcontext", actor_setidentity),
         (c"isparallel", actor_isparallel),
+        (c"is_parallel", actor_isparallel),
+        (c"checkparallel", actor_isparallel),
         (c"gethui", actor_gethui),
         (c"get_hidden_ui", actor_gethui),
         (c"get_hidden_gui", actor_gethui),
@@ -476,9 +584,11 @@ fn register_actor_environment(state: usize, image: usize) -> Result<(), String> 
         (c"__synapse_compareinstances_raw", actor_compareinstances),
         (c"__synapse_instance_cache_registry_key", actor_cache_registry_key),
         (c"__synapse_instance_cache_instance_key", actor_cache_instance_key),
+        (c"getreg", super::gc::getreg),
     ] {
         register_callback(state, image, name, callback)?;
     }
+    super::signal::register_actor_callbacks(state, image)?;
     Ok(())
 }
 
@@ -578,7 +688,7 @@ fn prepare_environment(state: usize, global: usize, image: usize) -> Result<usiz
     Ok(executor)
 }
 
-fn make_child(parent: usize, actor: &[usize; 2], image: usize)
+fn make_child(parent: usize, actor: &[usize; 2], image: usize, executor: usize)
     -> Result<(usize, RootRestore), String> {
     let stack = read_ptr(parent + LS_STACK).filter(|&p| plausible_ptr(p))
         .ok_or("Actor root Lua stack is invalid")?;
@@ -600,6 +710,9 @@ fn make_child(parent: usize, actor: &[usize; 2], image: usize)
         || read_u32(slot + 12) != Some(TAG_THREAD) || read_ptr(slot) != Some(child)
         || read_ptr(child + LS_GLOBAL) != read_ptr(parent + LS_GLOBAL) {
         return Err("Actor VM did not create a rooted child thread".into());
+    }
+    if read_ptr(child + LS_GLOBALS) != Some(executor) {
+        return Err("Actor child thread did not inherit the executor environment".into());
     }
     let extra = read_ptr(child + LS_EXTRA_SPACE).filter(|&p| plausible_ptr(p))
         .ok_or("Actor child thread already carries an owner association")?;
@@ -869,7 +982,7 @@ fn invoke(caller: usize) -> Result<(), String> {
     let actor_global = read_ptr(actor_state + LS_GLOBAL)
         .ok_or("Actor Lua VM is unavailable")?;
     let actor_environment = prepare_environment(actor_state, actor_global, image)?;
-    let (child, _rooted) = make_child(actor_state, &actor, image)?;
+    let (child, _rooted) = make_child(actor_state, &actor, image, actor_environment)?;
     let snapshot = SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner())
         .as_ref().copied().filter(|s| s.lua_state == root && s.image_base == image)
         .ok_or("runonactor belongs to a retired guest VM")?;
@@ -921,7 +1034,7 @@ pub fn register() -> Result<(), String> {
     register_callback(snapshot.lua_state, snapshot.image_base,
         c"getactorfromthread", actor_from_thread_raw)?;
     register_callback(snapshot.lua_state, snapshot.image_base,
-        c"__elixir_getscriptfromthread_raw", script_from_thread_raw)
+        c"__synx_getscriptfromthread_raw", script_from_thread_raw)
 }
 
                                                                             

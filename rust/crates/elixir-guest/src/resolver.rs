@@ -273,8 +273,11 @@ impl Guest {
         }
 
                                                                    
-        let data = u64::from_le_bytes(head[0..8].try_into().unwrap()) as usize;
+        // libc++ long string layout: qword0 = capacity | 1, qword1 = size,
+        // qword2 = data pointer. The previous parser treated qword0 as the
+        // pointer, so every descriptor name longer than 22 bytes missed.
         let size = u64::from_le_bytes(head[8..16].try_into().unwrap()) as usize;
+        let data = u64::from_le_bytes(head[16..24].try_into().unwrap()) as usize;
         if !plausible_ptr(data) || size == 0 || size > NAME_MAX_LENGTH {
             return false;
         }

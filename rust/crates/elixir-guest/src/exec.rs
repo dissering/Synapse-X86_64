@@ -332,7 +332,7 @@ pub fn tag_loaded_source_closure_with_timing(lua_state: usize,
                                                                            
         let namecall_started = Instant::now();
         let namecall = namecall_generic_probe::Scope::begin(lua_state,
-            deferred.generation, function_slot, image_base)
+            deferred.generation, function_slot, image_base, lua_state)
             .map_err(|reason| format!("loaded source NAMECALL rejected: {reason}"));
         timing.namecall_ms = namecall_started.elapsed().as_millis();
         let mut namecall = namecall?;
@@ -1405,13 +1405,14 @@ where F: FnOnce(usize) -> Result<(), String> {
         return Err("guest argument writer returned an unexpected stack".into());
     }
     let mut namecall = namecall_generic_probe::Scope::begin(lua_state,
-        snapshot.data_model_generation, function_slot, snapshot.image_base)
+        snapshot.data_model_generation, function_slot, snapshot.image_base,
+        snapshot.lua_state)
         .map_err(|e| format!("generic NAMECALL rejected: {e}"))?;
     let extra = read_ptr(lua_state + LS_EXTRA_SPACE).filter(|&p| plausible_ptr(p))
         .ok_or("foreign VM extra space is unavailable")?;
     let mut capability = capability_probe::Scope::begin(lua_state, extra,
         snapshot.data_model_generation, function_slot,
-        capability_probe::Kind::PersistentUser)
+        capability_probe::Kind::PersistentUser, snapshot.lua_state)
         .map_err(|e| format!("foreign VM capability context rejected: {e}"))?;
     let mut target_snapshot = *snapshot;
     target_snapshot.lua_state = lua_state;
@@ -1511,8 +1512,10 @@ fn load_into_state_format(snapshot: &Snapshot, lua_state: usize, bytecode: &[u8]
 
     // User and loadstring chunks run against the per-thread script view so
     // getfenv() never aliases getgenv(); bootstrap stages keep the executor env.
-    let script_environment = if chunk.starts_with("elixir_") { 0 }
-        else { crate::env_native::script_environment() };
+    // Every chunk runs against the per-script view so executor closures keep
+    // their overrides even after those names are removed from the shared
+    // executor table (game scripts must see the untouched game environment).
+    let script_environment = crate::env_native::script_environment();
     let mut environment_index = 0i32;
     if script_environment != 0 {
         if !crate::env_native::push_environment_cell(lua_state, script_environment) {
@@ -1656,7 +1659,7 @@ fn hex(code: u32) -> String {
 }
 
 fn is_drawing_bootstrap_chunk(chunk: &str) -> bool {
-    matches!(chunk, "elixir_drawing_library_preflight" | "elixir_drawing_library")
+    matches!(chunk, "synx_drawing_library_preflight" | "synx_drawing_library")
 }
 
                                                                                     
@@ -1701,8 +1704,10 @@ fn run(snapshot: &Snapshot, bytecode: &[u8], chunk: &str, mode: OpcodeMode) -> O
     let mut loaded = false;
     let mut last_status = 0i32;
     let mut closure_tag = u32::MAX;
-    let script_environment = if chunk.starts_with("elixir_") { 0 }
-        else { crate::env_native::script_environment() };
+    // Every chunk runs against the per-script view so executor closures keep
+    // their overrides even after those names are removed from the shared
+    // executor table (game scripts must see the untouched game environment).
+    let script_environment = crate::env_native::script_environment();
 
     for attempt in attempts {
         let mut buffer = bytecode.to_vec();
@@ -1860,8 +1865,8 @@ fn run(snapshot: &Snapshot, bytecode: &[u8], chunk: &str, mode: OpcodeMode) -> O
     }
 
     let function_slot = read_ptr_or(lua_state + LS_STACK, 0) + slot_offset;
-    let identity_two = chunk == "elixir_capability_probe_identity2";
-    let tls_identity_eight = chunk == "elixir_capability_probe_tls8";
+    let identity_two = chunk == "synx_capability_probe_identity2";
+    let tls_identity_eight = chunk == "synx_capability_probe_tls8";
     let default_user = chunk == "Synapse X User Script";
     // The upstream Drawing library parents a ScreenGui into hidden CoreGui.
                                                                              
@@ -1869,15 +1874,15 @@ fn run(snapshot: &Snapshot, bytecode: &[u8], chunk: &str, mode: OpcodeMode) -> O
     let drawing_chunk = is_drawing_bootstrap_chunk(chunk);
     let identity8_user_probe = chunk == "external_ui_identity8_probe" || default_user
         || drawing_chunk;
-    let namecall_generic = chunk == "elixir_namecall_generic_probe" || default_user;
+    let namecall_generic = chunk == "synx_namecall_generic_probe" || default_user;
     let persistent_active = persistent_capability_probe_enabled();
     let persistent_user = persistent_active && (chunk == "external_ui"
-        || chunk == "elixir_capability_probe_persistent" || namecall_generic
+        || chunk == "synx_capability_probe_persistent" || namecall_generic
         || identity8_user_probe);
-    let persistent_bootstrap = persistent_active && chunk.starts_with("elixir_")
-        && !chunk.starts_with("elixir_capability_probe") && !namecall_generic;
+    let persistent_bootstrap = persistent_active && chunk.starts_with("synx_")
+        && !chunk.starts_with("synx_capability_probe") && !namecall_generic;
     let drawing_bootstrap = persistent_bootstrap && drawing_chunk;
-    if chunk == "elixir_capability_probe_persistent" && !persistent_active {
+    if chunk == "synx_capability_probe_persistent" && !persistent_active {
         let _ = restore_top(lua_state, slot_offset);
         return Outcome::fail("persistent capability probe was not activated before bootstrap");
     }
@@ -1892,7 +1897,7 @@ fn run(snapshot: &Snapshot, bytecode: &[u8], chunk: &str, mode: OpcodeMode) -> O
     let namecall_started = Instant::now();
     let mut namecall_scope = if namecall_generic {
         match namecall_generic_probe::Scope::begin(lua_state,
-            snapshot.data_model_generation, function_slot, snapshot.image_base) {
+            snapshot.data_model_generation, function_slot, snapshot.image_base, lua_state) {
             Ok(scope) => {
                 notes.push(format!("executor-owned direct NAMECALLs lowered to generic: {}",
                     scope.changed_count()));
@@ -1916,14 +1921,14 @@ fn run(snapshot: &Snapshot, bytecode: &[u8], chunk: &str, mode: OpcodeMode) -> O
         Some(capability_probe::Kind::PersistentUser)
     } else if tls_identity_eight {
         Some(capability_probe::Kind::TemporaryTlsIdentity8)
-    } else if chunk == "elixir_capability_probe" || identity_two {
+    } else if chunk == "synx_capability_probe" || identity_two {
         Some(capability_probe::Kind::Temporary { identity_two })
     } else { None };
     let persistent_scope = persistent_bootstrap || persistent_user;
     let capability_started = Instant::now();
     let mut capability_scope = if let Some(kind) = scope_kind {
         match capability_probe::Scope::begin(lua_state, snapshot.extra_space,
-            snapshot.data_model_generation, function_slot, kind) {
+            snapshot.data_model_generation, function_slot, kind, lua_state) {
             Ok(scope) => {
                 let initial_identity = read_u32(snapshot.extra_space + EXTRA_IDENTITY);
                 notes.push(format!("executor-owned Proto mask applied; persistent={persistent_scope} initial_identity={initial_identity:?} tls8={tls_identity_eight}"));

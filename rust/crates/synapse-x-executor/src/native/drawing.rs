@@ -126,7 +126,7 @@ impl Kind {
             b"Size" => matches!(self, Self::Square | Self::Text | Self::Image),
             b"Filled" => matches!(self, Self::Square | Self::Circle | Self::Triangle | Self::Quad),
             b"Thickness" => matches!(self, Self::Square | Self::Line | Self::Circle | Self::Triangle | Self::Quad),
-            b"Radius" => matches!(self, Self::Circle),
+            b"Radius" | b"NumSides" => matches!(self, Self::Circle),
             b"From" | b"To" => matches!(self, Self::Line),
             b"Text" => matches!(self, Self::Text),
             b"Data" => matches!(self, Self::Image),
@@ -148,7 +148,7 @@ struct Shape {
     x: f64, y: f64, width: f64, height: f64, radius: f64,
     from_x: f64, from_y: f64, to_x: f64, to_y: f64,
     thickness: f64, text: String, text_size: f64, image: Option<Arc<ImagePixels>>, z_index: i32,
-    points: [(f64, f64); 4],
+    points: [(f64, f64); 4], num_sides: i32,
 }
 impl Shape {
     fn new(kind: Kind) -> Self {
@@ -156,7 +156,7 @@ impl Shape {
             transparency: 1.0, x: 0.0, y: 0.0, width: 0.0, height: 0.0,
             radius: 0.0, from_x: 0.0, from_y: 0.0, to_x: 0.0, to_y: 0.0,
             thickness: 1.0, text: String::new(), text_size: 14.0, image: None, z_index: 1,
-            points: [(0.0, 0.0); 4] }
+            points: [(0.0, 0.0); 4], num_sides: 64 }
     }
 }
 struct State { shapes: Mutex<HashMap<u64, Shape>>, next: AtomicU64, enabled: AtomicBool }
@@ -479,12 +479,14 @@ unsafe extern "sysv64" fn drawing_set(lua_state: usize) -> i32 {
             }).is_some(),
                                                                              
                                                                           
-        b"Transparency" => value.filter(|v| *v == 0.0 || *v == 1.0)
+        b"Transparency" => value.filter(|v| *v >= 0.0 && *v <= 1.0)
             .map(|v| shape.transparency=v).is_some(),
         b"Thickness" => value.filter(|v| *v >= 1.0)
             .map(|v| shape.thickness=v).is_some(),
         b"Radius" => value.filter(|v| *v >= 0.0)
             .map(|v| shape.radius=v).is_some(),
+        b"NumSides" => value.filter(|v| *v >= 3.0 && *v <= 100.0 && v.fract() == 0.0)
+            .map(|v| shape.num_sides=v as i32).is_some(),
         b"Text" => string_arg(lua_state, 3).and_then(|v| String::from_utf8(v).ok())
             .map(|v| shape.text=v).is_some(),
         b"Data" if matches!(shape.kind, Kind::Image) => string_arg(lua_state, 3)
@@ -524,10 +526,10 @@ pub fn register() -> Result<(), String> {
         let set: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
             std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
         for (name, callback) in [
-            (c"__elixir_drawing_new", drawing_new as unsafe extern "sysv64" fn(usize)->i32),
-            (c"__elixir_drawing_set", drawing_set),
-            (c"__elixir_drawing_remove", drawing_remove),
-            (c"__elixir_drawing_clear", drawing_clear),
+            (c"__synx_drawing_new", drawing_new as unsafe extern "sysv64" fn(usize)->i32),
+            (c"__synx_drawing_set", drawing_set),
+            (c"__synx_drawing_remove", drawing_remove),
+            (c"__synx_drawing_clear", drawing_clear),
         ] {
             push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());

@@ -176,6 +176,7 @@ namespace Synapse_X
             this.FormClosing += SynapseX_FormClosing;
             GlobalVariables.ExecutionPIDSChanged += OnExecutionPIDSChangedHandler;
             GlobalVariables.RegisterOnTopMostGlobalChanged(UpdateTopMost);
+            GlobalVariables.RegisterOnConsoleEnabledChanged(ApplyConsoleEnabled);
             this.Shown += async (sender, args) => await UpdateManager.CheckForUpdatesAsync(this);
 
 
@@ -188,6 +189,8 @@ namespace Synapse_X
         private void UpdateTopMost(bool topMost)
         {
             this.TopMost = topMost;
+            if (executionConsole != null && !executionConsole.IsDisposed)
+                executionConsole.TopMost = topMost;
         }
 
         private void OnExecutionPIDSChangedHandler(object sender, EventArgs e)
@@ -210,8 +213,9 @@ namespace Synapse_X
         {
             if (!e.Cancel)
             {
+                closing = true;
                 StopClientRefresh();
-                DisposeErrorConsole();
+                DisposeExecutionConsole();
                 GlobalVariables.ExecutionPIDSChanged -= OnExecutionPIDSChangedHandler;
                 fileSystemWatcher?.Dispose();
                 fileSystemWatcher = null;
@@ -1281,7 +1285,7 @@ namespace Synapse_X
                 var runtimes = Backend.DiscoverRuntimes();
                 if (runtimes.Count == 0)
                 {
-                    MessageBox.Show("Open the Elixir game first.", "Synapse X",
+                    MessageBox.Show("Open the Synapse X game first.", "Synapse X",
                                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }

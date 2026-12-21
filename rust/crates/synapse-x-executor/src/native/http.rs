@@ -470,9 +470,9 @@ pub fn register() -> Result<(), String> {
         let set: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
             std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
         for (name, callback) in [
-            ("__elixir_http_start", start_callback as unsafe extern "sysv64" fn(usize) -> i32),
-            ("__elixir_http_poll", poll_callback as unsafe extern "sysv64" fn(usize) -> i32),
-            ("__elixir_http_cancel", cancel_callback as unsafe extern "sysv64" fn(usize) -> i32),
+            ("__synx_http_start", start_callback as unsafe extern "sysv64" fn(usize) -> i32),
+            ("__synx_http_poll", poll_callback as unsafe extern "sysv64" fn(usize) -> i32),
+            ("__synx_http_cancel", cancel_callback as unsafe extern "sysv64" fn(usize) -> i32),
         ] {
             let name = CString::new(name).unwrap();
             push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);

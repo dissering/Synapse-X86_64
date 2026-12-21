@@ -258,7 +258,7 @@ fn push_matching_with_diagnostics(lua_state: usize, tables: bool, matches: impl 
     (0, failures)
 }
 
-unsafe extern "sysv64" fn getreg(lua_state: usize) -> i32 {
+pub(crate) unsafe extern "sysv64" fn getreg(lua_state: usize) -> i32 {
     let _fs = FsRestore::new();
     let image = IMAGE_BASE.load(Ordering::Relaxed);
     if image == 0 { return 0; }
@@ -352,10 +352,10 @@ pub fn register() -> Result<(), String> {
         for (name, callback) in [
             (c"getgc", getgc as unsafe extern "sysv64" fn(usize) -> i32),
             (c"getreg", getreg),
-            (c"__elixir_gc_functions_raw", gc_functions_raw),
-            (c"__elixir_gc_threads_raw", gc_threads_raw),
-            (c"__elixir_gc_instances_candidate_raw", gc_instances_candidate_raw),
-            (c"__elixir_gc_environments_raw", gc_environments_raw),
+            (c"__synx_gc_functions_raw", gc_functions_raw),
+            (c"__synx_gc_threads_raw", gc_threads_raw),
+            (c"__synx_gc_instances_candidate_raw", gc_instances_candidate_raw),
+            (c"__synx_gc_environments_raw", gc_environments_raw),
         ] {
             push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());

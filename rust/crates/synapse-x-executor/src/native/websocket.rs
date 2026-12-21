@@ -313,10 +313,10 @@ pub fn register() -> Result<(), String> {
         let set: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
             std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
         for (name, callback) in [
-            (c"__elixir_ws_connect", connect_callback as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_ws_send", send_callback as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_ws_close", close_callback as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_ws_poll", poll_callback as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_ws_connect", connect_callback as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_ws_send", send_callback as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_ws_close", close_callback as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_ws_poll", poll_callback as unsafe extern "sysv64" fn(usize) -> i32),
         ] {
             push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());

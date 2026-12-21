@@ -821,21 +821,21 @@ pub fn register() -> Result<(), String> {
         let set: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
             std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
         for (name, callback) in [
-            (c"__elixir_debug_nups", nups as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_debug_getupvalue", getupvalue as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_debug_setupvalue", setupvalue as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_debug_numstack", numstack as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_debug_getstack", getstack as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_debug_setstack", setstack as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_debug_numconstants", numconstants as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_debug_getconstant", getconstant as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_debug_setconstant", setconstant as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_debug_numprotos", numprotos as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_debug_getproto", getproto as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_debug_getactiveprotos", getactiveprotos as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_debug_codehash_raw", codehash as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_debug_equalproto", equalproto as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_disassemble_raw", disassemble_raw as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_debug_nups", nups as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_debug_getupvalue", getupvalue as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_debug_setupvalue", setupvalue as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_debug_numstack", numstack as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_debug_getstack", getstack as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_debug_setstack", setstack as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_debug_numconstants", numconstants as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_debug_getconstant", getconstant as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_debug_setconstant", setconstant as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_debug_numprotos", numprotos as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_debug_getproto", getproto as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_debug_getactiveprotos", getactiveprotos as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_debug_codehash_raw", codehash as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_debug_equalproto", equalproto as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_disassemble_raw", disassemble_raw as unsafe extern "sysv64" fn(usize) -> i32),
         ] {
             push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());

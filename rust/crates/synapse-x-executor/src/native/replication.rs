@@ -735,7 +735,7 @@ pub fn register() -> Result<(), String> {
             *const c_char, i32, usize) = std::mem::transmute(image + PUSH_CCLOSURE_RVA);
         let set: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
             std::mem::transmute(image + SET_FIELD_RVA);
-        let name = c"__elixir_replicatesignal_raw";
+        let name = c"__synx_replicatesignal_raw";
         push(snapshot.lua_state, replicatesignal_raw, name.as_ptr(), 0, 0);
         set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());
     });

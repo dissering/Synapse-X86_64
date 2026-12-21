@@ -107,19 +107,22 @@ fn valid_witness(w: Witness, generation: u64, global: usize) -> bool {
     })
 }
 
-pub(crate) fn game_mask_witness(lua_state: usize, generation: u64) -> Result<(), String> {
-    let global = read_ptr(lua_state + LS_GLOBAL).filter(|&p| plausible_ptr(p))
+pub(crate) fn game_mask_witness(witness_state: usize, generation: u64) -> Result<(), String> {
+    let _global = read_ptr(witness_state + LS_GLOBAL).filter(|&p| plausible_ptr(p))
         .ok_or("global state is unavailable")?;
     {
         let cache = WITNESS_CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
         if let Some(witness) = *cache {
-            if witness.generation == generation && witness.global != global
+            // The witness only proves the capability mask object shared by the
+            // current build. A valid witness from another Lua VM (the root VM
+            // when executing on an actor child) is still authoritative.
+            if witness.generation == generation
                 && valid_witness(witness, generation, witness.global) {
                 return Ok(());
             }
         }
     }
-    let mut scan = ProgressiveGameMaskWitness::new(lua_state, generation)?;
+    let mut scan = ProgressiveGameMaskWitness::new(witness_state, generation)?;
     while !scan.step()? {}
     Ok(())
 }
@@ -520,13 +523,17 @@ pub(crate) struct Scope {
 
 impl Scope {
     pub(crate) fn begin(lua_state: usize, extra: usize,
-        generation: u64, function_slot: usize, kind: Kind) -> Result<Self, String> {
+        generation: u64, function_slot: usize, kind: Kind,
+        witness_state: usize) -> Result<Self, String> {
         if read_ptr(lua_state + LS_EXTRA_SPACE) != Some(extra) || !plausible_ptr(extra) {
             return Err("guest extra space changed".into());
         }
-        if read_u32(extra + EXTRA_IDENTITY) != Some(0) { return Err("probe requires identity zero".into()); }
+        let original_identity = read_u32(extra + EXTRA_IDENTITY)
+            .ok_or("thread identity is unreadable")?;
+        if original_identity != 0 && identity_mask(original_identity).is_none() {
+            return Err("guest identity is invalid".into());
+        }
         let original_thread_mask = read_u64(extra + EXTRA_CAPABILITIES).ok_or("thread mask is unreadable")?;
-        if original_thread_mask != 0 { return Err("probe requires a zero thread mask".into()); }
         let selected_mask = if matches!(kind, Kind::TemporaryTlsIdentity8) {
             identity8_mask_object()
         } else if matches!(kind, Kind::PersistentBootstrap | Kind::PersistentUser) {
@@ -540,11 +547,11 @@ impl Scope {
         if read_u64(selected_mask) != Some(selected_value) {
             return Err("DLL capability-mask object is invalid".into());
         }
-        game_mask_witness(lua_state, generation)?;
+        game_mask_witness(witness_state, generation)?;
         let protos = loaded_protos(lua_state, function_slot, kind.owned_only())?;
         let mut scope = Self {
             extra_identity_address: extra + EXTRA_IDENTITY,
-            original_identity: 0,
+            original_identity,
             identity_changed: false,
             extra_mask_address: extra + EXTRA_CAPABILITIES,
             original_thread_mask,

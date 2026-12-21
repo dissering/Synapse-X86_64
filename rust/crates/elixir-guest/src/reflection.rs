@@ -15,6 +15,8 @@ const PROPERTY_KIND_PROPERTY: u32 = 0;
 const PROPERTY_NAME: usize = 0x08;
 const PROPERTY_FLAGS: usize = 0xb2;
 const SCRIPTABLE_BIT: u8 = 0x10;
+const PROPERTY_TYPE_INFO: usize = 0x70;
+const TYPE_TAG: usize = 0x30;
 const MAX_PROPERTIES: usize = 1024;
 const MAX_CLASS_DEPTH: usize = 64;
 
@@ -72,6 +74,12 @@ fn find_member(guest: &Guest, instance: usize, name: &str, properties_only: bool
 
 pub fn property_descriptor(guest: &Guest, instance: usize, name: &str) -> Option<usize> {
     find_member(guest, instance, name, true)
+}
+
+pub fn property_kind(guest: &Guest, instance: usize, name: &str) -> Option<u32> {
+    let descriptor = property_descriptor(guest, instance, name)?;
+    let type_info = read_ptr(descriptor + PROPERTY_TYPE_INFO).filter(|&p| plausible_ptr(p))?;
+    read_u32(type_info + TYPE_TAG)
 }
 
 pub fn member_descriptor(guest: &Guest, instance: usize, name: &str) -> Option<usize> {

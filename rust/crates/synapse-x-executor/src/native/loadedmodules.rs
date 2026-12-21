@@ -280,8 +280,8 @@ pub fn register_candidate() -> Result<(), String> {
             std::mem::transmute(snapshot.image_base + 0x236_554f);
         let set: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
             std::mem::transmute(snapshot.image_base + 0x236_4694);
-        push(snapshot.lua_state, module_loaded_raw, c"__elixir_module_loaded_candidate_raw".as_ptr(), 0, 0);
-        set(snapshot.lua_state, -10002, c"__elixir_module_loaded_candidate_raw".as_ptr());
+        push(snapshot.lua_state, module_loaded_raw, c"__synx_module_loaded_candidate_raw".as_ptr(), 0, 0);
+        set(snapshot.lua_state, -10002, c"__synx_module_loaded_candidate_raw".as_ptr());
     });
     Ok(())
 }
@@ -463,9 +463,9 @@ pub fn register() -> Result<(), String> {
         let set: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
             std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
         push(snapshot.lua_state, bulk_raw,
-            c"__elixir_getloadedmodules_bulk_raw".as_ptr(), 0, 0);
+            c"__synx_getloadedmodules_bulk_raw".as_ptr(), 0, 0);
         set(snapshot.lua_state, LUA_GLOBALSINDEX,
-            c"__elixir_getloadedmodules_bulk_raw".as_ptr());
+            c"__synx_getloadedmodules_bulk_raw".as_ptr());
     });
     Ok(())
 }

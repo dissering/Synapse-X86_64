@@ -17,8 +17,11 @@ namespace Synapse_X
         private bool clientRefreshRunning;
         private System.Windows.Forms.Timer scriptErrorTimer;
         private bool scriptErrorPollRunning;
+        private bool consoleOutputPollRunning;
         private readonly Dictionary<int, ulong> lastScriptErrorIds = new Dictionary<int, ulong>();
-        private ScriptErrorConsole scriptErrorConsole;
+        private readonly Dictionary<int, ulong> lastConsoleOutputIds = new Dictionary<int, ulong>();
+        private ExecutionConsoleForm executionConsole;
+        private bool closing;
         private readonly Dictionary<int, DateTime> observedRuntimeStarts = new Dictionary<int, DateTime>();
         private readonly Dictionary<int, DateTime> lastAttachProbe = new Dictionary<int, DateTime>();
 
@@ -35,14 +38,21 @@ namespace Synapse_X
 
         private void BackendStatusChanged(object sender, BackendStatusEventArgs e)
         {
-            if (IsDisposed || !IsHandleCreated) return;
+            if (IsDisposed || closing || !IsHandleCreated) return;
             BeginInvoke(new Action(() =>
             {
-                if (IsDisposed) return;
-                if (e.Status.State == BackendState.Attached)
-                    AddToExecutionPIDS(e.Status.Pid);
-                else if (e.Status.State == BackendState.Failed)
-                    RemoveFromExecutionPIDS(e.Status.Pid);
+                if (IsDisposed || closing) return;
+                var status = e.Status;
+                if (status.State == BackendState.Attached)
+                {
+                    AddToExecutionPIDS(status.Pid);
+                    ClearExecutionConsoleLog();
+                    ShowExecutionConsoleIfEnabled(false);
+                }
+                else if (status.State == BackendState.Failed)
+                {
+                    RemoveFromExecutionPIDS(status.Pid);
+                }
                 UpdateAttachButtonState();
             }));
         }
@@ -54,7 +64,11 @@ namespace Synapse_X
             clientRefreshTimer.Tick += (_, _) => RefreshAttachedClients();
             clientRefreshTimer.Start();
             scriptErrorTimer = new System.Windows.Forms.Timer { Interval = 750 };
-            scriptErrorTimer.Tick += async (_, _) => await PollScriptErrorsAsync();
+            scriptErrorTimer.Tick += async (_, _) =>
+            {
+                await PollScriptErrorsAsync();
+                await PollConsoleOutputAsync();
+            };
             scriptErrorTimer.Start();
             RefreshAttachedClients();
         }
@@ -90,10 +104,15 @@ namespace Synapse_X
                     if (!int.TryParse(pid, out var parsed) ||
                         !livePids.Contains(parsed) || restartedPids.Contains(parsed))
                     {
-                        removedSelected |= GlobalVariables.ExecutionPIDS[pid];
+                        var wasSelected = GlobalVariables.ExecutionPIDS[pid];
+                        removedSelected |= wasSelected;
                         GlobalVariables.RemoveExecutionPID(pid);
+                        if (wasSelected) ClearExecutionConsoleLog();
                         if (int.TryParse(pid, out var removedPid))
+                        {
                             lock (lastScriptErrorIds) lastScriptErrorIds.Remove(removedPid);
+                            lock (lastConsoleOutputIds) lastConsoleOutputIds.Remove(removedPid);
+                        }
                     }
                 }
 
@@ -195,7 +214,11 @@ namespace Synapse_X
                     try
                     {
                         var result = await Backend.ExecuteAsync(pid, source);
-                        if (result.Success) continue;
+                        if (result.Success)
+                        {
+                            AppendExecutionOutput(pid, result);
+                            continue;
+                        }
                         errors.Add(ScriptErrorInfo.FromExecutionFailure(pid, result.Output, result.Message));
                     }
                     catch (Exception ex)
@@ -247,6 +270,43 @@ namespace Synapse_X
             finally { scriptErrorPollRunning = false; }
         }
 
+        private async Task PollConsoleOutputAsync()
+        {
+            if (consoleOutputPollRunning || IsDisposed || !IsHandleCreated) return;
+            consoleOutputPollRunning = true;
+            try
+            {
+                var selected = GlobalVariables.ExecutionPIDS
+                    .Where(entry => entry.Value && int.TryParse(entry.Key, out _))
+                    .Select(entry => int.Parse(entry.Key)).ToArray();
+                if (selected.Length == 0) return;
+                foreach (var pid in selected)
+                {
+                    ulong lastId;
+                    lock (lastConsoleOutputIds)
+                    {
+                        lastConsoleOutputIds.TryGetValue(pid, out lastId);
+                    }
+                    var batch = await Backend.PollConsoleOutputAsync(pid, lastId);
+                    if (batch.Count == 0) continue;
+                    ulong newest = lastId;
+                    foreach (var message in batch)
+                    {
+                        if (message.Id > newest) newest = message.Id;
+                        if (string.Equals(message.Text, "__synx_session_reset__", StringComparison.Ordinal))
+                        {
+                            ClearExecutionConsoleLog();
+                            continue;
+                        }
+                        AppendConsoleEntry(ConsoleEntry.Stream(pid, message.Level, message.Text));
+                    }
+                    lock (lastConsoleOutputIds) lastConsoleOutputIds[pid] = newest;
+                }
+            }
+            catch (Exception) { }
+            finally { consoleOutputPollRunning = false; }
+        }
+
         private void ShowErrorReports(IEnumerable<ScriptErrorInfo> reports)
         {
             var list = reports?.Where(report => report != null).ToList();
@@ -258,19 +318,128 @@ namespace Synapse_X
                 return;
             }
             ScriptErrorLog.Write(list);
-            if (scriptErrorConsole == null || scriptErrorConsole.IsDisposed)
-                scriptErrorConsole = new ScriptErrorConsole();
-            scriptErrorConsole.AppendReports(list);
-            if (!scriptErrorConsole.Visible) scriptErrorConsole.Show(this);
-            scriptErrorConsole.BringToFront();
+            foreach (var report in list)
+                AppendConsoleEntry(ConsoleEntry.FromReport(report));
         }
 
-        private void DisposeErrorConsole()
+        private static bool IsQueueAcknowledgement(string output)
         {
-            if (scriptErrorConsole == null) return;
-            try { scriptErrorConsole.Dispose(); }
+            if (string.IsNullOrWhiteSpace(output)) return true;
+            string trimmed = output.Trim();
+            if (trimmed.Length >= 2 && trimmed[0] == '"' && trimmed[trimmed.Length - 1] == '"')
+                trimmed = trimmed.Substring(1, trimmed.Length - 2).Trim();
+            return string.Equals(trimmed, "queued", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private void AppendExecutionOutput(int pid, BackendExecutionResult result)
+        {
+            if (result == null) return;
+            string raw = result.Output;
+            if (string.IsNullOrWhiteSpace(raw) || IsQueueAcknowledgement(raw)) return;
+            AppendConsoleEntry(ConsoleEntry.Output(pid, raw));
+        }
+
+        private void AppendConsoleEntry(ConsoleEntry entry)
+        {
+            if (entry == null || closing || IsDisposed || !GlobalVariables.ConsoleEnabled) return;
+            if (!IsHandleCreated) return;
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new Action(() => AppendConsoleEntry(entry))); }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
+                return;
+            }
+            if (IsDisposed || closing || !GlobalVariables.ConsoleEnabled) return;
+            try
+            {
+                var console = EnsureExecutionConsole();
+                console?.AppendEntry(entry);
+            }
             catch (ObjectDisposedException) { }
-            scriptErrorConsole = null;
+            catch (InvalidOperationException) { }
+        }
+
+        private ExecutionConsoleForm EnsureExecutionConsole()
+        {
+            if (closing || IsDisposed) return null;
+            if (executionConsole == null || executionConsole.IsDisposed)
+                executionConsole = new ExecutionConsoleForm();
+            return executionConsole;
+        }
+
+        private void ShowExecutionConsoleIfEnabled(bool activate)
+        {
+            if (closing || IsDisposed || !GlobalVariables.ConsoleEnabled) return;
+            if (!IsHandleCreated) return;
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(() => ShowExecutionConsoleIfEnabled(activate)));
+                return;
+            }
+            if (closing || IsDisposed || !GlobalVariables.ConsoleEnabled) return;
+            try
+            {
+                var console = EnsureExecutionConsole();
+                if (console == null) return;
+                console.TopMost = GlobalVariables.TopMostGlobal;
+                if (!console.Visible) console.Show(this);
+                if (activate)
+                {
+                    console.BringToFront();
+                    console.Activate();
+                }
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
+
+        private void ApplyConsoleEnabled(bool enabled)
+        {
+            if (IsDisposed || closing) return;
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new Action(() => ApplyConsoleEnabled(enabled))); }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
+                return;
+            }
+            if (IsDisposed || closing) return;
+            if (enabled)
+                ShowExecutionConsoleIfEnabled(true);
+            else
+                DisposeExecutionConsole();
+            SyncOptionsConsoleEnabled(enabled);
+        }
+
+        private void SyncOptionsConsoleEnabled(bool enabled)
+        {
+            if (optionsFormInstance != null && !optionsFormInstance.IsDisposed)
+                optionsFormInstance.SyncConsoleEnabled(enabled);
+        }
+
+        private void ClearExecutionConsoleLog()
+        {
+            if (IsDisposed || closing) return;
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new Action(ClearExecutionConsoleLog)); }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
+                return;
+            }
+            try { executionConsole?.ClearLog(); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
+
+        private void DisposeExecutionConsole()
+        {
+            var console = executionConsole;
+            executionConsole = null;
+            if (console == null) return;
+            try { console.Dispose(); }
+            catch (ObjectDisposedException) { }
         }
 
         private void SetExecuteButtonEnabled(bool enabled)

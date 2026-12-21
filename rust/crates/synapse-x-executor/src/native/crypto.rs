@@ -826,22 +826,22 @@ pub fn register() -> Result<(), String> {
     let snapshot = guest::exec::ready_snapshot()?;
     IMAGE_BASE.get_or_init(|| snapshot.image_base);
     let callbacks: &[(&str, Callback)] = &[
-        ("__elixir_random_bytes", random_callback),
-        ("__elixir_hash", hash_callback),
-        ("__elixir_aes_encrypt", encrypt_callback),
-        ("__elixir_aes_decrypt", decrypt_callback),
-        ("__elixir_aes_ctr", aes_ctr_callback),
-        ("__elixir_zstd_compress_raw", zstd_compress_callback),
-        ("__elixir_zstd_decompress_raw", zstd_decompress_callback),
-        ("__elixir_blake2b_raw", blake2b_callback),
-        ("__elixir_blake2s_raw", blake2s_callback),
-        ("__elixir_crypto_pbkdf2_raw", pbkdf2_callback),
-        ("__elixir_crypto_seal_keygen_raw", rsa_keygen_callback),
-        ("__elixir_crypto_seal_encrypt_raw", rsa_encrypt_callback),
-        ("__elixir_crypto_seal_decrypt_raw", rsa_decrypt_callback),
-        ("__elixir_crypto_sign_keygen_raw", rsa_keygen_callback),
-        ("__elixir_crypto_sign_create_raw", rsa_sign_callback),
-        ("__elixir_crypto_sign_verify_raw", rsa_verify_callback),
+        ("__synx_random_bytes", random_callback),
+        ("__synx_hash", hash_callback),
+        ("__synx_aes_encrypt", encrypt_callback),
+        ("__synx_aes_decrypt", decrypt_callback),
+        ("__synx_aes_ctr", aes_ctr_callback),
+        ("__synx_zstd_compress_raw", zstd_compress_callback),
+        ("__synx_zstd_decompress_raw", zstd_decompress_callback),
+        ("__synx_blake2b_raw", blake2b_callback),
+        ("__synx_blake2s_raw", blake2s_callback),
+        ("__synx_crypto_pbkdf2_raw", pbkdf2_callback),
+        ("__synx_crypto_seal_keygen_raw", rsa_keygen_callback),
+        ("__synx_crypto_seal_encrypt_raw", rsa_encrypt_callback),
+        ("__synx_crypto_seal_decrypt_raw", rsa_decrypt_callback),
+        ("__synx_crypto_sign_keygen_raw", rsa_keygen_callback),
+        ("__synx_crypto_sign_create_raw", rsa_sign_callback),
+        ("__synx_crypto_sign_verify_raw", rsa_verify_callback),
     ];
     guest::exec::with_guest_fs(|| unsafe {
         let push: unsafe extern "sysv64" fn(usize, Callback, *const c_char, i32, usize) =

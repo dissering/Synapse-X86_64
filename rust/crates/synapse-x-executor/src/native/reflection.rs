@@ -1,7 +1,7 @@
                                                                            
 use std::{arch::asm, ffi::c_char};
 
-use guest::{layout::{LS_BASE, LS_TOP, TAG_BOOLEAN, TAG_STRING, TSTRING_DATA,
+use guest::{layout::{LS_BASE, LS_TOP, TAG_BOOLEAN, TAG_NUMBER, TAG_STRING, TSTRING_DATA,
     TSTRING_LEN, TVALUE_STRIDE}, memory::{plausible_ptr, read_ptr, read_raw, read_u8,
     read_u32, write_ptr, write_raw}, reflection, Guest};
 
@@ -52,16 +52,27 @@ fn push_bool(lua_state: usize, value: bool) -> i32 {
     if write_raw(top, &cell) && write_ptr(lua_state + LS_TOP, top + TVALUE_STRIDE) { 1 } else { 0 }
 }
 
+fn push_number(lua_state: usize, value: f64) -> i32 {
+    let Some(top) = read_ptr(lua_state + LS_TOP).filter(|&p| plausible_ptr(p)) else { return 0; };
+    let mut cell = [0u8; TVALUE_STRIDE];
+    cell[..8].copy_from_slice(&value.to_bits().to_le_bytes());
+    cell[12..16].copy_from_slice(&TAG_NUMBER.to_le_bytes());
+    if write_raw(top, &cell) && write_ptr(lua_state + LS_TOP, top + TVALUE_STRIDE) { 1 } else { 0 }
+}
+
 unsafe extern "sysv64" fn property_info(lua_state: usize) -> i32 {
     let _fs = FsRestore::new();
     let status = args(lua_state).and_then(|(instance, name)| {
         let guest = Guest::new();
-        reflection::is_scriptable(&guest, instance, &name).map(|scriptable| (true, scriptable))
+        let scriptable = reflection::is_scriptable(&guest, instance, &name)?;
+        let kind = reflection::property_kind(&guest, instance, &name).unwrap_or(0);
+        Some((true, scriptable, kind))
     });
-    let (exists, scriptable) = status.unwrap_or((false, false));
+    let (exists, scriptable, kind) = status.unwrap_or((false, false, 0));
     if push_bool(lua_state, exists) == 0 { return 0; }
     if push_bool(lua_state, scriptable) == 0 { return 0; }
-    2
+    if push_number(lua_state, kind as f64) == 0 { return 0; }
+    3
 }
 
 unsafe extern "sysv64" fn isscriptable(lua_state: usize) -> i32 {
@@ -143,10 +154,10 @@ pub fn register() -> Result<(), String> {
         }
         push(snapshot.lua_state, property_info, c"__synapse_property_info_raw".as_ptr(), 0, 0);
         set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__synapse_property_info_raw".as_ptr());
-        push(snapshot.lua_state, property_names_raw, c"__elixir_property_names".as_ptr(), 0, 0);
-        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__elixir_property_names".as_ptr());
-        push(snapshot.lua_state, instance_identity_raw, c"__elixir_instance_identity_raw".as_ptr(), 0, 0);
-        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__elixir_instance_identity_raw".as_ptr());
+        push(snapshot.lua_state, property_names_raw, c"__synx_property_names".as_ptr(), 0, 0);
+        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__synx_property_names".as_ptr());
+        push(snapshot.lua_state, instance_identity_raw, c"__synx_instance_identity_raw".as_ptr(), 0, 0);
+        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__synx_instance_identity_raw".as_ptr());
     });
     Ok(())
 }

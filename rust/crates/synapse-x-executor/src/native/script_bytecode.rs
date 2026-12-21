@@ -163,10 +163,10 @@ pub fn register() -> Result<(), String> {
             std::mem::transmute(snapshot.image_base + PUSH_CCLOSURE_RVA);
         let set: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
             std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
-        push(snapshot.lua_state, getscriptbytecode_raw, c"__elixir_getscriptbytecode_raw".as_ptr(), 0, 0);
-        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__elixir_getscriptbytecode_raw".as_ptr());
-        push(snapshot.lua_state, getscriptclosure_raw, c"__elixir_getscriptclosure_raw".as_ptr(), 0, 0);
-        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__elixir_getscriptclosure_raw".as_ptr());
+        push(snapshot.lua_state, getscriptbytecode_raw, c"__synx_getscriptbytecode_raw".as_ptr(), 0, 0);
+        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__synx_getscriptbytecode_raw".as_ptr());
+        push(snapshot.lua_state, getscriptclosure_raw, c"__synx_getscriptclosure_raw".as_ptr(), 0, 0);
+        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__synx_getscriptclosure_raw".as_ptr());
     });
     Ok(())
 }

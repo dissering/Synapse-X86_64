@@ -249,6 +249,8 @@ pub fn register() -> Result<(), String> {
             std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
         push(snapshot.lua_state, newcclosure, c"newcclosure".as_ptr(), 0, 0);
         set(snapshot.lua_state, LUA_GLOBALSINDEX, c"newcclosure".as_ptr());
+        push(snapshot.lua_state, newcclosure, c"__synx_newcclosure_raw".as_ptr(), 0, 0);
+        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__synx_newcclosure_raw".as_ptr());
         Ok(())
     })
 }

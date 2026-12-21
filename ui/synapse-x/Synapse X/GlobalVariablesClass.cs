@@ -8,6 +8,8 @@ namespace Synapse_X
     {
         private static bool topMostGlobal = true;
         private static Action<bool> onTopMostGlobalChanged;
+        private static bool consoleEnabled = true;
+        private static Action<bool> onConsoleEnabledChanged;
 
         public static string CurrentEditorHTML { get; set; } = "";
         public static bool noSave { get; set; } = false;
@@ -82,6 +84,24 @@ namespace Synapse_X
             onTopMostGlobalChanged += callback;
         }
 
+        public static bool ConsoleEnabled
+        {
+            get => consoleEnabled;
+            set
+            {
+                if (consoleEnabled != value)
+                {
+                    consoleEnabled = value;
+                    onConsoleEnabledChanged?.Invoke(value);
+                }
+            }
+        }
+
+        public static void RegisterOnConsoleEnabledChanged(Action<bool> callback)
+        {
+            onConsoleEnabledChanged += callback;
+        }
+
         private static readonly string SettingsFilePath = UserDataPaths.Settings;
 
         static GlobalVariables()
@@ -106,7 +126,8 @@ namespace Synapse_X
                 TopMostGlobal = TopMostGlobal,
                 UnlockFPS = UnlockFPS,
                 CurrentEditorTheme = CurrentEditorTheme,
-                CurrentKey = CurrentKey
+                CurrentKey = CurrentKey,
+                ConsoleEnabled = ConsoleEnabled
             };
 
             using (var stream = new FileStream(SettingsFilePath, FileMode.Create, FileAccess.Write, FileShare.None, 4096, useAsync: true))
@@ -119,6 +140,7 @@ namespace Synapse_X
                 await writer.WriteLineAsync(settings.UnlockFPS.ToString());
                 await writer.WriteLineAsync(settings.CurrentEditorTheme);
                 await writer.WriteLineAsync(settings.CurrentKey);
+                await writer.WriteLineAsync(settings.ConsoleEnabled.ToString());
             }
         }
 
@@ -136,6 +158,10 @@ namespace Synapse_X
                     bool.TryParse(await reader.ReadLineAsync(), out bool unlockFPSValue);
                     string currentEditorThemeValue = await reader.ReadLineAsync();
                     string CurrentKeyValue = await reader.ReadLineAsync();
+                    string consoleEnabledLine = await reader.ReadLineAsync();
+                    bool consoleEnabledValue = true;
+                    if (!string.IsNullOrWhiteSpace(consoleEnabledLine))
+                        bool.TryParse(consoleEnabledLine, out consoleEnabledValue);
 
                     AutoInject = autoInjectValue;
                     TabClosingPrompt = tabClosingPromptValue;
@@ -144,6 +170,7 @@ namespace Synapse_X
                     UnlockFPS = unlockFPSValue;
                     CurrentEditorTheme = currentEditorThemeValue;
                     CurrentKey = CurrentKeyValue;
+                    ConsoleEnabled = consoleEnabledValue;
                 }
             }
         }
@@ -159,6 +186,7 @@ namespace Synapse_X
             public bool UnlockFPS { get; set; }
             public string CurrentEditorTheme { get; set; }
             public string CurrentKey { get; set; }
+            public bool ConsoleEnabled { get; set; }
         }
     }
 }

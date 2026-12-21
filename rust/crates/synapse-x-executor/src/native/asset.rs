@@ -163,7 +163,7 @@ unsafe extern "sysv64" fn getcustomasset(lua_state: usize) -> i32 {
 
 pub fn register() -> Result<(), String> {
     let snapshot = guest::exec::ready_snapshot()?;
-    let app_dir = app_dir_from_args(std::env::args_os()).ok_or("Elixir runtime has no --app-dir argument")?;
+    let app_dir = app_dir_from_args(std::env::args_os()).ok_or("Synapse X runtime has no --app-dir argument")?;
     let root = asset_root_for_app(&app_dir).ok_or("app package content root is unavailable")?;
     ASSET_ROOT.get_or_init(|| root);
     guest::exec::with_guest_fs(|| unsafe {

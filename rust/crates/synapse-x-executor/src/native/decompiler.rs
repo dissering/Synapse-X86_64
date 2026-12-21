@@ -432,9 +432,9 @@ pub fn register() -> Result<(), String> {
         let set: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
             std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
         for (name, callback) in [
-            (c"__elixir_decompile_start", start_callback as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_decompile_poll", poll_callback),
-            (c"__elixir_decompile_cancel", cancel_callback),
+            (c"__synx_decompile_start", start_callback as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_decompile_poll", poll_callback),
+            (c"__synx_decompile_cancel", cancel_callback),
         ] {
             push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());

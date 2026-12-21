@@ -86,8 +86,8 @@ pub fn register() -> Result<(), String> {
             *const c_char, i32, usize) = std::mem::transmute(snapshot.image_base + PUSH_CCLOSURE_RVA);
         let set: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
             std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
-        push(snapshot.lua_state, getcallback_ref, c"__elixir_getcallback_ref".as_ptr(), 0, 0);
-        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__elixir_getcallback_ref".as_ptr());
+        push(snapshot.lua_state, getcallback_ref, c"__synx_getcallback_ref".as_ptr(), 0, 0);
+        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__synx_getcallback_ref".as_ptr());
     });
     Ok(())
 }

@@ -2,7 +2,7 @@
    
                                                                             
                                                                                      
-use std::{arch::asm, ffi::c_char, sync::atomic::{AtomicUsize, Ordering}};
+use std::{arch::asm, ffi::c_char, sync::atomic::{AtomicI32, AtomicUsize, Ordering}};
 
 use guest::{layout::{LS_BASE, LS_STACK_LAST, LS_TOP, TAG_BOOLEAN, TAG_NIL,
     TAG_NUMBER, TAG_STRING, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE},
@@ -19,6 +19,16 @@ const TYPE_BOOL: u32 = 1;
 const TYPE_FLOAT: u32 = 4;
 const TYPE_VECTOR3: u32 = 12;
 const TYPE_COLOR3: u32 = 17;
+const TYPE_COLOR3UINT8: u32 = 18;
+const TYPE_BINARYSTRING: u32 = 30;
+const TYPE_SHAREDSTRING: u32 = 63;
+const MAX_BINARY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SHAREDSTRING_BYTES: usize = 16 * 1024 * 1024;
+const SHAREDSTRING_PAYLOAD: usize = 0x18;
+const SHAREDSTRING_REFCOUNT: usize = 0x38;
+const SHAREDSTRING_TABLE_RVA: usize = 0x74b_69b0;
+const SHAREDSTRING_RELEASE_RVA: usize = 0x234_6430;
+const LIBCXX_STRING_DELETE_RVA: usize = 0x1b9_dd5e;
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 
 
@@ -51,6 +61,9 @@ struct Property {
 #[derive(Clone, Copy)]
 struct TripleFloat { x: f32, y: f32, z: f32 }
 
+#[repr(C, align(8))]
+struct OutBuffer([u8; 32]);
+
 fn arguments(lua_state: usize) -> Option<(usize, String, usize)> {
     let base = read_ptr(lua_state + LS_BASE).filter(|&p| plausible_ptr(p))?;
     let top = read_ptr(lua_state + LS_TOP)?;
@@ -73,7 +86,8 @@ fn property(lua_state: usize) -> Option<Property> {
     let descriptor = reflection::property_descriptor(&guest, instance, &name)?;
     let kind = read_ptr(descriptor + 0x70)
         .and_then(|ptr| read_u32(ptr + 0x30))?;
-    if !matches!(kind, TYPE_BOOL | TYPE_FLOAT | TYPE_VECTOR3 | TYPE_COLOR3) { return None; }
+    if !matches!(kind, TYPE_BOOL | TYPE_FLOAT | TYPE_VECTOR3 | TYPE_COLOR3
+        | TYPE_COLOR3UINT8 | TYPE_BINARYSTRING | TYPE_SHAREDSTRING) { return None; }
     let hidden = !reflection::is_scriptable(&guest, instance, &name)?;
     let getset = read_ptr(descriptor + 0xb8).filter(|&p| plausible_ptr(p))?;
     let vtable = read_ptr(getset).filter(|&p| plausible_ptr(p))?;
@@ -104,6 +118,91 @@ fn push(lua_state: usize, values: &[[u8; TVALUE_STRIDE]]) -> i32 {
 }
 
 fn push_nil(lua_state: usize) -> i32 { push(lua_state, &[cell(0, TAG_NIL)]) }
+
+fn read_libcxx_string(header: &[u8; 24], max: usize) -> Option<(Vec<u8>, usize)> {
+    let first = header[0];
+    if first & 1 == 0 {
+        let len = (first >> 1) as usize;
+        if len > 22 || len > max { return None; }
+        return Some((header[1..1 + len].to_vec(), 0));
+    }
+    let len = u64::from_le_bytes(header[8..16].try_into().ok()?) as usize;
+    let pointer = u64::from_le_bytes(header[16..24].try_into().ok()?) as usize;
+    if len > max || !plausible_ptr(pointer) { return None; }
+    let mut out = vec![0u8; len];
+    if len != 0 && !read_raw(pointer, &mut out) { return None; }
+    Some((out, pointer))
+}
+
+fn guarded_guest(call: impl FnOnce(), _label: &str) -> bool {
+    let mut fault = 0u32;
+    guest::exec::with_guest_fs(|| {
+        elixir_win::guard::guarded(|| { call(); true }, |code| { fault = code; false })
+    });
+    fault == 0
+}
+
+fn free_libcxx_heap(pointer: usize) {
+    if pointer == 0 { return; }
+    let image = IMAGE_BASE.load(Ordering::Relaxed);
+    if image == 0 { return; }
+    let _ = guarded_guest(|| unsafe {
+        let release: unsafe extern "sysv64" fn(usize) =
+            std::mem::transmute(image + LIBCXX_STRING_DELETE_RVA);
+        release(pointer);
+    }, "libc++ string release");
+}
+
+fn release_sharedstring(record: usize, image: usize) {
+    if !plausible_ptr(record) { return; }
+    let count = read_u32(record + SHAREDSTRING_REFCOUNT).unwrap_or(0) as i32;
+    if count <= 0 { return; }
+    let atomic = unsafe { &*((record + SHAREDSTRING_REFCOUNT) as *const AtomicI32) };
+    let previous = atomic.fetch_sub(1, Ordering::AcqRel);
+    if previous != 1 { return; }
+    let table = read_ptr(image + SHAREDSTRING_TABLE_RVA).unwrap_or(0);
+    if table == 0 { return; }
+    let _ = guarded_guest(|| unsafe {
+        let release: unsafe extern "sysv64" fn(usize, usize) =
+            std::mem::transmute(image + SHAREDSTRING_RELEASE_RVA);
+        release(table, record);
+    }, "SharedString release");
+}
+
+fn push_string_tuple(lua_state: usize, bytes: &[u8], hidden: bool, kind: u32) -> i32 {
+    let Some(top) = read_ptr(lua_state + LS_TOP).filter(|&p| plausible_ptr(p)) else { return 0; };
+    let Some(last) = read_ptr(lua_state + LS_STACK_LAST) else { return 0; };
+    let Some(end) = top.checked_add(5 * TVALUE_STRIDE) else { return 0; };
+    if end > last { return 0; }
+    if crate::native::fs::push_bytes(lua_state, bytes) != 1 {
+        let _ = write_ptr(lua_state + LS_TOP, top);
+        return 0;
+    }
+    let Some(after_string) = read_ptr(lua_state + LS_TOP) else {
+        let _ = write_ptr(lua_state + LS_TOP, top);
+        return 0;
+    };
+    if after_string != top + TVALUE_STRIDE {
+        let _ = write_ptr(lua_state + LS_TOP, top);
+        return 0;
+    }
+    let tail = [
+        cell(0, TAG_NIL),
+        cell(0, TAG_NIL),
+        cell(hidden as u64, TAG_BOOLEAN),
+        cell((kind as f64).to_bits(), TAG_NUMBER),
+    ];
+    for (index, value) in tail.iter().enumerate() {
+        if !write_raw(after_string + index * TVALUE_STRIDE, value) {
+            let _ = write_ptr(lua_state + LS_TOP, top);
+            return 0;
+        }
+    }
+    if write_ptr(lua_state + LS_TOP, end) { 5 } else {
+        let _ = write_ptr(lua_state + LS_TOP, top);
+        0
+    }
+}
 
 unsafe extern "sysv64" fn get_raw(lua_state: usize) -> i32 {
     let _fs = FsRestore::new();
@@ -136,9 +235,60 @@ unsafe extern "sysv64" fn get_raw(lua_state: usize) -> i32 {
                 cell((prop.kind as f64).to_bits(), TAG_NUMBER),
             ]);
         }
+        TYPE_COLOR3UINT8 => {
+            let getter: unsafe extern "sysv64" fn(usize, usize) -> u32 =
+                unsafe { std::mem::transmute(prop.getter) };
+            let packed = guest::exec::with_guest_fs(|| unsafe {
+                getter(prop.getset, prop.instance)
+            });
+            let r = ((packed & 0xff) as f32 / 255.0) as f64;
+            let g = (((packed >> 8) & 0xff) as f32 / 255.0) as f64;
+            let b = (((packed >> 16) & 0xff) as f32 / 255.0) as f64;
+            return push(lua_state, &[
+                cell(r.to_bits(), TAG_NUMBER),
+                cell(g.to_bits(), TAG_NUMBER),
+                cell(b.to_bits(), TAG_NUMBER),
+                cell(prop.hidden as u64, TAG_BOOLEAN),
+                cell((prop.kind as f64).to_bits(), TAG_NUMBER),
+            ]);
+        }
+        TYPE_BINARYSTRING => {
+            let mut out = OutBuffer([0u8; 32]);
+            let getter: unsafe extern "sysv64" fn(*mut u8, usize, usize) -> *mut u8 =
+                unsafe { std::mem::transmute(prop.getter) };
+            guest::exec::with_guest_fs(|| unsafe {
+                getter(out.0.as_mut_ptr(), prop.getset, prop.instance);
+            });
+            let header: [u8; 24] = match out.0[..24].try_into() { Ok(h) => h, Err(_) => return push_nil(lua_state) };
+            let Some((bytes, heap)) = read_libcxx_string(&header, MAX_BINARY_BYTES) else {
+                return push_nil(lua_state);
+            };
+            free_libcxx_heap(heap);
+            return push_string_tuple(lua_state, &bytes, prop.hidden, prop.kind);
+        }
+        TYPE_SHAREDSTRING => {
+            let mut out = OutBuffer([0u8; 32]);
+            let getter: unsafe extern "sysv64" fn(*mut u8, usize, usize) -> *mut u8 =
+                unsafe { std::mem::transmute(prop.getter) };
+            guest::exec::with_guest_fs(|| unsafe {
+                getter(out.0.as_mut_ptr(), prop.getset, prop.instance);
+            });
+            let record = u64::from_le_bytes(out.0[..8].try_into().unwrap()) as usize;
+            let image = IMAGE_BASE.load(Ordering::Relaxed);
+            let mut header = [0u8; 24];
+            let parsed = if plausible_ptr(record)
+                && read_raw(record + SHAREDSTRING_PAYLOAD, &mut header) {
+                read_libcxx_string(&header, MAX_SHAREDSTRING_BYTES)
+            } else { None };
+            if plausible_ptr(record) { release_sharedstring(record, image); }
+            let Some((bytes, _)) = parsed else { return push_nil(lua_state); };
+            return push_string_tuple(lua_state, &bytes, prop.hidden, prop.kind);
+        }
         _ => return push_nil(lua_state),
     };
-    push(lua_state, &[value, cell(prop.hidden as u64, TAG_BOOLEAN)])
+    push(lua_state, &[value, cell(0, TAG_NIL), cell(0, TAG_NIL),
+        cell(prop.hidden as u64, TAG_BOOLEAN),
+        cell((prop.kind as f64).to_bits(), TAG_NUMBER)])
 }
 
 unsafe extern "sysv64" fn set_raw(lua_state: usize) -> i32 {

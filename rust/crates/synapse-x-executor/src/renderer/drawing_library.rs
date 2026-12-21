@@ -72,7 +72,7 @@ fn guarded_source() -> String {
 
 pub fn preflight(generation: u64) -> Result<(), String> {
     *PREFLIGHT_RESULT.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
-    let preflight = run_chunk(&luau::compile(PREFLIGHT)?, "elixir_drawing_library_preflight")?;
+    let preflight = run_chunk(&luau::compile(PREFLIGHT)?, "synx_drawing_library_preflight")?;
     let ready = preflight.trim_matches('"') == "DRAWING_GUI_READY";
     if !ready {
         trace::info(&format!("upstream Drawing.luau inactive: {preflight}; native renderer retained"));
@@ -89,7 +89,7 @@ pub fn install_after_preflight(generation: u64) -> Result<(), String> {
         .map(|(_, ready)| *ready)
         .ok_or("Drawing preflight did not run in this session")?;
     if !ready { return Ok(()); }
-    let result = run_chunk(&luau::compile(&guarded_source())?, "elixir_drawing_library")?;
+    let result = run_chunk(&luau::compile(&guarded_source())?, "synx_drawing_library")?;
     trace::info(&format!("Drawing.luau bootstrap: {result}"));
     Ok(())
 }

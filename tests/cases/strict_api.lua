@@ -37,7 +37,7 @@ local list: { string } = listfiles("workspace")
 local exists: boolean = isfile("workspace/test.lua")
 local decompiled: string = decompile(fakeScript)
 local bytecode: string = getscriptbytecode(fakeScript)
-local hasNative: boolean = elixir.has("decompile")
+local hasNative: boolean = synx.has("decompile")
 local maxValue: number = math.max(1, 2, 3)
 print(decrypted, digest, hexPlain, urlPlain, key, passwordKey, userPlain, unsealed, opened, verified,
     ok, identity, trampolineOk, trampolineValue, secure, objects, body, name, version, callbackResult,

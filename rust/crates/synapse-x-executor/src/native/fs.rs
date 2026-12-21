@@ -1023,14 +1023,14 @@ pub fn register() -> Result<(), String> {
             .ok_or("executor global table is unreadable")?,
     };
     let functions: &[(&str, GuestCallback)] = &[
-        ("__elixir_isfolder_raw", isfolder), ("__elixir_isfile_raw", isfile), ("__elixir_makefolder_raw", makefolder),
-        ("__elixir_delfolder_raw", delfolder), ("__elixir_delfile_raw", delfile), ("__elixir_writefile_raw", writefile),
-        ("__elixir_appendfile_raw", appendfile), ("__elixir_readfile_raw", readfile),
-        ("__elixir_getfilesize_raw", getfilesize), ("__elixir_renamefile_raw", renamefile),
-        ("__elixir_movefile_raw", movefile), ("__elixir_copyfile_raw", copyfile),
-        ("__elixir_listfiles_raw", listfiles_raw),
-        ("__elixir_loadstring_raw", loadstring), ("__elixir_loadfile_raw", loadfile),
-        ("__elixir_compile_start_raw", compile_start), ("__elixir_compile_poll_raw", compile_poll),
+        ("__synx_isfolder_raw", isfolder), ("__synx_isfile_raw", isfile), ("__synx_makefolder_raw", makefolder),
+        ("__synx_delfolder_raw", delfolder), ("__synx_delfile_raw", delfile), ("__synx_writefile_raw", writefile),
+        ("__synx_appendfile_raw", appendfile), ("__synx_readfile_raw", readfile),
+        ("__synx_getfilesize_raw", getfilesize), ("__synx_renamefile_raw", renamefile),
+        ("__synx_movefile_raw", movefile), ("__synx_copyfile_raw", copyfile),
+        ("__synx_listfiles_raw", listfiles_raw),
+        ("__synx_loadstring_raw", loadstring), ("__synx_loadfile_raw", loadfile),
+        ("__synx_compile_start_raw", compile_start), ("__synx_compile_poll_raw", compile_poll),
         ("loadstring", loadstring), ("loadfile", loadfile),
     ];
     guest::exec::with_guest_fs(|| unsafe {

@@ -265,7 +265,7 @@ namespace Synapse_X
                 Location = new Point(3, 3),
                 Name = "label2",
                 Size = new Size(44, 15),
-                Text = "Elixir game"
+                Text = "Synapse X game"
             };
 
             Label pidLabel = new Label

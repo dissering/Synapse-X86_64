@@ -92,6 +92,31 @@ impl ThunkPage {
                                                                              
                                                                             
                                                                              
+    /// Wraps a Rust SysV callback so an error return can tail-jump to the guest
+    /// throw routine after the Rust stack frame has been popped.
+    pub fn callback_with_error(&mut self, inner: usize, error_target: usize, sentinel: i32) -> Option<usize> {
+        if !(-128..=-1).contains(&sentinel) {
+            return None;
+        }
+        let mut code = vec![0x41, 0x54, 0x49, 0x89, 0xfc, 0x48, 0xb8];
+        code.extend_from_slice(&(inner as u64).to_le_bytes());
+        code.extend_from_slice(&[
+            0xff, 0xd0,                         // call rax
+            0x83, 0xf8, (sentinel as i8) as u8, // cmp eax, sentinel
+            0x75, 0x11,                         // jne done
+            0x4c, 0x89, 0xe7,                   // mov rdi, r12
+            0x41, 0x5c,                         // pop r12
+            0x48, 0xb8,
+        ]);
+        code.extend_from_slice(&(error_target as u64).to_le_bytes());
+        code.extend_from_slice(&[
+            0xff, 0xe0, // jmp rax
+            0x41, 0x5c, // done: pop r12
+            0xc3,       // ret
+        ]);
+        self.emit(&code)
+    }
+
     pub fn yieldable_continuation(&mut self, inner: usize, throw_target: usize) -> Option<usize> {
         let mut code = vec![0x41, 0x54, 0x49, 0x89, 0xfc, 0x48, 0xb8];
         code.extend_from_slice(&(inner as u64).to_le_bytes());

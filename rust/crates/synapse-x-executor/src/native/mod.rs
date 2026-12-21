@@ -1,4 +1,4 @@
-// Native bindings grouped as flat submodules.
+﻿// Native bindings grouped as flat submodules.
 pub(crate) mod actor;
 pub(crate) mod asset;
 pub(crate) mod cache;
@@ -25,6 +25,7 @@ pub(crate) mod identity;
 pub(crate) mod interaction;
 pub(crate) mod loadedmodules;
 pub(crate) mod metamethod;
+pub(crate) mod metamethod_guard;
 pub(crate) mod metatable;
 pub(crate) mod misc;
 pub(crate) mod namecall;

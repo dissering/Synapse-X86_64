@@ -91,8 +91,8 @@ pub fn register() -> Result<(), String> {
             std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
         push(snapshot.lua_state, getnamecallmethod, c"getnamecallmethod".as_ptr(), 0, 0);
         set(snapshot.lua_state, LUA_GLOBALSINDEX, c"getnamecallmethod".as_ptr());
-        push(snapshot.lua_state, setnamecallmethod, c"__elixir_setnamecallmethod_raw".as_ptr(), 0, 0);
-        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__elixir_setnamecallmethod_raw".as_ptr());
+        push(snapshot.lua_state, setnamecallmethod, c"__synx_setnamecallmethod_raw".as_ptr(), 0, 0);
+        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__synx_setnamecallmethod_raw".as_ptr());
     });
     Ok(())
 }

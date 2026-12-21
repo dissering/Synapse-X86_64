@@ -168,11 +168,11 @@ pub fn register() -> Result<(), String> {
             std::mem::transmute(snapshot.image_base + PUSH_CCLOSURE_RVA);
         let set: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
             std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
-        push(snapshot.lua_state, queue_on_teleport_raw, c"__elixir_queue_on_teleport_raw".as_ptr(), 0, 0);
-        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__elixir_queue_on_teleport_raw".as_ptr());
+        push(snapshot.lua_state, queue_on_teleport_raw, c"__synx_queue_on_teleport_raw".as_ptr(), 0, 0);
+        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__synx_queue_on_teleport_raw".as_ptr());
         push(snapshot.lua_state, clear_queue_on_teleport_raw,
-            c"__elixir_clear_queue_on_teleport_raw".as_ptr(), 0, 0);
-        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__elixir_clear_queue_on_teleport_raw".as_ptr());
+            c"__synx_clear_queue_on_teleport_raw".as_ptr(), 0, 0);
+        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__synx_clear_queue_on_teleport_raw".as_ptr());
     });
     Ok(())
 }

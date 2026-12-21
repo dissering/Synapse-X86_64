@@ -11,6 +11,12 @@
 
 use crate::layout::lua::{OPCODE_CANONICAL_COUNT, OPCODE_MULTIPLIER};
 
+// Canonical Luau 0.750 opcodes used during remapping. The Elixir VM guards
+// LCT_REF capture operands by rejecting a zero high operand byte and clearing
+// the global vm-operand integrity bit; stock Luau emits C = 0.
+const LOP_CAPTURE: u8 = 70;
+const LCT_REF: u8 = 1;
+
                                                                    
 pub const fn wire_to_canonical(wire: u8) -> u8 {
     wire.wrapping_mul(OPCODE_MULTIPLIER)
@@ -169,6 +175,9 @@ pub fn remap_opcodes(data: &mut [u8]) -> Result<RemapStats, String> {
                 ));
             }
             highest_opcode = highest_opcode.max(canonical);
+            if canonical == LOP_CAPTURE && data[offset + 1] == LCT_REF {
+                data[offset + 3] = 1;
+            }
             data[offset] = canonical_to_wire(canonical);
             walker.position += 4;
             word += 1;

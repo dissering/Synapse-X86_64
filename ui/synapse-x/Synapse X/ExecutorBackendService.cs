@@ -50,6 +50,14 @@ namespace Synapse_X
         public string Output { get; internal set; } = "";
     }
 
+    public sealed class BackendConsoleMessage
+    {
+        public int Pid { get; internal set; }
+        public ulong Id { get; internal set; }
+        public byte Level { get; internal set; }
+        public string Text { get; internal set; } = "";
+    }
+
                                                                              
                                                                       
     public sealed class ExecutorBackendService : IAsyncDisposable
@@ -381,7 +389,7 @@ namespace Synapse_X
             try
             {
                 var runtime = DiscoverRuntimes().FirstOrDefault(process => process.Pid == pid);
-                if (runtime == null) return Fail(pid, DateTime.MinValue, "The selected Elixir game runtime is no longer running.");
+                if (runtime == null) return Fail(pid, DateTime.MinValue, "The selected Synapse X game runtime is no longer running.");
                 runtimeStart = runtime.StartTimeUtc;
                 if (await IsAttachedAsync(pid, cancellationToken).ConfigureAwait(false))
                 {
@@ -552,6 +560,62 @@ namespace Synapse_X
                                        ex is System.ComponentModel.Win32Exception)
             {
                 return Array.Empty<ScriptErrorInfo>();
+            }
+            finally
+            {
+                if (acquired) gate.Release();
+            }
+        }
+
+        public async Task<IReadOnlyList<BackendConsoleMessage>> PollConsoleOutputAsync(int pid, ulong afterId,
+            CancellationToken cancellationToken = default)
+        {
+            if (!IsProcessAlive(pid)) return Array.Empty<BackendConsoleMessage>();
+            string tag = preparedRuntimes.TryGetValue(pid, out var prepared)
+                ? prepared.Tag
+                : (attachedPipeTags.TryGetValue(pid, out var attached) ? attached : pipeTag);
+            var gate = executionLocks.GetOrAdd(pid, _ => new SemaphoreSlim(1, 1));
+            bool acquired = false;
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(TimeSpan.FromMilliseconds(750));
+                acquired = await gate.WaitAsync(TimeSpan.FromMilliseconds(150), timeout.Token).ConfigureAwait(false);
+                if (!acquired) return Array.Empty<BackendConsoleMessage>();
+                using var pipe = await OpenPipeAsync(pid, tag, 150, timeout.Token).ConfigureAwait(false);
+                var request = new byte[9];
+                request[0] = (byte)'O';
+                BinaryPrimitives.WriteUInt64LittleEndian(request.AsSpan(1), afterId);
+                await pipe.WriteAsync(request, timeout.Token).ConfigureAwait(false);
+                await pipe.FlushAsync(timeout.Token).ConfigureAwait(false);
+                var countBytes = new byte[4];
+                await ReadExactlyAsync(pipe, countBytes, timeout.Token).ConfigureAwait(false);
+                uint count = BinaryPrimitives.ReadUInt32LittleEndian(countBytes);
+                if (count > 64) throw new IOException("The executor returned an invalid output batch.");
+                var results = new List<BackendConsoleMessage>((int)count);
+                for (uint index = 0; index < count; index++)
+                {
+                    var header = new byte[9];
+                    await ReadExactlyAsync(pipe, header, timeout.Token).ConfigureAwait(false);
+                    ulong id = BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(0, 8));
+                    byte level = header[8];
+                    string text = await ReadBlobAsync(pipe, timeout.Token).ConfigureAwait(false);
+                    results.Add(new BackendConsoleMessage
+                    {
+                        Pid = pid,
+                        Id = id,
+                        Level = level,
+                        Text = text
+                    });
+                }
+                return results;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (Exception ex) when (IsTransientPipeException(ex) ||
+                                       ex is OperationCanceledException ||
+                                       ex is System.ComponentModel.Win32Exception)
+            {
+                return Array.Empty<BackendConsoleMessage>();
             }
             finally
             {

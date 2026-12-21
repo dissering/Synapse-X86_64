@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::ffi::c_char;
 use std::sync::{Mutex, OnceLock};
 
-use guest::layout::{LS_BASE, LS_TOP, TAG_STRING, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
+use guest::layout::{LS_BASE, LS_TOP, TAG_NUMBER, TAG_STRING, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
 use guest::memory::{plausible_ptr, read_ptr, read_raw, read_u8, read_u32, write_ptr, write_raw};
 
 use crate::native::fs;
@@ -371,6 +371,42 @@ unsafe extern "sysv64" fn lua_poll(lua_state: usize) -> i32 {
     reply(lua_state, poll_line())
 }
 
+fn console_output_arg(lua_state: usize, index: usize) -> Option<String> {
+    let base = read_ptr(lua_state + LS_BASE).filter(|&p| plausible_ptr(p))?;
+    let top = read_ptr(lua_state + LS_TOP)?;
+    let cell = base.checked_add(index.checked_mul(TVALUE_STRIDE)?)?;
+    if top < cell.checked_add(TVALUE_STRIDE)? || read_u32(cell + 12)? != TAG_STRING {
+        return None;
+    }
+    let string = read_ptr(cell).filter(|&p| plausible_ptr(p))?;
+    let size = read_u32(string + TSTRING_LEN)? as usize;
+    if size > MAX_TEXT_BYTES { return None; }
+    let mut bytes = vec![0; size];
+    if size != 0 && !read_raw(string + TSTRING_DATA, &mut bytes) { return None; }
+    String::from_utf8(bytes).ok()
+}
+
+unsafe extern "sysv64" fn lua_output(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let base = read_ptr(lua_state + LS_BASE).filter(|&p| plausible_ptr(p));
+    let top = read_ptr(lua_state + LS_TOP);
+    let level = match (base, top) {
+        (Some(base), Some(top)) if top >= base.saturating_add(2 * TVALUE_STRIDE)
+            && read_u32(base + 12) == Some(TAG_NUMBER) =>
+            read_ptr(base).map(|bits| f64::from_bits(bits as u64)).and_then(|value| {
+                if value == 0.0 { Some(crate::communication::console_log::OutputLevel::Info) }
+                else if value == 1.0 { Some(crate::communication::console_log::OutputLevel::Warning) }
+                else if value == 2.0 { Some(crate::communication::console_log::OutputLevel::Error) }
+                else { None }
+            }),
+        _ => None,
+    };
+    if let (Some(level), Some(text)) = (level, console_output_arg(lua_state, 1)) {
+        crate::communication::console_log::record(level, &text);
+    }
+    0
+}
+
 pub fn register() -> Result<(), String> {
     let snapshot = guest::exec::ready_snapshot()?;
     guest::exec::with_guest_fs(|| unsafe {
@@ -379,16 +415,17 @@ pub fn register() -> Result<(), String> {
         let set: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
             std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
         for (name, callback) in [
-            (c"__elixir_console_create", lua_create as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_console_destroy", lua_destroy),
-            (c"__elixir_console_clear", lua_clear),
-            (c"__elixir_console_print", lua_print),
-            (c"__elixir_console_title", lua_title),
-            (c"__elixir_console_poll", lua_poll),
-            (c"__elixir_console_show", lua_show),
-            (c"__elixir_console_hide", lua_hide),
-            (c"__elixir_console_toggle", lua_toggle),
-            (c"__elixir_console_top", lua_top),
+            (c"__synx_console_create", lua_create as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_console_destroy", lua_destroy),
+            (c"__synx_console_clear", lua_clear),
+            (c"__synx_console_print", lua_print),
+            (c"__synx_console_title", lua_title),
+            (c"__synx_console_poll", lua_poll),
+            (c"__synx_console_show", lua_show),
+            (c"__synx_console_hide", lua_hide),
+            (c"__synx_console_toggle", lua_toggle),
+            (c"__synx_console_top", lua_top),
+            (c"__synx_console_output_raw", lua_output),
         ] {
             push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());

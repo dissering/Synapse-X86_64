@@ -54,7 +54,7 @@ foreach ($m in [regex]::Matches($api, 'declare\s+function\s+([A-Za-z_]\w*)\s*\('
 foreach ($table in @(
     @{ Name = 'syn'; Prefix = 'syn.' },
     @{ Name = 'Drawing'; Prefix = 'Drawing.' },
-    @{ Name = 'elixir'; Prefix = 'elixir.' }
+    @{ Name = 'synx'; Prefix = 'synx.' }
 )) {
     $m = [regex]::Match($api, 'declare\s+' + $table.Name + '\s*:\s*\{(?<body>[^}]*)\}', [Text.RegularExpressions.RegexOptions]::Singleline)
     if (-not $m.Success) { throw "Could not find declaration table: $($table.Name)" }

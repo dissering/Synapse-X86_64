@@ -203,10 +203,10 @@ fn plan_proto_patch(proto: &LoadedProto, map: &[u8; 256],
 }
 
 fn planned_changes(lua_state: usize, generation: u64, function_slot: usize,
-    image_base: usize) -> Result<(Vec<ProtoPatch>, Vec<usize>), String> {
+    image_base: usize, witness_state: usize) -> Result<(Vec<ProtoPatch>, Vec<usize>), String> {
     if target() != -1 { return Err("NAMECALL probe requires a local runtime".into()); }
     let map = current_build_map(image_base)?;
-    game_mask_witness(lua_state, generation)?;
+    game_mask_witness(witness_state, generation)?;
     let protos = loaded_proto_details(lua_state, function_slot, true)?;
     let mut total_words = 0usize;
     let mut total_changes = 0usize;
@@ -326,8 +326,9 @@ pub(crate) struct Scope {
 
 impl Scope {
     pub(crate) fn begin(lua_state: usize, generation: u64, function_slot: usize,
-        image_base: usize) -> Result<Self, String> {
-        let (plan, protos) = planned_changes(lua_state, generation, function_slot, image_base)?;
+        image_base: usize, witness_state: usize) -> Result<Self, String> {
+        let (plan, protos) = planned_changes(lua_state, generation, function_slot,
+            image_base, witness_state)?;
         let mut scope = Self { changed: Vec::new(), change_count: 0, protos, active: true };
         for patch in plan {
             scope.change_count += patch.calls.len();

@@ -469,7 +469,7 @@ pub fn register() -> Result<(), String> {
         let slot = top.checked_sub(TVALUE_STRIDE)?;
         if read_u32(slot + 12) != Some(TAG_TABLE) { return None; }
         let table = read_ptr(slot).filter(|&p| plausible_ptr(p))?;
-        set_field(snapshot.lua_state, LUA_REGISTRYINDEX, c"__elixir_proto_guard_roots".as_ptr());
+        set_field(snapshot.lua_state, LUA_REGISTRYINDEX, c"__synx_proto_guard_roots".as_ptr());
         Some(table)
     }).ok_or("could not create proto guard root table")?;
     let _ = write_ptr(snapshot.lua_state + LS_TOP, top_before);

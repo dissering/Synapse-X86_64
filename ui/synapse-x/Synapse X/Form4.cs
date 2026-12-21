@@ -49,6 +49,7 @@ namespace Synapse_X
             TopMostCheck.Checked = GlobalVariables.TopMostGlobal;
             TabClosingPrompt.Checked = GlobalVariables.TabClosingPrompt;
             UnlockFPS.Checked = GlobalVariables.UnlockFPS;
+            ConsoleEnabled.Checked = GlobalVariables.ConsoleEnabled;
 
             
 
@@ -217,6 +218,21 @@ namespace Synapse_X
             {
                 GlobalVariables.AutoInject = checkBox.Checked;
             }
+        }
+
+        private void ConsoleEnabled_CheckedChanged(object sender, EventArgs e)
+        {
+            CheckBox checkBox = sender as CheckBox;
+            if (checkBox != null)
+            {
+                GlobalVariables.ConsoleEnabled = checkBox.Checked;
+            }
+        }
+
+        internal void SyncConsoleEnabled(bool enabled)
+        {
+            if (IsDisposed || ConsoleEnabled.Checked == enabled) return;
+            ConsoleEnabled.Checked = enabled;
         }
 
         private void Form4_Load(object sender, EventArgs e)

@@ -39,6 +39,7 @@
             this.TopMostCheck = new System.Windows.Forms.CheckBox();
             this.UnlockFPS = new System.Windows.Forms.CheckBox();
             this.AutoInject = new System.Windows.Forms.CheckBox();
+            this.ConsoleEnabled = new System.Windows.Forms.CheckBox();
             this.comboBox1 = new System.Windows.Forms.ComboBox();
             this.label1 = new System.Windows.Forms.Label();
             this.ClientManager = new System.Windows.Forms.Button();
@@ -203,6 +204,18 @@
             this.AutoInject.Text = "                                         Auto Inject";
             this.AutoInject.UseVisualStyleBackColor = true;
             this.AutoInject.CheckedChanged += new System.EventHandler(this.AutoInject_CheckedChanged);
+
+            this.ConsoleEnabled.AutoSize = true;
+            this.ConsoleEnabled.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
+            this.ConsoleEnabled.Font = new System.Drawing.Font("Calibri", 12F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point);
+            this.ConsoleEnabled.ForeColor = System.Drawing.Color.White;
+            this.ConsoleEnabled.Location = new System.Drawing.Point(17, 175);
+            this.ConsoleEnabled.Name = "ConsoleEnabled";
+            this.ConsoleEnabled.Size = new System.Drawing.Size(265, 23);
+            this.ConsoleEnabled.TabIndex = 3;
+            this.ConsoleEnabled.Text = "                                         Show Console";
+            this.ConsoleEnabled.UseVisualStyleBackColor = true;
+            this.ConsoleEnabled.CheckedChanged += new System.EventHandler(this.ConsoleEnabled_CheckedChanged);
                
                         
                
@@ -247,7 +260,7 @@
             "solarized_dark",
             "terminal",
             "twilight"});
-            this.comboBox1.Location = new System.Drawing.Point(17, 246);
+            this.comboBox1.Location = new System.Drawing.Point(17, 279);
             this.comboBox1.Name = "comboBox1";
             this.comboBox1.Size = new System.Drawing.Size(273, 24);
             this.comboBox1.TabIndex = 4;
@@ -258,7 +271,7 @@
             this.label1.AutoSize = true;
             this.label1.Font = new System.Drawing.Font("Segoe UI Semibold", 9F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point);
             this.label1.ForeColor = System.Drawing.Color.White;
-            this.label1.Location = new System.Drawing.Point(116, 228);
+            this.label1.Location = new System.Drawing.Point(116, 261);
             this.label1.Name = "label1";
             this.label1.Size = new System.Drawing.Size(78, 15);
             this.label1.TabIndex = 5;
@@ -275,7 +288,7 @@
             this.ClientManager.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
             this.ClientManager.Font = new System.Drawing.Font("Segoe UI", 8F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point);
             this.ClientManager.ForeColor = System.Drawing.Color.White;
-            this.ClientManager.Location = new System.Drawing.Point(50, 187);
+            this.ClientManager.Location = new System.Drawing.Point(50, 220);
             this.ClientManager.Name = "ClientManager";
             this.ClientManager.Size = new System.Drawing.Size(205, 26);
             this.ClientManager.TabIndex = 9;
@@ -295,7 +308,7 @@
             this.AutoExecFolder.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
             this.AutoExecFolder.Font = new System.Drawing.Font("Segoe UI", 8F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point);
             this.AutoExecFolder.ForeColor = System.Drawing.Color.White;
-            this.AutoExecFolder.Location = new System.Drawing.Point(17, 278);
+            this.AutoExecFolder.Location = new System.Drawing.Point(17, 311);
             this.AutoExecFolder.Name = "AutoExecFolder";
             this.AutoExecFolder.Size = new System.Drawing.Size(132, 26);
             this.AutoExecFolder.TabIndex = 10;
@@ -315,7 +328,7 @@
             this.WorkspaceFolder.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
             this.WorkspaceFolder.Font = new System.Drawing.Font("Segoe UI", 8F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point);
             this.WorkspaceFolder.ForeColor = System.Drawing.Color.White;
-            this.WorkspaceFolder.Location = new System.Drawing.Point(158, 278);
+            this.WorkspaceFolder.Location = new System.Drawing.Point(158, 311);
             this.WorkspaceFolder.Name = "WorkspaceFolder";
             this.WorkspaceFolder.Size = new System.Drawing.Size(132, 26);
             this.WorkspaceFolder.TabIndex = 11;
@@ -335,7 +348,7 @@
             this.Reset.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
             this.Reset.Font = new System.Drawing.Font("Segoe UI", 8F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point);
             this.Reset.ForeColor = System.Drawing.Color.White;
-            this.Reset.Location = new System.Drawing.Point(50, 308);
+            this.Reset.Location = new System.Drawing.Point(50, 341);
             this.Reset.Name = "Reset";
             this.Reset.Size = new System.Drawing.Size(205, 26);
             this.Reset.TabIndex = 12;
@@ -355,13 +368,14 @@
             this.mainPanel.Controls.Add(this.label1);
             this.mainPanel.Controls.Add(this.comboBox1);
             this.mainPanel.Controls.Add(this.AutoInject);
+            this.mainPanel.Controls.Add(this.ConsoleEnabled);
             this.mainPanel.Controls.Add(this.UnlockFPS);
             this.mainPanel.Controls.Add(this.TopMostCheck);
             this.mainPanel.Controls.Add(this.ClearEditorPrompt);
             this.mainPanel.Controls.Add(this.TabClosingPrompt);
             this.mainPanel.Location = new System.Drawing.Point(12, 37);
             this.mainPanel.Name = "mainPanel";
-            this.mainPanel.Size = new System.Drawing.Size(306, 348);
+            this.mainPanel.Size = new System.Drawing.Size(306, 381);
             this.mainPanel.TabIndex = 4;
                
                       
@@ -369,7 +383,7 @@
             this.AutoScaleDimensions = new System.Drawing.SizeF(7F, 15F);
             this.AutoScaleMode = System.Windows.Forms.AutoScaleMode.Font;
             this.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(51)))), ((int)(((byte)(51)))), ((int)(((byte)(51)))));
-            this.ClientSize = new System.Drawing.Size(330, 397);
+            this.ClientSize = new System.Drawing.Size(330, 430);
             this.Controls.Add(this.mainPanel);
             this.Controls.Add(this.TopBar);
             this.FormBorderStyle = System.Windows.Forms.FormBorderStyle.None;
@@ -398,6 +412,7 @@
         private System.Windows.Forms.CheckBox TopMostCheck;
         private System.Windows.Forms.CheckBox UnlockFPS;
         private System.Windows.Forms.CheckBox AutoInject;
+        private System.Windows.Forms.CheckBox ConsoleEnabled;
         private System.Windows.Forms.ComboBox comboBox1;
         private System.Windows.Forms.Label label1;
         private System.Windows.Forms.Button ClientManager;

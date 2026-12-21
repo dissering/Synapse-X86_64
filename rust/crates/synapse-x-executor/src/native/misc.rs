@@ -361,12 +361,12 @@ pub fn register() -> Result<(), String> {
         let set: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
             std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
         for (name, callback) in [
-            (c"__elixir_clipboard_set", clipboard_set_raw as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__elixir_clipboard_get", clipboard_get_raw),
-            (c"__elixir_message_box_start", message_box_start_raw),
-            (c"__elixir_message_box_poll", message_box_poll_raw),
-            (c"__elixir_mouse_input", mouse_input_raw),
-            (c"__elixir_getpid_raw", getpid_raw),
+            (c"__synx_clipboard_set", clipboard_set_raw as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_clipboard_get", clipboard_get_raw),
+            (c"__synx_message_box_start", message_box_start_raw),
+            (c"__synx_message_box_poll", message_box_poll_raw),
+            (c"__synx_mouse_input", mouse_input_raw),
+            (c"__synx_getpid_raw", getpid_raw),
         ] {
             push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());

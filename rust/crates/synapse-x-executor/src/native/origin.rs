@@ -121,7 +121,10 @@ fn closure_origin(closure: usize, owns_proto: impl FnOnce(usize) -> bool,
     if read_u8(closure + 1) != Some(TAG_FUNCTION as u8) { return false; }
     match read_u8(closure + 3) {
         Some(0) => read_ptr(closure + CLOSURE_PROTO).filter(|&p| plausible_ptr(p)).is_some_and(owns_proto),
-        Some(1) => read_ptr(closure + CLOSURE_C_CALLBACK).filter(|&p| plausible_ptr(p)).is_some_and(owns_callback),
+        Some(1) => {
+            if crate::native::hook::is_console_hooked(closure) { return false; }
+            read_ptr(closure + CLOSURE_C_CALLBACK).filter(|&p| plausible_ptr(p)).is_some_and(owns_callback)
+        }
         _ => false,
     }
 }
@@ -209,7 +212,7 @@ pub fn register() -> Result<(), String> {
         }
         Ok::<(), String>(())
     })?;
-    crate::run_chunk(crate::runtime_wrapper_bytecode("origin.WRAPPER")?, "elixir_origin_wrappers")?;
+    crate::run_chunk(crate::runtime_wrapper_bytecode("origin.WRAPPER")?, "synx_origin_wrappers")?;
     Ok(())
 }
 

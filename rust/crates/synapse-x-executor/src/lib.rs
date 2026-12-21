@@ -127,6 +127,137 @@ pub(crate) fn httpget_guard_source() -> Result<&'static str, String> {
     environment_section(HTTPGET_GUARD_MARKER, Some(RUNTIME_WRAPPERS_MARKER))
 }
 
+// Runtime wrappers and the prelude define their closures with this environment
+// as their upvalue environment. Conflicting standard names stay on the
+// per-script environment, print/warn patch the game environment in place (so
+// getrenv().print == print), and the shared executor table keeps only
+// executor-specific names. Game script threads fall through that table to the
+// untouched game environment instead of seeing executor overrides.
+const ENVIRONMENT_FINALIZE_SOURCE: &str = r#"
+local senv = getfenv(0)
+local genv = getgenv()
+local renv = getrenv()
+assert(type(senv) == "table" and type(genv) == "table" and type(renv) == "table",
+    "environment finalize requires script, executor and game tables")
+local conflicts = {
+    ["_G"] = true, shared = true, coroutine = true, debug = true, error = true,
+    getfenv = true, loadstring = true, require = true, typeof = true, print = true, warn = true,
+}
+local mirror = {}
+for key, value in next, senv do
+    if type(key) == "string" and not conflicts[key] then mirror[key] = value end
+end
+for key, value in next, mirror do rawset(genv, key, value) end
+for _, name in ipairs({"_G", "shared", "coroutine", "debug", "error", "getfenv", "loadstring", "require", "typeof"}) do
+    local value = rawget(genv, name)
+    if value ~= nil then
+        if rawget(senv, name) == nil then rawset(senv, name, value) end
+        rawset(genv, name, nil)
+    end
+end
+-- Console print/warn keep the original Roblox C closures as their public
+-- identity: hook the game functions in place and hand the wrapper a private
+-- original clone so logging never recurses and closure classification stays
+-- standard.
+local console_hook = rawget(genv, "__synx_console_hook_raw")
+local originals = rawget(genv, "__synx_console_originals")
+local rooted_wrappers = rawget(genv, "__synx_console_wrappers")
+if type(rooted_wrappers) ~= "table" then
+    rooted_wrappers = {}
+    rawset(genv, "__synx_console_wrappers", rooted_wrappers)
+end
+for _, name in ipairs({"print", "warn"}) do
+    local wrapper = rawget(senv, name)
+    if wrapper == nil then wrapper = rawget(genv, name) end
+    local target = rawget(renv, name)
+    if type(wrapper) == "function" and type(target) == "function" then
+        assert(type(console_hook) == "function", "console hook backend is unavailable")
+        local old = console_hook(target, wrapper)
+        assert(old ~= nil, "could not install console " .. name .. " hook")
+        if type(originals) == "table" then originals[name] = old end
+        -- The native hook table holds raw closure pointers only; keep the Lua
+        -- replacements alive in a GC-visible table so collection cannot turn
+        -- print/warn into dangling callbacks.
+        rooted_wrappers[name] = wrapper
+    end
+    rawset(genv, name, nil)
+    rawset(senv, name, nil)
+end
+-- Async user callbacks run on Roblox scheduler threads; guard them so uncaught
+-- errors reach the executor console instead of disappearing into the game log.
+local raw_task = task
+if type(raw_task) == "table" and type(raw_task.spawn) == "function" then
+    local function __synx_clean_async_trace(traced, message)
+        if type(traced) ~= "string" or #traced == 0 then return message end
+        local kept = {}
+        local first = true
+        for line in string.gmatch(traced, "[^\r\n]+") do
+            if first then
+                kept[#kept + 1] = line
+                first = false
+            elseif string.sub(line, 1, 5) ~= "synx_"
+                and string.sub(line, 1, 9) ~= "__synx_"
+                and string.sub(line, 1, 7) ~= "elixir_"
+                and not string.find(line, "function __synx_", 1, true)
+                and not string.find(line, "function synx_", 1, true) then
+                kept[#kept + 1] = line
+            end
+        end
+        if #kept == 0 then return message end
+        return table.concat(kept, "\n")
+    end
+    local function __synx_task_error_handler(reason)
+        local message = "unknown error"
+        local ok_text, text = pcall(tostring, reason)
+        if ok_text and type(text) == "string" and #text > 0 then message = text end
+        local trace = message
+        local dbg = debug
+        if type(dbg) == "table" and type(dbg.traceback) == "function" then
+            local ok_trace, traced = pcall(dbg.traceback, message, 2)
+            if ok_trace and type(traced) == "string" and #traced > 0 then
+                trace = __synx_clean_async_trace(traced, message)
+            end
+        end
+        local report = rawget(getgenv(), "__synx_report_script_error_raw")
+        if type(report) == "function" then
+            pcall(report, "runtime", "Synapse X User Script", message, trace)
+        else
+            pcall(warn, "[Synapse X] Runtime Error\n" .. trace)
+        end
+        return trace
+    end
+    local function __synx_task_guard(fn)
+        return function(...)
+            xpcall(fn, __synx_task_error_handler, ...)
+            return nil
+        end
+    end
+    local task_proxy = {}
+    local copied = pcall(function()
+        for key, value in pairs(raw_task) do task_proxy[key] = value end
+    end)
+    if copied then
+        task_proxy.spawn = newcclosure(function(fn, ...)
+            if type(fn) ~= "function" then return raw_task.spawn(fn, ...) end
+            return raw_task.spawn(__synx_task_guard(fn), ...)
+        end, "spawn")
+        task_proxy.defer = newcclosure(function(fn, ...)
+            if type(fn) ~= "function" then return raw_task.defer(fn, ...) end
+            return raw_task.defer(__synx_task_guard(fn), ...)
+        end, "defer")
+        task_proxy.delay = newcclosure(function(duration, fn, ...)
+            if type(fn) ~= "function" then return raw_task.delay(duration, fn, ...) end
+            return raw_task.delay(duration, __synx_task_guard(fn), ...)
+        end, "delay")
+        rawset(senv, "task", task_proxy)
+    end
+end
+"#;
+
+fn environment_finalize_bytecode() -> Result<Vec<u8>, String> {
+    scripts::luau::compile(ENVIRONMENT_FINALIZE_SOURCE)
+}
+
                                                                 
 pub(crate) fn runtime_wrapper_source(name: &str) -> &'static str {
     let (_, source) = ENV_SOURCE.split_once(RUNTIME_WRAPPERS_MARKER)
@@ -204,7 +335,7 @@ pub fn probe_layout() -> String {
         Ok(chunk) => chunk,
         Err(error) => return format!("compile failed: {error}"),
     };
-    guest::exec::probe_load(&bytecode, "elixir_probe")
+    guest::exec::probe_load(&bytecode, "synx_probe")
 }
 
                                                                              
@@ -253,19 +384,19 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
         if stage == 1 {
         guest::env_native::prepare(snapshot.lua_state, snapshot.image_base)?;
         for (index, bytecode) in bootstrap_bytecode()?.iter().enumerate().take(2) {
-            let returned = run_chunk(bytecode, &format!("elixir_bootstrap_{index}"))?;
+            let returned = run_chunk(bytecode, &format!("synx_bootstrap_{index}"))?;
             logging::trace::info(&format!("bootstrap part {index} returned {returned:?}"));
         }
         }
         if stage == 2 {
         for (index, bytecode) in bootstrap_bytecode()?.iter().enumerate().skip(2) {
-            let returned = run_chunk(bytecode, &format!("elixir_bootstrap_{index}"))?;
+            let returned = run_chunk(bytecode, &format!("synx_bootstrap_{index}"))?;
             logging::trace::info(&format!("bootstrap part {index} returned {returned:?}"));
         }
-        run_chunk(hardware_id_bytecode()?, "elixir_hardware_id")?;
+        run_chunk(hardware_id_bytecode()?, "synx_hardware_id")?;
         }
         if stage == 3 {
-        let prelude_result = run_chunk(prelude_bytecode()?, "elixir_environment")?;
+        let prelude_result = run_chunk(prelude_bytecode()?, "synx_environment")?;
         logging::trace::info(&format!("extended environment returned {prelude_result:?}"));
         }
         if stage == 4 {
@@ -276,67 +407,68 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
         native::loadedmodules::register()?;
         native::run_on_thread::register()?;
         native::actor::register()?;
-        run_chunk(runtime_wrapper_bytecode("actor.WRAPPER")?, "elixir_actor_bridge")?;
+        run_chunk(runtime_wrapper_bytecode("actor.WRAPPER")?, "synx_actor_bridge")?;
         native::console::register()?;
-        run_chunk(runtime_wrapper_bytecode("console.WRAPPER")?, "elixir_console_wrappers")?;
+        run_chunk(runtime_wrapper_bytecode("console.WRAPPER")?, "synx_console_wrappers")?;
         native::misc::register()?;
-        run_chunk(runtime_wrapper_bytecode("misc.WRAPPER")?, "elixir_misc_wrappers")?;
+        run_chunk(runtime_wrapper_bytecode("misc.WRAPPER")?, "synx_misc_wrappers")?;
         native::fpscap::register()?;
-        run_chunk(runtime_wrapper_bytecode("fpscap.WRAPPER")?, "elixir_fpscap_wrappers")?;
+        run_chunk(runtime_wrapper_bytecode("fpscap.WRAPPER")?, "synx_fpscap_wrappers")?;
         }
         if stage == 5 {
+        native::newcclosure::register()?;
+        native::metamethod_guard::register()?;
         native::fflag::register()?;
         native::fflag::apply_performance_defaults();
-        run_chunk(runtime_wrapper_bytecode("fflag.WRAPPER")?, "elixir_fflag_wrappers")?;
+        run_chunk(runtime_wrapper_bytecode("fflag.WRAPPER")?, "synx_fflag_wrappers")?;
         native::network_owner::register()?;
         native::function_hash::register()?;
-        run_chunk(runtime_wrapper_bytecode("function_hash.WRAPPER")?, "elixir_function_hash_wrappers")?;
+        run_chunk(runtime_wrapper_bytecode("function_hash.WRAPPER")?, "synx_function_hash_wrappers")?;
         native::asset::register()?;
         native::cache::register()?;
         native::callback::register()?;
-        run_chunk(runtime_wrapper_bytecode("callback.WRAPPER")?, "elixir_callback_wrapper")?;
+        run_chunk(runtime_wrapper_bytecode("callback.WRAPPER")?, "synx_callback_wrapper")?;
         native::signal::register()?;
-        run_chunk(runtime_wrapper_bytecode("signal.WRAPPER")?, "elixir_signal_wrappers")?;
         }
         if stage == 6 {
         native::click::register()?;
-        run_chunk(runtime_wrapper_bytecode("click.WRAPPER")?, "elixir_click_wrappers")?;
+        run_chunk(runtime_wrapper_bytecode("click.WRAPPER")?, "synx_click_wrappers")?;
         native::interaction::register()?;
-        run_chunk(runtime_wrapper_bytecode("interaction.WRAPPER")?, "elixir_interaction_wrappers")?;
+        run_chunk(runtime_wrapper_bytecode("interaction.WRAPPER")?, "synx_interaction_wrappers")?;
         native::replication::register()?;
-        run_chunk(runtime_wrapper_bytecode("replication.WRAPPER")?, "elixir_replication_wrapper")?;
+        run_chunk(runtime_wrapper_bytecode("replication.WRAPPER")?, "synx_replication_wrapper")?;
         native::hui::register()?;
         native::reflection::register()?;
         native::hidden::register()?;
-        run_chunk(runtime_wrapper_bytecode("hidden.WRAPPER")?, "elixir_hidden_wrappers")?;
+        run_chunk(runtime_wrapper_bytecode("hidden.WRAPPER")?, "synx_hidden_wrappers")?;
         }
         if stage == 7 {
         native::script_bytecode::register()?;
-        run_chunk(runtime_wrapper_bytecode("script_bytecode.WRAPPER")?, "elixir_script_bytecode_wrapper")?;
+        run_chunk(runtime_wrapper_bytecode("script_bytecode.WRAPPER")?, "synx_script_bytecode_wrapper")?;
         native::teleport::register()?;
-        run_chunk(runtime_wrapper_bytecode("teleport.WRAPPER")?, "elixir_teleport_wrapper")?;
-        run_chunk(runtime_wrapper_bytecode("fs.LISTFILES_WRAPPER")?, "elixir_file_wrappers")?;
-        run_chunk(runtime_wrapper_bytecode("fs.LOADSTRING_WRAPPER")?, "elixir_loadstring_wrapper")?;
+        run_chunk(runtime_wrapper_bytecode("teleport.WRAPPER")?, "synx_teleport_wrapper")?;
+        run_chunk(runtime_wrapper_bytecode("fs.LISTFILES_WRAPPER")?, "synx_file_wrappers")?;
+        run_chunk(runtime_wrapper_bytecode("fs.LOADSTRING_WRAPPER")?, "synx_loadstring_wrapper")?;
         logging::trace::info("filesystem native functions installed");
         native::crypto::register()?;
-        run_chunk(runtime_wrapper_bytecode("crypto.WRAPPER")?, "elixir_crypto_wrappers")?;
+        run_chunk(runtime_wrapper_bytecode("crypto.WRAPPER")?, "synx_crypto_wrappers")?;
         logging::trace::info("cryptographic native functions installed");
         }
         if stage == 8 {
     native::http::register()?;
-    run_chunk(runtime_wrapper_bytecode("http.WRAPPER")?, "elixir_http_wrappers")?;
+    run_chunk(runtime_wrapper_bytecode("http.WRAPPER")?, "synx_http_wrappers")?;
     logging::trace::info("HTTP native function installed");
     native::websocket::register()?;
-    run_chunk(runtime_wrapper_bytecode("websocket.WRAPPER")?, "elixir_websocket_wrappers")?;
+    run_chunk(runtime_wrapper_bytecode("websocket.WRAPPER")?, "synx_websocket_wrappers")?;
     logging::trace::info("WebSocket native functions installed");
         }
         if stage == 9 {
     native::regex::register()?;
-    run_chunk(runtime_wrapper_bytecode("regex.WRAPPER")?, "elixir_regex_wrappers")?;
+    run_chunk(runtime_wrapper_bytecode("regex.WRAPPER")?, "synx_regex_wrappers")?;
         }
         if stage == 10 {
     native::decompiler::register()?;
-    run_chunk(post_http_bytecode()?, "elixir_decompiler_wrappers")?;
+    run_chunk(post_http_bytecode()?, "synx_decompiler_wrappers")?;
     logging::trace::info("Synapse v2.7 decompiler installed");
         }
         if stage == 11 {
@@ -345,21 +477,21 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
     native::metatable::register()?;
     native::namecall::register()?;
     native::identity::register()?;
-    run_chunk(runtime_wrapper_bytecode("identity.WRAPPER")?, "elixir_identity_wrappers")?;
-    native::newcclosure::register()?;
+    run_chunk(runtime_wrapper_bytecode("identity.WRAPPER")?, "synx_identity_wrappers")?;
     native::hook::register()?;
-    run_chunk(runtime_wrapper_bytecode("hook.WRAPPER")?, "elixir_hook_wrappers")?;
-    run_chunk(runtime_wrapper_bytecode("metamethod.WRAPPER")?, "elixir_metamethod_wrappers")?;
+    run_chunk(runtime_wrapper_bytecode("hook.WRAPPER")?, "synx_hook_wrappers")?;
+    run_chunk(runtime_wrapper_bytecode("metamethod.WRAPPER")?, "synx_metamethod_wrappers")?;
+    run_chunk(runtime_wrapper_bytecode("signal.WRAPPER")?, "synx_signal_wrappers")?;
         }
         if stage == 12 {
-    run_chunk(httpget_guard_bytecode()?, "elixir_httpget_namecall")?;
+    run_chunk(httpget_guard_bytecode()?, "synx_httpget_namecall")?;
     native::origin::register()?;
     native::window::register()?;
     native::proto_hook::register()?;
     native::debug::register()?;
     native::gc::register()?;
     native::drawing::register()?;
-    run_chunk(runtime_wrapper_bytecode("drawing.WRAPPER")?, "elixir_drawing_wrapper")?;
+    run_chunk(runtime_wrapper_bytecode("drawing.WRAPPER")?, "synx_drawing_wrapper")?;
         }
         if stage == 13 {
     renderer::drawing_library::preflight(generation)?;
@@ -368,13 +500,20 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
     renderer::drawing_library::install_after_preflight(generation)?;
         }
         if stage == 15 {
-    run_chunk(runtime_wrapper_bytecode("debug.WRAPPER")?, "elixir_debug_wrappers")?;
-    run_chunk(runtime_wrapper_bytecode("proto_hook.WRAPPER")?, "elixir_proto_hook_wrappers")?;
-    run_chunk(runtime_wrapper_bytecode("extensions.WRAPPER")?, "elixir_extension_wrappers")?;
+    run_chunk(runtime_wrapper_bytecode("debug.WRAPPER")?, "synx_debug_wrappers")?;
+    run_chunk(runtime_wrapper_bytecode("proto_hook.WRAPPER")?, "synx_proto_hook_wrappers")?;
+    run_chunk(runtime_wrapper_bytecode("extensions.WRAPPER")?, "synx_extension_wrappers")?;
     logging::trace::info("metatable functions installed");
     if let Err(reason) = native::deferred::install() {
         logging::trace::warn(&format!("executor signal callback scopes unavailable: {reason}"));
     }
+    let finalize = environment_finalize_bytecode()?;
+    run_chunk(&finalize, "synx_environment_finalize")?;
+    crate::communication::error::clear();
+    crate::communication::console_log::record(
+        crate::communication::console_log::OutputLevel::Info,
+        crate::communication::console_log::SESSION_RESET_TEXT,
+    );
         }
         Ok(())
     })();

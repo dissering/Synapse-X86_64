@@ -7,7 +7,7 @@ local pack = table.pack
 local env = { syn = {} }
 function getgenv() return env end
 local native_random_counter = 0
-function __elixir_random_bytes(size)
+function __synx_random_bytes(size)
     assert(type(size) == "number" and size >= 0)
     local out = {}
     for i = 1, size do
@@ -32,13 +32,13 @@ end
 local digest_sizes = { md5 = 16, sha1 = 20, sha224 = 28, sha256 = 32, sha384 = 48, sha512 = 64,
     ["sha3-224"] = 28, ["sha3-256"] = 32, ["sha3-384"] = 48, ["sha3-512"] = 64,
     blake2b = 64, blake2s = 32 }
-function __elixir_hash(data, algorithm)
+function __synx_hash(data, algorithm)
     if type(data) ~= "string" or type(algorithm) ~= "string" then return nil, "bad hash args" end
     local size = digest_sizes[algorithm]
     if not size then return nil, "unsupported hash" end
     return to_hex(bytes_for_key(algorithm .. "\0" .. data, 7, size))
 end
-function __elixir_blake2b_raw(data, key, outlen)
+function __synx_blake2b_raw(data, key, outlen)
     if type(data) ~= "string" or type(key) ~= "string" or type(outlen) ~= "number" then return nil, "bad blake args" end
     return bytes_for_key("b2b\0" .. data .. "\0" .. key, 17, outlen)
 end
@@ -51,40 +51,40 @@ local function xor_stream(data, key, iv)
     end
     return table.concat(out)
 end
-function __elixir_aes_ctr(data, key, iv) return xor_stream(data, key, iv) end
-function __elixir_aes_encrypt(data, key, iv) return "\1" .. xor_stream(data, key .. "e", iv) end
-function __elixir_aes_decrypt(data, key, iv)
+function __synx_aes_ctr(data, key, iv) return xor_stream(data, key, iv) end
+function __synx_aes_encrypt(data, key, iv) return "\1" .. xor_stream(data, key .. "e", iv) end
+function __synx_aes_decrypt(data, key, iv)
     if string.sub(data, 1, 1) ~= "\1" then return nil, "bad cbc" end
     return xor_stream(string.sub(data, 2), key .. "e", iv)
 end
-function __elixir_crypto_pbkdf2_raw(password, salt, iterations, length)
+function __synx_crypto_pbkdf2_raw(password, salt, iterations, length)
     if type(password) ~= "string" or type(salt) ~= "string" then return nil, "bad pbkdf args" end
     return bytes_for_key("pbkdf\0" .. password .. "\0" .. salt .. "\0" .. tostring(iterations), 23, length)
 end
 local rsa_counter = 0
-function __elixir_crypto_seal_keygen_raw()
+function __synx_crypto_seal_keygen_raw()
     rsa_counter += 1
     return "PUB" .. tostring(rsa_counter), "SEC" .. tostring(rsa_counter)
 end
-function __elixir_crypto_seal_encrypt_raw(public_blob, data)
+function __synx_crypto_seal_encrypt_raw(public_blob, data)
     if type(public_blob) ~= "string" or type(data) ~= "string" or string.sub(public_blob, 1, 3) ~= "PUB" then return nil, "bad public key" end
     return "E|" .. public_blob .. "|" .. data
 end
-function __elixir_crypto_seal_decrypt_raw(secret_blob, encrypted)
+function __synx_crypto_seal_decrypt_raw(secret_blob, encrypted)
     if type(secret_blob) ~= "string" or type(encrypted) ~= "string" or string.sub(secret_blob, 1, 3) ~= "SEC" then return nil, "bad secret key" end
     local pub, data = string.match(encrypted, "^E|([^|]+)|(.*)$")
     if not pub or string.sub(pub, 4) ~= string.sub(secret_blob, 4) then return nil, "key mismatch" end
     return data
 end
-function __elixir_crypto_sign_keygen_raw()
+function __synx_crypto_sign_keygen_raw()
     rsa_counter += 1
     return "SPUB" .. tostring(rsa_counter), "SSEC" .. tostring(rsa_counter)
 end
-function __elixir_crypto_sign_create_raw(data, secret_blob)
+function __synx_crypto_sign_create_raw(data, secret_blob)
     if type(data) ~= "string" or type(secret_blob) ~= "string" or string.sub(secret_blob, 1, 4) ~= "SSEC" then return nil, "bad signing key" end
     return "SIG|" .. string.sub(secret_blob, 5) .. "|" .. data
 end
-function __elixir_crypto_sign_verify_raw(data, signature, public_blob)
+function __synx_crypto_sign_verify_raw(data, signature, public_blob)
     if type(data) ~= "string" or type(signature) ~= "string" or type(public_blob) ~= "string" then return false end
     if string.sub(public_blob, 1, 4) ~= "SPUB" then return false end
     return signature == "SIG|" .. string.sub(public_blob, 5) .. "|" .. data
@@ -136,7 +136,7 @@ crypt = { base64encode = base64encode, base64decode = base64decode, base64 = { e
 
 local syn_crypt = rawget(env, "syn").crypt
 check("syn.crypt alias", syn_crypt == rawget(env, "syn").crypto and type(syn_crypt) == "table")
-check("v3 table", syn_crypt == rawget(env, "__elixir_v3_crypt"))
+check("v3 table", syn_crypt == rawget(env, "__synx_v3_crypt"))
 check("legacy global preserved", type(crypt.encrypt) == "function" and crypt ~= syn_crypt)
 -- base namespaces
 check("base64 namespace", syn_crypt.base64.decode(syn_crypt.base64.encode("hello\0bin")) == "hello\0bin")

@@ -33,6 +33,10 @@ static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static ROOTS_TABLE: AtomicUsize = AtomicUsize::new(0);
 static ROOT_INDEX: AtomicU64 = AtomicU64::new(0);
 static HOOKS: Mutex<Option<HashMap<usize, HookRecord>>> = Mutex::new(None);
+// Permanent console hooks rewrite game print/warn closures in place. They are
+// kept apart from the public hook layers so isfunctionhooked/restorefunction
+// keep treating those functions as ordinary standard closures.
+static CONSOLE_HOOKS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind { Lua, C }
@@ -284,10 +288,68 @@ fn find_hooked(lua_state: usize, kind: Kind) -> Option<HookRecord> {
     None
 }
 
+fn find_console_hooked(lua_state: usize) -> Option<usize> {
+    let ci = read_ptr(lua_state + LS_CALL_INFO)?;
+    let base_ci = read_ptr(lua_state + LS_BASE_CI)?;
+    if !plausible_ptr(ci) || !plausible_ptr(base_ci) || ci < base_ci { return None; }
+    let distance = ci - base_ci;
+    if distance % CALL_INFO_STRIDE != 0 || distance / CALL_INFO_STRIDE > 528 { return None; }
+    let guard = CONSOLE_HOOKS.lock().unwrap_or_else(|poison| poison.into_inner());
+    let entries = guard.as_ref()?;
+    if entries.is_empty() { return None; }
+    let mut frame = ci;
+    loop {
+        if let Some(closure) = frame_function_closure(lua_state, frame) {
+            if let Some(&replacement) = entries.get(&closure) { return Some(replacement); }
+        }
+        if frame <= base_ci { break; }
+        match frame.checked_sub(CALL_INFO_STRIDE) {
+            Some(previous) => frame = previous,
+            None => break,
+        }
+    }
+    None
+}
+
+pub(crate) fn is_console_hooked(closure: usize) -> bool {
+    CONSOLE_HOOKS.lock().unwrap_or_else(|poison| poison.into_inner())
+        .as_ref().is_some_and(|entries| entries.contains_key(&closure))
+}
+
 unsafe extern "sysv64" fn bridge_inner(lua_state: usize) -> usize {
     let _fs = FsRestore::new();
-    let Some(record) = find_hooked(lua_state, Kind::C) else { return 0; };
-    crate::native::newcclosure::invoke_closure(lua_state, record.replacement)
+    if let Some(record) = find_hooked(lua_state, Kind::C) {
+        return crate::native::newcclosure::invoke_closure(lua_state, record.replacement);
+    }
+    if let Some(replacement) = find_console_hooked(lua_state) {
+        return crate::native::newcclosure::invoke_closure(lua_state, replacement);
+    }
+    0
+}
+
+unsafe extern "sysv64" fn install_console_hook(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let (Some(target), Some(replacement)) = (closure_at(lua_state, 1), closure_at(lua_state, 2))
+        else { return 0; };
+    if target.kind != Kind::C || target.ptr == replacement.ptr { return 0; }
+    let continuation = crate::native::newcclosure::yieldable_continuation();
+    if continuation == 0 { return 0; }
+    let Some(old_top) = read_ptr(lua_state + LS_TOP) else { return 0; };
+    if push_clone(lua_state, target).is_none() { return 0; }
+    {
+        let mut guard = CONSOLE_HOOKS.lock().unwrap_or_else(|poison| poison.into_inner());
+        guard.get_or_insert_with(HashMap::new).insert(target.ptr, replacement.ptr);
+    }
+    let installed = write_ptr(target.ptr + C_CALLBACK,
+            synapse_hook_bridge_forward as *const () as usize)
+        && write_ptr(target.ptr + C_CONTINUATION, continuation);
+    if !installed {
+        CONSOLE_HOOKS.lock().unwrap_or_else(|poison| poison.into_inner())
+            .as_mut().map(|entries| entries.remove(&target.ptr));
+        restore_top(lua_state, old_top.saturating_sub(read_ptr(lua_state + LS_STACK).unwrap_or(0)));
+        return 0;
+    }
+    1
 }
 
 unsafe extern "sysv64" fn dispatch_inner(lua_state: usize) -> usize {
@@ -454,7 +516,7 @@ pub fn register() -> Result<(), String> {
         let slot = top.checked_sub(TVALUE_STRIDE)?;
         if read_u32(slot + 12) != Some(TAG_TABLE) { return None; }
         let table = read_ptr(slot).filter(|&p| plausible_ptr(p))?;
-        set_field(snapshot.lua_state, LUA_GLOBALSINDEX, c"__elixir_hook_roots".as_ptr());
+        set_field(snapshot.lua_state, LUA_GLOBALSINDEX, c"__synx_hook_roots".as_ptr());
         Some(table)
     }).ok_or("could not create hook root table")?;
     let _ = write_ptr(snapshot.lua_state + LS_TOP, top_before);
@@ -462,14 +524,16 @@ pub fn register() -> Result<(), String> {
     ROOTS_TABLE.store(roots, Ordering::Release);
     ROOT_INDEX.store(0, Ordering::Release);
     *HOOKS.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(HashMap::new());
+    *CONSOLE_HOOKS.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(HashMap::new());
     let continuation = crate::native::newcclosure::yieldable_continuation();
     if continuation == 0 { return Err("yieldable continuation is unavailable for hooks".into()); }
     guest::exec::with_guest_fs(|| unsafe {
         for (name, callback, cont) in [
             (c"clonefunction", clonefunction as unsafe extern "sysv64" fn(usize) -> i32, 0usize),
-            (c"__elixir_hookfunction_raw", hookfunction_raw as unsafe extern "sysv64" fn(usize) -> i32, 0usize),
-            (c"__elixir_restorefunction_raw", restorefunction_raw as unsafe extern "sysv64" fn(usize) -> i32, 0usize),
-            (c"__elixir_lua_dispatch", synapse_hook_dispatch_forward, continuation),
+            (c"__synx_hookfunction_raw", hookfunction_raw as unsafe extern "sysv64" fn(usize) -> i32, 0usize),
+            (c"__synx_restorefunction_raw", restorefunction_raw as unsafe extern "sysv64" fn(usize) -> i32, 0usize),
+            (c"__synx_console_hook_raw", install_console_hook as unsafe extern "sysv64" fn(usize) -> i32, 0usize),
+            (c"__synx_lua_dispatch", synapse_hook_dispatch_forward, continuation),
             (c"isfunctionhooked", isfunctionhooked as unsafe extern "sysv64" fn(usize) -> i32, 0usize),
         ] {
             push(snapshot.lua_state, callback, name.as_ptr(), 0, cont);
