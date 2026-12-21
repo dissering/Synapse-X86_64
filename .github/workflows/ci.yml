@@ -27,7 +27,21 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        shell: pwsh
+        run: |
+          $workspace = "$env:GITHUB_WORKSPACE"
+          $url = "https://github.com/$env:GITHUB_REPOSITORY.git"
+          git clone --depth 1 --no-checkout $url $workspace
+          if ($LASTEXITCODE -ne 0) { throw 'Repository clone failed.' }
+          Set-Location $workspace
+          $ref = $env:GITHUB_REF
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            $ref = "refs/pull/${{ github.event.pull_request.number }}/merge"
+          }
+          git fetch --depth 1 origin $ref
+          if ($LASTEXITCODE -ne 0) { throw 'Repository fetch failed.' }
+          git checkout --detach FETCH_HEAD
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -74,7 +88,21 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        shell: pwsh
+        run: |
+          $workspace = "$env:GITHUB_WORKSPACE"
+          $url = "https://github.com/$env:GITHUB_REPOSITORY.git"
+          git clone --depth 1 --no-checkout $url $workspace
+          if ($LASTEXITCODE -ne 0) { throw 'Repository clone failed.' }
+          Set-Location $workspace
+          $ref = $env:GITHUB_REF
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            $ref = "refs/pull/${{ github.event.pull_request.number }}/merge"
+          }
+          git fetch --depth 1 origin $ref
+          if ($LASTEXITCODE -ne 0) { throw 'Repository fetch failed.' }
+          git checkout --detach FETCH_HEAD
 
       - uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -131,7 +159,21 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        shell: pwsh
+        run: |
+          $workspace = "$env:GITHUB_WORKSPACE"
+          $url = "https://github.com/$env:GITHUB_REPOSITORY.git"
+          git clone --depth 1 --no-checkout $url $workspace
+          if ($LASTEXITCODE -ne 0) { throw 'Repository clone failed.' }
+          Set-Location $workspace
+          $ref = $env:GITHUB_REF
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            $ref = "refs/pull/${{ github.event.pull_request.number }}/merge"
+          }
+          git fetch --depth 1 origin $ref
+          if ($LASTEXITCODE -ne 0) { throw 'Repository fetch failed.' }
+          git checkout --detach FETCH_HEAD
 
       - uses: actions/setup-dotnet@v4
         with:
