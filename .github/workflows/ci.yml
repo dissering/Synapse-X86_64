@@ -4,62 +4,41 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.gitignore'
+      - 'LICENSE*'
+      - 'NOTICE.txt'
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: write
 
+# A newer push to the same ref cancels the older run; tags keep their own group
+# so a release build is never cancelled by a main-branch push.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build-test:
+  rust:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
-      - name: Checkout
-        shell: pwsh
-        run: |
-          $workspace = "$env:GITHUB_WORKSPACE"
-          $url = "https://github.com/$env:GITHUB_REPOSITORY.git"
-          git clone --depth 1 --no-checkout $url $workspace
-          if ($LASTEXITCODE -ne 0) { throw 'Repository clone failed.' }
-          Set-Location $workspace
-          $ref = $env:GITHUB_REF
-          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
-            $ref = "refs/pull/${{ github.event.pull_request.number }}/merge"
-          }
-          git fetch --depth 1 origin $ref
-          if ($LASTEXITCODE -ne 0) { throw 'Repository fetch failed.' }
-          git checkout --detach FETCH_HEAD
+      - uses: actions/checkout@v4
 
-      - name: Set up .NET 6
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '6.0.x'
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
 
-      - name: Set up MSVC
-        uses: ilammy/msvc-dev-cmd@v1
+      # Caches the cargo registry and rust/target; the release+LTO build is the
+      # dominant cost of this job and is fully reused when Cargo.lock is stable.
+      - uses: Swatinem/rust-cache@v2
         with:
-          arch: x64
-
-      - name: Build pinned Luau 0.750
-        shell: pwsh
-        run: .\tools\build-luau-0750.ps1
-
-      - name: Run offline harness tests and completion sync
-        shell: pwsh
-        run: .\tests\run-offline-tests.ps1
-
-      - name: Run strict Luau checks
-        shell: pwsh
-        run: .\tests\check-luau-strict.ps1
-
-      - name: Run theme merge test
-        shell: pwsh
-        run: .\tests\check-theme-merge.ps1
+          workspaces: rust
+          cache-on-failure: true
 
       - name: Run Rust crypto tests
         shell: pwsh
@@ -85,6 +64,92 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Executor DLL build failed.' }
           Pop-Location
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: executor-dll
+          path: rust/target/release/synapse_x_executor.dll
+          if-no-files-found: error
+
+  cpp:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '6.0.x'
+
+      # The Luau source download and Release build are reused until the pinned
+      # build script changes.
+      - name: Cache pinned Luau 0.750
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build/luau-0.750-src
+            .build/luau-0.750-build
+          key: ${{ runner.os }}-luau-0750-${{ hashFiles('tools/build-luau-0750.ps1') }}
+          restore-keys: |
+            ${{ runner.os }}-luau-0750-
+
+      - name: Cache luau-lsp
+        uses: actions/cache@v4
+        with:
+          path: .build/tools/luau-lsp
+          key: ${{ runner.os }}-luau-lsp-1.71.0
+
+      - name: Cache offline harness build
+        uses: actions/cache@v4
+        with:
+          path: .build/offline-tests-build
+          key: ${{ runner.os }}-offline-${{ hashFiles('tests/**', 'rust/env/init.lua', 'tools/build-luau-0750.ps1') }}
+          restore-keys: |
+            ${{ runner.os }}-offline-
+
+      - name: Build pinned Luau 0.750
+        shell: pwsh
+        run: .\tools\build-luau-0750.ps1
+
+      - name: Run offline harness tests and completion sync
+        shell: pwsh
+        run: .\tests\run-offline-tests.ps1
+
+      - name: Run strict Luau checks
+        shell: pwsh
+        run: .\tests\check-luau-strict.ps1
+
+      - name: Run theme merge test
+        shell: pwsh
+        run: .\tests\check-theme-merge.ps1
+
+  ui:
+    needs: rust
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '6.0.x'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: executor-dll
+          path: rust/target/release
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('ui/**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
       - name: Build single-file release
         shell: pwsh
         run: .\build-ui.ps1 -SkipNativeBuild -RuntimeDll .\rust\target\release\synapse_x_executor.dll
@@ -102,19 +167,36 @@ jobs:
           Write-Output "bytes=$($exe.Length)"
           Write-Output "sha256=$hash"
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synapse-x-exe
+          path: release/Synapse X.exe
+          if-no-files-found: error
+
+  publish:
+    needs: ui
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: synapse-x-exe
+          path: release
+
       - name: Publish GitHub release
-        if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "${{ github.ref_name }}"
+          $repository = $env:GITHUB_REPOSITORY
           $asset = "release/Synapse X.exe"
           $exe = Get-Item -LiteralPath $asset
           $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
-          gh release view $tag --json tagName *> $null
+          gh release view $tag -R $repository --json tagName *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $asset --clobber
+            gh release upload $tag $asset -R $repository --clobber
             if ($LASTEXITCODE -ne 0) { throw 'Release asset upload failed.' }
           } else {
             $notes = @"
@@ -124,6 +206,6 @@ jobs:
           - SHA-256: $hash
           - Size: $($exe.Length) bytes
           "@
-            gh release create $tag $asset --title "Synapse X $tag" --notes $notes
+            gh release create $tag $asset -R $repository --title "Synapse X $tag" --notes $notes
             if ($LASTEXITCODE -ne 0) { throw 'Release creation failed.' }
           }
