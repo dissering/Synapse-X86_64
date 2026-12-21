@@ -226,7 +226,7 @@
             this.McpEnabled.Name = "McpEnabled";
             this.McpEnabled.Size = new System.Drawing.Size(265, 23);
             this.McpEnabled.TabIndex = 4;
-            this.McpEnabled.Text = "                                         Enable Synapse MCP";
+            this.McpEnabled.Text = "                                   Enable Synapse MCP";
             this.McpEnabled.UseVisualStyleBackColor = true;
             this.McpEnabled.CheckedChanged += new System.EventHandler(this.McpEnabled_CheckedChanged);
                

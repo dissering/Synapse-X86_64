@@ -5,7 +5,10 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Linq;
+using System.IO;
+using System.Net.Http;
 using System.Media;
+using Newtonsoft.Json.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -35,7 +38,11 @@ namespace Synapse_X
             string ranString = GenerateRandomString(12);
             this.Text = ranString;
             this.ShowInTaskbar = true;
-            this.TopMost = true;
+            this.TopMost = GlobalVariables.TopMostGlobal;
+            GlobalVariables.RegisterOnTopMostGlobalChanged(value =>
+            {
+                if (!IsDisposed) TopMost = value;
+            });
 
             this.Opacity = 0;                            
 
@@ -312,7 +319,54 @@ namespace Synapse_X
             panel.Controls.Add(pidLabel);
             panel.Controls.Add(enabledCheck);
 
+            LoadPlayerIdentity(pid, label2, pidLabel, pictureBox1);
+
             return panel;
+        }
+
+        // Asks the executor for the attached player's name and id, then shows
+        // the username with the Roblox headshot instead of the generic label.
+        private async void LoadPlayerIdentity(string pid, Label nameLabel, Label pidLabel, PictureBox picture)
+        {
+            try
+            {
+                if (!int.TryParse(pid, out int processId)) return;
+                string reply = await SynapseX.Instance.Backend.QuerySourceAsync(processId,
+                    "local p = game:GetService(\"Players\").LocalPlayer\n" +
+                    "return tostring(p.Name) .. \"|\" .. tostring(p.UserId)").ConfigureAwait(true);
+                string[] parts = (reply ?? "").Trim().Trim('"').Split('|');
+                if (parts.Length < 2 || string.IsNullOrWhiteSpace(parts[0])) return;
+                string username = parts[0];
+                if (!long.TryParse(parts[1], out long userId)) return;
+                if (nameLabel.IsDisposed) return;
+                nameLabel.Text = username;
+                if (pidLabel != null && !pidLabel.IsDisposed) pidLabel.Visible = false;
+
+                string imageUrl = await FetchHeadshotUrlAsync(userId).ConfigureAwait(true);
+                if (string.IsNullOrEmpty(imageUrl) || picture.IsDisposed) return;
+                using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+                byte[] bytes = await client.GetByteArrayAsync(imageUrl).ConfigureAwait(true);
+                using var stream = new MemoryStream(bytes);
+                using var source = new Bitmap(stream);
+                if (picture.IsDisposed) return;
+                Image previous = picture.Image;
+                picture.Image = new Bitmap(source);
+                previous?.Dispose();
+            }
+            catch (Exception)
+            {
+                // Identity display is best effort; the panel keeps its defaults.
+            }
+        }
+
+        private static async Task<string> FetchHeadshotUrlAsync(long userId)
+        {
+            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("SynapseX/1.0");
+            string json = await client.GetStringAsync(
+                "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=" + userId +
+                "&size=150x150&format=Png&isCircular=false").ConfigureAwait(true);
+            return (string)JObject.Parse(json)["data"]?.FirstOrDefault()?["imageUrl"];
         }
 
         private void KillProcess(string pid, DateTime? expectedStart)

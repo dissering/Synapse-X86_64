@@ -25,7 +25,11 @@ namespace Synapse_X
             string ranString = GenerateRandomString(12);
             this.Text = ranString;
             this.ShowInTaskbar = true;
-            this.TopMost = true;
+            this.TopMost = GlobalVariables.TopMostGlobal;
+            GlobalVariables.RegisterOnTopMostGlobalChanged(value =>
+            {
+                if (!IsDisposed) TopMost = value;
+            });
             SystemSounds.Asterisk.Play();
             this.Opacity = 0;                            
 

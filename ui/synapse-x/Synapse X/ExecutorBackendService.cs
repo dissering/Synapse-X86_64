@@ -815,6 +815,49 @@ namespace Synapse_X
             }
         }
 
+        // Runs source synchronously on the executor VM and returns the chunk's
+        // return value. Used for quick identity queries from the UI.
+        public async Task<string> QuerySourceAsync(int pid, string source,
+            CancellationToken cancellationToken = default)
+        {
+            if (!IsProcessAlive(pid)) return "";
+            string tag = preparedRuntimes.TryGetValue(pid, out var prepared)
+                ? prepared.Tag
+                : (attachedPipeTags.TryGetValue(pid, out var attached) ? attached : pipeTag);
+            var gate = executionLocks.GetOrAdd(pid, _ => new SemaphoreSlim(1, 1));
+            bool acquired = false;
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(TimeSpan.FromSeconds(5));
+                acquired = await gate.WaitAsync(TimeSpan.FromMilliseconds(500), timeout.Token).ConfigureAwait(false);
+                if (!acquired) return "";
+                using var pipe = await OpenPipeAsync(pid, tag, 500, timeout.Token).ConfigureAwait(false);
+                byte[] payload = StrictUtf8.GetBytes(source);
+                var request = new byte[5 + payload.Length];
+                request[0] = (byte)'X';
+                BinaryPrimitives.WriteUInt32LittleEndian(request.AsSpan(1), (uint)payload.Length);
+                Buffer.BlockCopy(payload, 0, request, 5, payload.Length);
+                await pipe.WriteAsync(request, timeout.Token).ConfigureAwait(false);
+                await pipe.FlushAsync(timeout.Token).ConfigureAwait(false);
+                var status = new byte[1];
+                await ReadExactlyAsync(pipe, status, timeout.Token).ConfigureAwait(false);
+                string reply = await ReadBlobAsync(pipe, timeout.Token).ConfigureAwait(false);
+                return status[0] == (byte)'1' ? reply : "";
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (Exception ex) when (IsTransientPipeException(ex) ||
+                                       ex is OperationCanceledException ||
+                                       ex is System.ComponentModel.Win32Exception)
+            {
+                return "";
+            }
+            finally
+            {
+                if (acquired) gate.Release();
+            }
+        }
+
         public void StartAutoInject()
         {
             lock (autoLock)

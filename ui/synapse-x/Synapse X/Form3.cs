@@ -40,6 +40,11 @@ namespace Synapse_X
         {
             InitializeComponent();
             ThemeManager.Instance.ApplyTheme(this);
+            TopMost = GlobalVariables.TopMostGlobal;
+            GlobalVariables.RegisterOnTopMostGlobalChanged(value =>
+            {
+                if (!IsDisposed) TopMost = value;
+            });
             synlabel.Text = $"{GlobalVariables.ExploitName} - Script Hub";
             string ranString = GenerateRandomString(12);
             this.Text = ranString;
