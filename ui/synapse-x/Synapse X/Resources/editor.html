@@ -68,9 +68,59 @@
   <script>
     ace.require("ace/ext/language_tools");
       var editor = ace.edit("editor");
-      ace.config.set('basePath', 'https://cdnjs.cloudflare.com/ajax/libs/ace/1.4.13/')
-    editor.setTheme("ace/theme/tomorrow_night_eighties");
+      // The editor ships its Ace, Lua mode and language tools locally; the
+      // theme is defined inline so startup never waits on the CDN.
+      ace.define("ace/theme/synapse", ["require", "exports", "module", "ace/lib/dom"], function(require, exports, module) {
+        exports.isDark = true;
+        exports.cssClass = "ace-synapse";
+        exports.cssText = [
+          ".ace-synapse .ace_gutter { background: #252526; color: #858585; }",
+          ".ace-synapse { background-color: #2d2d2d; color: #cccccc; }",
+          ".ace-synapse .ace_print-margin { width: 1px; background: #444444; }",
+          ".ace-synapse .ace_cursor { color: #cccccc; }",
+          ".ace-synapse .ace_marker-layer .ace_selection { background: #515151; }",
+          ".ace-synapse.ace_multiselect .ace_selection.ace_start { box-shadow: 0 0 3px 0 #2d2d2d; }",
+          ".ace-synapse .ace_marker-layer .ace_step { background: #6c6c00; }",
+          ".ace-synapse .ace_marker-layer .ace_bracket { margin: -1px 0 0 -1px; border: 1px solid #777777; }",
+          ".ace-synapse .ace_marker-layer .ace_active-line { background: #393939; }",
+          ".ace-synapse .ace_gutter-active-line { background-color: #393939; }",
+          ".ace-synapse .ace_marker-layer .ace_selected-word { border: 1px solid #515151; }",
+          ".ace-synapse .ace_invisible { color: #444444; }",
+          ".ace-synapse .ace_keyword, .ace-synapse .ace_meta, .ace-synapse .ace_storage { color: #cc99cc; }",
+          ".ace-synapse .ace_constant, .ace-synapse .ace_constant.ace_character, .ace-synapse .ace_constant.ace_other { color: #f2777a; }",
+          ".ace-synapse .ace_constant.ace_language { color: #f99157; }",
+          ".ace-synapse .ace_constant.ace_numeric { color: #f99157; }",
+          ".ace-synapse .ace_entity.ace_name.ace_function, .ace-synapse .ace_support.ace_function { color: #6699cc; }",
+          ".ace-synapse .ace_support.ace_constant, .ace-synapse .ace_support.ace_class, .ace-synapse .ace_support.ace_type { color: #ffcc66; }",
+          ".ace-synapse .ace_string { color: #99cc99; }",
+          ".ace-synapse .ace_comment { color: #999999; font-style: italic; }",
+          ".ace-synapse .ace_variable { color: #ffcc66; }",
+          ".ace-synapse .ace_variable.ace_language { color: #6699cc; }",
+          ".ace-synapse .ace_identifier { color: #cccccc; }",
+          ".ace-synapse .ace_keyword.ace_operator { color: #66cccc; }",
+          ".ace-synapse .ace_paren, .ace-synapse .ace_punctuation { color: #cccccc; }",
+          ".ace-synapse .ace_invalid { color: #ffffff; background-color: #f2777a; }",
+          ".ace-synapse .ace_fold { background-color: #6699cc; border-color: #cccccc; }"
+        ].join("\n");
+        var dom = require("../lib/dom");
+        dom.importCssString(exports.cssText, exports.cssClass, false);
+      });
+    editor.setTheme("ace/theme/synapse");
     editor.session.setMode("ace/mode/lua");
+    // Luau additions the stock Lua mode does not know: interpolated strings,
+    // compound assignment, continue/type/export and type operators.
+    try {
+      var luauRules = editor.session.$mode.$highlightRules.$rules.start;
+      if (luauRules) {
+        luauRules.unshift(
+          { token: "string", regex: "`[^`]*`" },
+          { token: "keyword.operator", regex: "(?:[+\\-*/%^]|\\.\\.)=" },
+          { token: "keyword.operator", regex: "->|::" },
+          { token: "keyword.control", regex: "\\bcontinue\\b" },
+          { token: "storage.type", regex: "(?:^|\\s)(?:type|export)\\b" }
+        );
+      }
+    } catch (luauError) {}
     editor.setOption("enableLiveAutocompletion", true);
     editor.setOption("cursorStyle", "smooth");
     editor.setShowPrintMargin(false);

@@ -13,8 +13,14 @@ namespace Synapse_X
                                                      
                       
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
+            if (args != null && args.Length > 0 &&
+                string.Equals(args[0], "--mcp", StringComparison.OrdinalIgnoreCase))
+            {
+                Environment.ExitCode = McpServer.Run();
+                return;
+            }
                                                                   
             var currentProcess = Process.GetCurrentProcess();
             var runningProcesses = Process.GetProcessesByName(currentProcess.ProcessName)

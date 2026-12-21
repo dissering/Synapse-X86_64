@@ -780,6 +780,41 @@ namespace Synapse_X
             { throw new TimeoutException("Executor diagnostic request timed out."); }
         }
 
+        public async Task<bool> SetConsoleEnabledAsync(int pid, bool enabled,
+            CancellationToken cancellationToken = default)
+        {
+            if (!IsProcessAlive(pid)) return false;
+            string tag = preparedRuntimes.TryGetValue(pid, out var prepared)
+                ? prepared.Tag
+                : (attachedPipeTags.TryGetValue(pid, out var attached) ? attached : pipeTag);
+            var gate = executionLocks.GetOrAdd(pid, _ => new SemaphoreSlim(1, 1));
+            bool acquired = false;
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(TimeSpan.FromMilliseconds(750));
+                acquired = await gate.WaitAsync(TimeSpan.FromMilliseconds(150), timeout.Token).ConfigureAwait(false);
+                if (!acquired) return false;
+                using var pipe = await OpenPipeAsync(pid, tag, 150, timeout.Token).ConfigureAwait(false);
+                await pipe.WriteAsync(new[] { (byte)'C', enabled ? (byte)1 : (byte)0 }, timeout.Token).ConfigureAwait(false);
+                await pipe.FlushAsync(timeout.Token).ConfigureAwait(false);
+                var ack = new byte[1];
+                await ReadExactlyAsync(pipe, ack, timeout.Token).ConfigureAwait(false);
+                return ack[0] == (byte)'1';
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (Exception ex) when (IsTransientPipeException(ex) ||
+                                       ex is OperationCanceledException ||
+                                       ex is System.ComponentModel.Win32Exception)
+            {
+                return false;
+            }
+            finally
+            {
+                if (acquired) gate.Release();
+            }
+        }
+
         public void StartAutoInject()
         {
             lock (autoLock)

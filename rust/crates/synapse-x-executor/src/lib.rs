@@ -219,7 +219,13 @@ if type(raw_task) == "table" and type(raw_task.spawn) == "function" then
             end
         end
         local report = rawget(getgenv(), "__synx_report_script_error_raw")
-        if type(report) == "function" then
+        local console_on = true
+        local enabled = rawget(getgenv(), "__synx_console_enabled_raw")
+        if type(enabled) == "function" then
+            local ok_on, on = pcall(enabled)
+            if ok_on and on == false then console_on = false end
+        end
+        if console_on and type(report) == "function" then
             pcall(report, "runtime", "Synapse X User Script", message, trace)
         else
             pcall(warn, "[Synapse X] Runtime Error\n" .. trace)

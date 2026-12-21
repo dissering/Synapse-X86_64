@@ -50,6 +50,7 @@ namespace Synapse_X
             TabClosingPrompt.Checked = GlobalVariables.TabClosingPrompt;
             UnlockFPS.Checked = GlobalVariables.UnlockFPS;
             ConsoleEnabled.Checked = GlobalVariables.ConsoleEnabled;
+            McpEnabled.Checked = GlobalVariables.McpEnabled;
 
             
 
@@ -226,6 +227,14 @@ namespace Synapse_X
             if (checkBox != null)
             {
                 GlobalVariables.ConsoleEnabled = checkBox.Checked;
+            }
+        }
+
+        private void McpEnabled_CheckedChanged(object sender, EventArgs e)
+        {
+            if (sender is CheckBox checkBox)
+            {
+                GlobalVariables.McpEnabled = checkBox.Checked;
             }
         }
 

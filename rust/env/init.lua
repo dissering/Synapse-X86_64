@@ -7606,6 +7606,8 @@ local set_title = __synx_console_title
 local poll = __synx_console_poll
 local report_output = __synx_console_output_raw
 assert(type(report_output) == "function", "console output backend is unavailable")
+local check_caller = checkcaller
+local console_enabled_raw = __synx_console_enabled_raw
 local originals = { print = print, warn = warn }
 rawset(getgenv(), "__synx_console_originals", originals)
 local function forward_original(name, ...)
@@ -7629,10 +7631,22 @@ local function format_values(...)
     return table.concat(values, "\t")
 end
 
+-- Game scripts share the hooked print/warn closures, so only executor-owned
+-- threads feed the Synapse X console; game output stays in Roblox's console.
+local function from_executor_thread()
+    if type(check_caller) ~= "function" then return true end
+    local ok, value = pcall(check_caller)
+    return ok and value == true
+end
+local function console_enabled()
+    if type(console_enabled_raw) ~= "function" then return true end
+    local ok, value = pcall(console_enabled_raw)
+    return not ok or value ~= false
+end
 local function report(level, text)
-    if type(report_output) == "function" then
-        pcall(report_output, level, text)
-    end
+    if type(report_output) ~= "function" then return end
+    if not from_executor_thread() or not console_enabled() then return end
+    pcall(report_output, level, text)
 end
 
 function rconsolecreate() checked(create) end
@@ -11650,7 +11664,13 @@ local function __synx_actor_error_handler(reason)
         end
     end
     local report = rawget(getgenv(), "__synx_report_script_error_raw")
-    if type(report) == "function" then
+    local console_on = true
+    local enabled = rawget(getgenv(), "__synx_console_enabled_raw")
+    if type(enabled) == "function" then
+        local ok_on, on = pcall(enabled)
+        if ok_on and on == false then console_on = false end
+    end
+    if console_on and type(report) == "function" then
         pcall(report, "runtime", "Synapse X User Script", message, trace)
     else
         pcall(warn, "[Synapse X] Runtime Error\n" .. trace)

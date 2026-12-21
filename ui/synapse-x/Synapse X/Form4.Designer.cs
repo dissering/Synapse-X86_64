@@ -40,6 +40,7 @@
             this.UnlockFPS = new System.Windows.Forms.CheckBox();
             this.AutoInject = new System.Windows.Forms.CheckBox();
             this.ConsoleEnabled = new System.Windows.Forms.CheckBox();
+            this.McpEnabled = new System.Windows.Forms.CheckBox();
             this.comboBox1 = new System.Windows.Forms.ComboBox();
             this.label1 = new System.Windows.Forms.Label();
             this.ClientManager = new System.Windows.Forms.Button();
@@ -216,6 +217,18 @@
             this.ConsoleEnabled.Text = "                                         Show Console";
             this.ConsoleEnabled.UseVisualStyleBackColor = true;
             this.ConsoleEnabled.CheckedChanged += new System.EventHandler(this.ConsoleEnabled_CheckedChanged);
+
+            this.McpEnabled.AutoSize = true;
+            this.McpEnabled.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
+            this.McpEnabled.Font = new System.Drawing.Font("Calibri", 12F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point);
+            this.McpEnabled.ForeColor = System.Drawing.Color.White;
+            this.McpEnabled.Location = new System.Drawing.Point(17, 205);
+            this.McpEnabled.Name = "McpEnabled";
+            this.McpEnabled.Size = new System.Drawing.Size(265, 23);
+            this.McpEnabled.TabIndex = 4;
+            this.McpEnabled.Text = "                                         Enable Synapse MCP";
+            this.McpEnabled.UseVisualStyleBackColor = true;
+            this.McpEnabled.CheckedChanged += new System.EventHandler(this.McpEnabled_CheckedChanged);
                
                         
                
@@ -369,6 +382,7 @@
             this.mainPanel.Controls.Add(this.comboBox1);
             this.mainPanel.Controls.Add(this.AutoInject);
             this.mainPanel.Controls.Add(this.ConsoleEnabled);
+            this.mainPanel.Controls.Add(this.McpEnabled);
             this.mainPanel.Controls.Add(this.UnlockFPS);
             this.mainPanel.Controls.Add(this.TopMostCheck);
             this.mainPanel.Controls.Add(this.ClearEditorPrompt);
@@ -409,6 +423,7 @@
         private System.Windows.Forms.PictureBox Logo;
         private System.Windows.Forms.CheckBox TabClosingPrompt;
         private System.Windows.Forms.CheckBox ClearEditorPrompt;
+        private System.Windows.Forms.CheckBox McpEnabled;
         private System.Windows.Forms.CheckBox TopMostCheck;
         private System.Windows.Forms.CheckBox UnlockFPS;
         private System.Windows.Forms.CheckBox AutoInject;

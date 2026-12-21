@@ -137,6 +137,11 @@ fn lossy_string(lua_state: usize, index: usize) -> String {
     }
 }
 
+unsafe extern "sysv64" fn console_enabled_raw(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    push_bool(lua_state, crate::communication::console_log::enabled())
+}
+
 unsafe extern "sysv64" fn report_script_error_raw(lua_state: usize) -> i32 {
     let _fs = FsRestore::new();
     let kind = crate::communication::error::ScriptErrorKind::from_name(&lossy_string(lua_state, 1))
@@ -532,6 +537,7 @@ pub fn register() -> Result<(), String> {
             (c"__synx_abs_list_raw", abs_list_raw),
             (c"__synx_abs_makefolder_raw", abs_makefolder_raw),
             (c"__synx_report_script_error_raw", report_script_error_raw),
+            (c"__synx_console_enabled_raw", console_enabled_raw),
         ] {
             push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());

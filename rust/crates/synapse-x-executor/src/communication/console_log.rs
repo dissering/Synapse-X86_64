@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub(crate) const SESSION_RESET_TEXT: &str = "__synx_session_reset__";
@@ -24,6 +25,18 @@ pub(crate) struct OutputRecord {
     pub(crate) id: u64,
     pub(crate) level: OutputLevel,
     pub(crate) text: String,
+}
+
+// Mirrors the UI's console toggle. When off, executor output is not recorded
+// or displayed; script errors are forwarded to the Roblox console instead.
+static ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn set_enabled(enabled: bool) {
+    ENABLED.store(enabled, Ordering::Release);
+}
+
+pub(crate) fn enabled() -> bool {
+    ENABLED.load(Ordering::Acquire)
 }
 
 struct OutputLog {

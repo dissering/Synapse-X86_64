@@ -583,7 +583,13 @@ fn deferred_user_source(source: &str) -> String {
                 end
             end
             local __synx_report = rawget(getgenv(), "__synx_report_script_error_raw")
-            if type(__synx_report) == "function" then
+            local __synx_console_on = true
+            local __synx_enabled = rawget(getgenv(), "__synx_console_enabled_raw")
+            if type(__synx_enabled) == "function" then
+                local __synx_ok_on, __synx_on = pcall(__synx_enabled)
+                if __synx_ok_on and __synx_on == false then __synx_console_on = false end
+            end
+            if __synx_console_on and type(__synx_report) == "function" then
                 pcall(__synx_report, "runtime", "Synapse X User Script", __synx_message, __synx_trace)
             else
                 pcall(warn, "[Synapse X] Runtime Error\n" .. __synx_trace)
@@ -675,6 +681,15 @@ fn serve(pipe: Handle) {
             let _ = write_exact(pipe, &[status]);
             if detailed {
                 write_blob(pipe, &diagnostic);
+            }
+        }
+        b'C' => {
+            let mut flag = [0u8; 1];
+            if read_exact(pipe, &mut flag) {
+                let enabled = flag[0] != 0;
+                console_log::set_enabled(enabled);
+                trace::info(&format!("console output enabled set to {enabled}"));
+                let _ = write_exact(pipe, b"1");
             }
         }
         b'R' => {

@@ -48,6 +48,7 @@ namespace Synapse_X
                     AddToExecutionPIDS(status.Pid);
                     ClearExecutionConsoleLog();
                     ShowExecutionConsoleIfEnabled(false);
+                    _ = PushConsoleEnabledAsync(GlobalVariables.ConsoleEnabled);
                 }
                 else if (status.State == BackendState.Failed)
                 {
@@ -410,6 +411,21 @@ namespace Synapse_X
             else
                 DisposeExecutionConsole();
             SyncOptionsConsoleEnabled(enabled);
+            _ = PushConsoleEnabledAsync(enabled);
+        }
+
+        private async Task PushConsoleEnabledAsync(bool enabled)
+        {
+            try
+            {
+                if (backend == null) return;
+                var pids = GlobalVariables.ExecutionPIDS
+                    .Where(entry => entry.Value && int.TryParse(entry.Key, out _))
+                    .Select(entry => int.Parse(entry.Key)).ToArray();
+                foreach (var pid in pids)
+                    await backend.SetConsoleEnabledAsync(pid, enabled).ConfigureAwait(false);
+            }
+            catch (Exception) { }
         }
 
         private void SyncOptionsConsoleEnabled(bool enabled)

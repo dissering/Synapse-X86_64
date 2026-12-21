@@ -117,6 +117,10 @@ Run from the repository root in PowerShell:
 - The offline harness does not exercise a live Roblox client.
 - [NOTICE.txt](NOTICE.txt) records that no game save was run for the bundled UniversalSynSaveInstance integration.
 
+## Synapse MCP
+
+`Synapse X.exe --mcp` runs a stdio [Model Context Protocol](https://modelcontextprotocol.io) server named **Synapse MCP**. It exposes `execute_script`, `get_console_output`, `get_script_errors`, `get_diagnostic`, `list_clients` and `get_guidance` to an MCP host while the UI keeps running separately. The **Enable Synapse MCP** option in Settings controls whether `--mcp` starts. See [docs/MCP.md](docs/MCP.md) for host configuration and [docs/MCP_SKILLS.md](docs/MCP_SKILLS.md) for the bundled guidance.
+
 ## Notices
 
 See [NOTICE.txt](NOTICE.txt) for full attribution and license terms before redistribution. Key points:

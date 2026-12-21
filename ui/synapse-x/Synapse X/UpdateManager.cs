@@ -14,7 +14,7 @@ namespace Synapse_X
 {
     internal static class UpdateManager
     {
-        internal const string CurrentVersion = "v0.2.8";
+        internal const string CurrentVersion = "v0.3.0";
         private const string ReleasesApiUrl = "https://api.github.com/repos/dissering/Synapse-X86_64/releases/latest";
         private static int checking;
 
@@ -38,15 +38,6 @@ namespace Synapse_X
                     string latestTag = (string)release["tag_name"];
                     if (string.IsNullOrWhiteSpace(latestTag) || !IsNewerVersion(CurrentVersion, latestTag)) return;
 
-                    string releaseUrl = (string)release["html_url"];
-                    DialogResult answer = MessageBox.Show(owner,
-                        "A new version of Synapse X is available.\n\n" +
-                        "Installed: " + CurrentVersion + "\n" +
-                        "Latest: " + latestTag + "\n\n" +
-                        "Download and install the update now?",
-                        "Synapse X Update", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-                    if (answer != DialogResult.Yes) return;
-
                     JArray assets = release["assets"] as JArray;
                     JObject exeAsset = FindAsset(assets, "Synapse X.exe")
                         ?? FindAsset(assets, "Synapse.X.exe")
@@ -61,6 +52,22 @@ namespace Synapse_X
                                 && name.IndexOf("Synapse", StringComparison.OrdinalIgnoreCase) >= 0;
                         }) as JObject;
                     }
+                    string expectedSha256 = exeAsset == null ? null : AssetSha256(exeAsset);
+                    // The running executable is authoritative: a stale version
+                    // constant must not keep prompting after an update installed.
+                    if (expectedSha256 != null &&
+                        string.Equals(RunningExecutableSha256(), expectedSha256, StringComparison.OrdinalIgnoreCase))
+                        return;
+
+                    string releaseUrl = (string)release["html_url"];
+                    DialogResult answer = MessageBox.Show(owner,
+                        "A new version of Synapse X is available.\n\n" +
+                        "Installed: " + CurrentVersion + "\n" +
+                        "Latest: " + latestTag + "\n\n" +
+                        "Download and install the update now?",
+                        "Synapse X Update", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                    if (answer != DialogResult.Yes) return;
+
                     if (exeAsset == null)
                     {
                         MessageBox.Show(owner,
@@ -69,7 +76,6 @@ namespace Synapse_X
                             "Synapse X Update", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         return;
                     }
-                    string expectedSha256 = AssetSha256(exeAsset);
                     if (expectedSha256 == null)
                     {
                         MessageBox.Show(owner,
@@ -83,16 +89,30 @@ namespace Synapse_X
                     string payloadDirectory = Path.Combine(workingDirectory, "payload");
                     string downloadedPath = Path.Combine(payloadDirectory, "Synapse X.exe");
                     Directory.CreateDirectory(payloadDirectory);
+                    using var progressDialog = new UpdateProgressDialog();
                     try
                     {
-                        await DownloadAssetAsync(client, exeAsset, downloadedPath).ConfigureAwait(true);
+                        if (owner is Form ownerForm) progressDialog.Show(ownerForm);
+                        else progressDialog.Show();
+                        await DownloadAssetAsync(client, exeAsset, downloadedPath,
+                            progressDialog.Report, progressDialog.Token).ConfigureAwait(true);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        try { Directory.Delete(workingDirectory, true); } catch { }
+                        return;
                     }
                     catch (Exception error)
                     {
                         try { Directory.Delete(workingDirectory, true); } catch { }
+                        progressDialog.Fail(error.Message);
                         MessageBox.Show(owner, "Could not download the update: " + error.Message,
                             "Synapse X Update", MessageBoxButtons.OK, MessageBoxIcon.Error);
                         return;
+                    }
+                    finally
+                    {
+                        if (!progressDialog.IsDisposed) progressDialog.Close();
                     }
                     if (!VerifySha256(downloadedPath, expectedSha256))
                     {
@@ -195,6 +215,27 @@ namespace Synapse_X
             return digest.ToLowerInvariant();
         }
 
+        private static string runningExecutableSha256;
+
+        private static string RunningExecutableSha256()
+        {
+            if (runningExecutableSha256 != null) return runningExecutableSha256;
+            try
+            {
+                string path = Environment.ProcessPath;
+                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) path = Application.ExecutablePath;
+                using var sha = SHA256.Create();
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                    FileShare.ReadWrite, 81920, FileOptions.SequentialScan);
+                runningExecutableSha256 = Convert.ToHexString(sha.ComputeHash(stream)).ToLowerInvariant();
+            }
+            catch (Exception)
+            {
+                runningExecutableSha256 = "";
+            }
+            return runningExecutableSha256;
+        }
+
         private static bool VerifySha256(string path, string expectedSha256)
         {
             byte[] actual;
@@ -207,19 +248,32 @@ namespace Synapse_X
             return actual.Length == expected.Length && CryptographicOperations.FixedTimeEquals(actual, expected);
         }
 
-        private static async Task DownloadAssetAsync(HttpClient client, JObject asset, string destination)
+        private static async Task DownloadAssetAsync(HttpClient client, JObject asset, string destination,
+            Action<long, long> progress = null, CancellationToken cancellationToken = default)
         {
             string url = (string)asset["browser_download_url"];
             if (string.IsNullOrWhiteSpace(url)) throw new InvalidOperationException("Release asset URL is missing.");
-            using (var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(10)))
+            using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            {
+                timeout.CancelAfter(TimeSpan.FromMinutes(10));
             using (var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(true))
             {
                 response.EnsureSuccessStatusCode();
+                long total = response.Content.Headers.ContentLength ?? 0;
                 using (var input = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(true))
                 using (var output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
                 {
-                    await input.CopyToAsync(output, timeout.Token).ConfigureAwait(true);
+                    var buffer = new byte[81920];
+                    long received = 0;
+                    int read;
+                    while ((read = await input.ReadAsync(buffer, 0, buffer.Length, timeout.Token).ConfigureAwait(true)) > 0)
+                    {
+                        await output.WriteAsync(buffer, 0, read, timeout.Token).ConfigureAwait(true);
+                        received += read;
+                        progress?.Invoke(received, total);
+                    }
                 }
+            }
             }
             if (!File.Exists(destination) || new FileInfo(destination).Length == 0)
             {

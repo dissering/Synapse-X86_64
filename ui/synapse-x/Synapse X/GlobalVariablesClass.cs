@@ -9,6 +9,7 @@ namespace Synapse_X
         private static bool topMostGlobal = true;
         private static Action<bool> onTopMostGlobalChanged;
         private static bool consoleEnabled = true;
+        private static bool mcpEnabled = true;
         private static Action<bool> onConsoleEnabledChanged;
 
         public static string CurrentEditorHTML { get; set; } = "";
@@ -102,6 +103,12 @@ namespace Synapse_X
             onConsoleEnabledChanged += callback;
         }
 
+        public static bool McpEnabled
+        {
+            get => mcpEnabled;
+            set => mcpEnabled = value;
+        }
+
         private static readonly string SettingsFilePath = UserDataPaths.Settings;
 
         static GlobalVariables()
@@ -127,7 +134,8 @@ namespace Synapse_X
                 UnlockFPS = UnlockFPS,
                 CurrentEditorTheme = CurrentEditorTheme,
                 CurrentKey = CurrentKey,
-                ConsoleEnabled = ConsoleEnabled
+                ConsoleEnabled = ConsoleEnabled,
+                McpEnabled = McpEnabled
             };
 
             using (var stream = new FileStream(SettingsFilePath, FileMode.Create, FileAccess.Write, FileShare.None, 4096, useAsync: true))
@@ -141,6 +149,7 @@ namespace Synapse_X
                 await writer.WriteLineAsync(settings.CurrentEditorTheme);
                 await writer.WriteLineAsync(settings.CurrentKey);
                 await writer.WriteLineAsync(settings.ConsoleEnabled.ToString());
+                await writer.WriteLineAsync(settings.McpEnabled.ToString());
             }
         }
 
@@ -162,6 +171,10 @@ namespace Synapse_X
                     bool consoleEnabledValue = true;
                     if (!string.IsNullOrWhiteSpace(consoleEnabledLine))
                         bool.TryParse(consoleEnabledLine, out consoleEnabledValue);
+                    string mcpEnabledLine = await reader.ReadLineAsync();
+                    bool mcpEnabledValue = true;
+                    if (!string.IsNullOrWhiteSpace(mcpEnabledLine))
+                        bool.TryParse(mcpEnabledLine, out mcpEnabledValue);
 
                     AutoInject = autoInjectValue;
                     TabClosingPrompt = tabClosingPromptValue;
@@ -171,6 +184,7 @@ namespace Synapse_X
                     CurrentEditorTheme = currentEditorThemeValue;
                     CurrentKey = CurrentKeyValue;
                     ConsoleEnabled = consoleEnabledValue;
+                    McpEnabled = mcpEnabledValue;
                 }
             }
         }
@@ -187,6 +201,7 @@ namespace Synapse_X
             public string CurrentEditorTheme { get; set; }
             public string CurrentKey { get; set; }
             public bool ConsoleEnabled { get; set; }
+            public bool McpEnabled { get; set; }
         }
     }
 }
