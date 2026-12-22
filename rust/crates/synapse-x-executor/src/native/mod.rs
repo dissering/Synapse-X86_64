@@ -1,10 +1,12 @@
 ﻿// Native bindings grouped as flat submodules.
 pub(crate) mod actor;
 pub(crate) mod asset;
+pub(crate) mod bit;
 pub(crate) mod cache;
 pub(crate) mod callback;
 pub(crate) mod click;
 pub(crate) mod closure;
+pub(crate) mod codec;
 pub(crate) mod console;
 pub(crate) mod crypto;
 pub(crate) mod debug;

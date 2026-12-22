@@ -7920,9 +7920,11 @@ pub fn lift_attempt_borrowed_with_ignored_locals(
         local_ids.committed = true;
         return StructureAttempt::Structured(block);
     }
+    let timer = ast::prof::Timer::new(&ast::prof::R_VALIDATE);
     if let Err(reason) = validate_for_origins(function, protected_locals) {
         return StructureAttempt::Unsafe(reason);
     }
+    drop(timer);
     // A body write can split the marker result and its captured SSA version.
     // Check original-register obligations before region discovery, so that
     // split cannot hide an unclosed cell from the source-region proof.
@@ -7940,7 +7942,10 @@ pub fn lift_attempt_borrowed_with_ignored_locals(
     {
         return StructureAttempt::Unsafe(UnsafeStructureReason::CapturedLoopResultRef);
     }
-    let Some(analysis) = Analysis::new(function) else {
+    let timer = ast::prof::Timer::new(&ast::prof::R_ANALYSIS);
+    let analysis = Analysis::new(function);
+    drop(timer);
+    let Some(analysis) = analysis else {
         return StructureAttempt::Unsupported;
     };
     let allow_shared_tail = !ast::env_flag!("MEDAL_NO_SHARED_TAIL");
@@ -8005,9 +8010,14 @@ fn structure_once(
     let Some(entry) = function.entry().as_ref().copied() else {
         return StructureAttempt::Unsupported;
     };
+    let timer = ast::prof::Timer::new(&ast::prof::R_BUILDER_NEW);
     let mut builder = Builder::new(function, analysis, protected_locals.clone());
+    drop(timer);
     builder.allow_shared_tail = allow_shared_tail;
-    let Some(result) = builder.build_path(entry, None, None) else {
+    let timer = ast::prof::Timer::new(&ast::prof::R_BUILD_PATH);
+    let result = builder.build_path(entry, None, None);
+    drop(timer);
+    let Some(result) = result else {
         return builder
             .unsafe_reason
             .map(StructureAttempt::Unsafe)

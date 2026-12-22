@@ -174,9 +174,8 @@ jobs:
         shell: pwsh
         run: .\tests\check-theme-merge.ps1
 
-  # Primary UI: Svelte 5 frontend + Tauri 2 shell in ui-tauri. The WinForms
-  # project below stays as a fallback until the Tauri shell has shipped a
-  # release, so a broken Tauri build never leaves the repo with no UI.
+  # The UI: Svelte 5 frontend + Tauri 2 shell in ui-tauri. It is the only
+  # shipped UI; there is no WinForms fallback.
   ui-tauri:
     needs: rust
     runs-on: windows-latest
@@ -244,7 +243,7 @@ jobs:
 
       - name: Build Tauri release
         shell: pwsh
-        run: .\build-tauri.ps1 -SkipNativeBuild -NoBundle -NoFallback -RuntimeDll .\rust\target\release\synapse_x_executor.dll
+        run: .\build-tauri.ps1 -SkipNativeBuild -NoBundle -RuntimeDll .\rust\target\release\synapse_x_executor.dll
 
       - name: Verify release assets
         shell: pwsh
@@ -265,101 +264,26 @@ jobs:
             release/synapse_x_executor.dll
           if-no-files-found: error
 
-  # WinForms fallback: the same single-file publish the Tauri job replaces.
-  # continue-on-error keeps a fallback-only failure from blocking a Tauri release.
-  ui-winforms:
-    needs: rust
-    runs-on: windows-latest
-    timeout-minutes: 30
-    continue-on-error: true
-    steps:
-      - name: Checkout
-        shell: pwsh
-        run: |
-          $workspace = "$env:GITHUB_WORKSPACE"
-          $url = "https://github.com/$env:GITHUB_REPOSITORY.git"
-          git clone --depth 1 --no-checkout $url $workspace
-          if ($LASTEXITCODE -ne 0) { throw 'Repository clone failed.' }
-          Set-Location $workspace
-          $ref = $env:GITHUB_REF
-          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
-            $ref = "refs/pull/${{ github.event.pull_request.number }}/merge"
-          }
-          git fetch --depth 1 origin $ref
-          if ($LASTEXITCODE -ne 0) { throw 'Repository fetch failed.' }
-          git checkout --detach FETCH_HEAD
-
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '6.0.x'
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: executor-dll
-          path: rust/target/release
-
-      - name: Cache NuGet packages
-        uses: actions/cache@v4
-        with:
-          path: ~/.nuget/packages
-          key: ${{ runner.os }}-nuget-${{ hashFiles('ui/**/*.csproj') }}
-          restore-keys: |
-            ${{ runner.os }}-nuget-
-
-      - name: Build single-file release
-        shell: pwsh
-        run: .\build-ui.ps1 -SkipNativeBuild -RuntimeDll .\rust\target\release\synapse_x_executor.dll
-
-      - name: Verify single release asset
-        shell: pwsh
-        run: |
-          $entries = @(Get-ChildItem -LiteralPath release -Force)
-          if ($entries.Count -ne 1 -or $entries[0].Name -ne 'Synapse X.exe') {
-            throw "release folder must contain only Synapse X.exe: $($entries.Name -join ', ')"
-          }
-          $exe = $entries[0]
-          $hash = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          Write-Output "asset=$($exe.Name)"
-          Write-Output "bytes=$($exe.Length)"
-          Write-Output "sha256=$hash"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: synapse-x-winforms
-          path: release/Synapse X.exe
-          if-no-files-found: error
-
   publish:
-    needs: [ui-tauri, ui-winforms]
-    if: always() && startsWith(github.ref, 'refs/tags/v')
+    needs: ui-tauri
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4
-        continue-on-error: true
         with:
           name: synapse-x-tauri
           path: release-tauri
-
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: synapse-x-winforms
-          path: release-winforms
 
       - name: Publish GitHub release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if (Test-Path -LiteralPath 'release-tauri\Synapse X.exe') {
-            $dir = 'release-tauri'
-            $flavour = 'Svelte 5 + Tauri 2 (primary UI)'
-          } elseif (Test-Path -LiteralPath 'release-winforms\Synapse X.exe') {
-            $dir = 'release-winforms'
-            $flavour = 'WinForms (fallback UI)'
-          } else {
-            throw 'No UI artifact was produced by the ui-tauri or ui-winforms jobs.'
+          $dir = 'release-tauri'
+          $flavour = 'Svelte 5 + Tauri 2'
+          if (-not (Test-Path -LiteralPath "$dir\Synapse X.exe")) {
+            throw 'No UI artifact was produced by the ui-tauri job.'
           }
           $tag = "${{ github.ref_name }}"
           $repository = $env:GITHUB_REPOSITORY

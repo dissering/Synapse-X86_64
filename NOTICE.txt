@@ -53,7 +53,7 @@ The upstream repository had no license file at the time of download;
 redistribution permission has not been established here.
 
 Synapse X UI is adapted from SammyC's Synapse-ZUI. Its MIT license and
-copyright notice are in ui/synapse-x/LICENSE.txt.
+copyright notice are in ui-tauri/LICENSE-Synapse-ZUI.txt.
 
 Synapse v2.7 built-in Luau decompiler: derived from Tovek V2.7
 https://github.com/Kiet1308/Tovek/tree/v2.7 (release tag v2.7). The vendored

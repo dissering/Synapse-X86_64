@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const editorPath = path.join(__dirname, '..', 'ui', 'synapse-x', 'Synapse X', 'Resources', 'editor.html');
+const editorPath = path.join(__dirname, '..', 'ui-tauri', 'public', 'editor', 'editor.html');
 const html = fs.readFileSync(editorPath, 'utf8');
 
 function extractBlock(startMarker, endMarker) {

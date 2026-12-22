@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$editorPath = Join-Path $repo 'ui\synapse-x\Synapse X\Resources\editor.html'
+$editorPath = Join-Path $repo 'ui-tauri\public\editor\editor.html'
 $apiPath = Join-Path $repo 'rust\env\api.d.lua'
 $initPath = Join-Path $repo 'rust\env\init.lua'
 

@@ -509,53 +509,69 @@ impl<'a> Destructor<'a> {
             ast::telemetry::count("ssa_destruct_terminal_statements", self.function.block(node).unwrap().len() as u64);
         }
         self.unstable_cells = self.find_unstable_cells();
+        let timer = ast::prof::Timer::new(&ast::prof::D_LIFT_PARAMS);
         let phase = ast::telemetry::Span::new("SSA_LIFT_PARAMS");
         if self.terminal_block.is_none() {
             self.lift_params();
             self.sort_params();
         }
         drop(phase);
+        drop(timer);
 
+        let timer = ast::prof::Timer::new(&ast::prof::D_LIVENESS);
         let phase = ast::telemetry::Span::new("SSA_LIVENESS");
         if self.terminal_block.is_none() {
             self.liveness = Liveness::calculate(self.function);
         }
         drop(phase);
+        drop(timer);
         // this is for debugging :)
         //crate::dot::render_to(self.function, &mut std::io::stdout()).unwrap();
 
+        let timer = ast::prof::Timer::new(&ast::prof::D_DEF_USE);
         let phase = ast::telemetry::Span::new("SSA_DEF_USE");
         self.build_def_use();
         drop(phase);
+        drop(timer);
 
+        let timer = ast::prof::Timer::new(&ast::prof::D_VALUE_INTERFERENCE);
         let phase = ast::telemetry::Span::new("SSA_VALUE_INTERFERENCE");
         self.compute_value_interference();
         if !self.copy_captures.is_empty() {
             self.alias_trivial_param_values();
         }
         drop(phase);
+        drop(timer);
 
+        let timer = ast::prof::Timer::new(&ast::prof::D_COALESCE_MANDATORY);
         let phase = ast::telemetry::Span::new("SSA_COALESCE_MANDATORY");
         self.coalesce_upvalues();
         if self.terminal_block.is_none() { self.coalesce_params(); }
         drop(phase);
+        drop(timer);
+        let timer = ast::prof::Timer::new(&ast::prof::D_COALESCE_COPIES);
         let phase = ast::telemetry::Span::new("SSA_COALESCE_COPIES");
         self.coalesce_copies();
         self.coalesce_dead_self_updates();
         self.coalesce_live_self_updates();
         drop(phase);
+        drop(timer);
         #[cfg(any(test, debug_assertions))]
         self.assert_captures_keep_their_values();
 
+        let timer = ast::prof::Timer::new(&ast::prof::D_APPLY_MAP);
         let phase = ast::telemetry::Span::new("SSA_APPLY_LOCAL_MAP");
         super::construct::apply_local_map(self.function, self.build_local_map());
         drop(phase);
+        drop(timer);
 
         //crate::dot::render_to(self.function, &mut std::io::stdout()).unwrap();
 
         self.sink_for_step_copies();
+        let timer = ast::prof::Timer::new(&ast::prof::D_SEQUENTIALIZE);
         let _phase = ast::telemetry::Span::new("SSA_SEQUENTIALIZE");
         self.sequentialize();
+        drop(timer);
     }
 
     /// A `for` step opens its block: no source runs code between the end of

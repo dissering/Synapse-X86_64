@@ -6,7 +6,4 @@
     <Nullable>disable</Nullable>
     <CheckEolTargetFramework>false</CheckEolTargetFramework>
   </PropertyGroup>
-  <ItemGroup>
-    <Compile Include="..\..\ui\synapse-x\Synapse X\EditorHtmlUpdater.cs" Link="EditorHtmlUpdater.cs" />
-  </ItemGroup>
 </Project>

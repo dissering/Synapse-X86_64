@@ -1,0 +1,41 @@
+/* Defaults come straight from ThemeManager.GetDefaultThemeSettings. */
+:root {
+	--form-bg: #333333;
+	--topbar-bg: #3d3d3d;
+	--title-fg: #ffffff;
+	--panel-bg: #3d3d3d;
+	--main-panel-bg: #1e1e1e;
+	--button-bg: #3d3d3d;
+	--button-fg: #ffffff;
+	--button-hover: #2c3e4e;
+	--button-press: #364858;
+	--list-bg: #3d3d3d;
+	--list-fg: #ffffff;
+	--tab-bg: #3d3d3d;
+	--tab-fg: #ffffff;
+	--label-fg: #ffffff;
+	--checkbox-fg: #ffffff;
+	--combo-bg: #3d3d3d;
+	--combo-fg: #ffffff;
+	--textbox-bg: #3d3d3d;
+	--textbox-fg: #ffffff;
+	--rich-bg: #1e1e1e;
+	--rich-fg: #ffffff;
+	--tab-color: #818181;
+	--tab-add-color: #454545;
+}
+
+/* The console window has no theme.json section; these are the literals from
+   ExecutionConsole.cs. */
+:root {
+	--console-shell: #333333;
+	--console-topbar: #3d3d3d;
+	--console-panel: #1e1e1e;
+	--console-text: #ebebeb;
+	--console-warning: #f5c76b;
+	--console-error: #ff6b6b;
+	--console-trace: #d47a7a;
+	--console-stamp: #929292;
+	--console-hover: #2c3d50;
+	--console-press: #364858;
+}

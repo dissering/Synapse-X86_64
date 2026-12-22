@@ -540,6 +540,8 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
         let snapshot = guest::exec::ready_snapshot()?;
         guest::env_native::register(snapshot.lua_state, snapshot.image_base)?;
         native::fs::register()?;
+        native::codec::register()?;
+        native::bit::register()?;
         native::extensions::register()?;
         native::loadedmodules::register()?;
         native::run_on_thread::register()?;

@@ -1457,11 +1457,15 @@ fn decompile_bytecode_internal(
                 matches!(instruction, instruction::Instruction::BC { op_code: op_code::OpCode::LOP_FASTCALL
                     | op_code::OpCode::LOP_FASTCALL1 | op_code::OpCode::LOP_FASTCALL2
                     | op_code::OpCode::LOP_FASTCALL2K | op_code::OpCode::LOP_FASTCALL3, .. })));
-            ast::preserve_builtin_calls::preserve_builtin_calls(&mut body, options.assume_standard_libraries, input_fastcalls);
+            {
+                let _t = prof::Timer::new(&prof::S_LATE_PRESERVE_BUILTINS);
+                ast::preserve_builtin_calls::preserve_builtin_calls(&mut body, options.assume_standard_libraries, input_fastcalls);
+            }
             // Repeating decimals as the fractions the compiler folded. Every
             // pass before this one sees the raw literals, as the de-inliner's
             // constant-folded argument recovery (E2) will need.
             {
+                let _t = prof::Timer::new(&prof::S_LATE_SPELL_CONSTANTS);
                 let _span = ast::telemetry::Span::new("S_SPELL_CONSTANTS");
                 let numbers = chunk.functions.iter().flat_map(|function| &function.constants).filter_map(|constant| match constant {
                     deserializer::constant::Constant::Number(number) => Some(*number),
@@ -1470,6 +1474,7 @@ fn decompile_bytecode_internal(
                 ast::spell_constants::Fractions::of_constants(numbers).spell(&mut body);
             }
             if options.assume_standard_libraries {
+                let _t = prof::Timer::new(&prof::S_LATE_LIBRARY_CONSTANTS);
                 ast::library_constants::spell_library_constants(&mut body, pristine_libraries(&globals));
             }
             let mut materialize_vectors = None;
@@ -1477,6 +1482,7 @@ fn decompile_bytecode_internal(
                 matches!(constant, deserializer::constant::Constant::Vector(..)
                     | deserializer::constant::Constant::VectorD(..))
             })) {
+                let _t = prof::Timer::new(&prof::S_LATE_MATERIALIZE_VECTORS);
                 if let Some(pass) = ast::materialize_vectors::spell_vectors(&mut body, vector_spelling)
                     .map_err(DecompileFailure::message)?
                 {
@@ -1496,18 +1502,29 @@ fn decompile_bytecode_internal(
             // A closure the bytecode makes anew stays new where the output
             // would share it (`fresh_closures`).
             if fresh_copies > 0 || may_print_shared_fresh_closures(&chunk, !folded_slots.is_empty()) {
+                let _t = prof::Timer::new(&prof::S_LATE_FRESH_CLOSURES);
                 let _span = ast::telemetry::Span::new("S_FRESH_CLOSURES");
                 ast::fresh_closures::keep_fresh_closures(&mut body);
             }
-            ast::forward_declarations::bare_forward_declarations(&mut body);
-            ast::compound_bases::fold_compound_bases(&mut body);
-            ast::untruncate_arguments::untruncate_arguments(&mut body, options.assume_standard_libraries);
+            {
+                let _t = prof::Timer::new(&prof::S_LATE_FORWARD_DECLS);
+                ast::forward_declarations::bare_forward_declarations(&mut body);
+            }
+            {
+                let _t = prof::Timer::new(&prof::S_LATE_COMPOUND_BASES);
+                ast::compound_bases::fold_compound_bases(&mut body);
+            }
+            {
+                let _t = prof::Timer::new(&prof::S_LATE_UNTRUNCATE_ARGS);
+                ast::untruncate_arguments::untruncate_arguments(&mut body, options.assume_standard_libraries);
+            }
             // Preserve unfinished array stores and the original hash allocation.
             // An AUX word reading as an allocation only costs the walk.
             let mut table_open_list_snapshots = None;
             if chunk.functions.iter().any(|function| function.instructions.iter().any(|instruction| {
                 matches!(instruction, instruction::Instruction::BC { op_code: op_code::OpCode::LOP_SETLIST | op_code::OpCode::LOP_NEWTABLE, .. })
             })) {
+                let _t = prof::Timer::new(&prof::S_LATE_RESERVE_TABLE);
                 let _span = ast::telemetry::Span::new("S_RESERVE_TABLE_SLOTS");
                 let reservation = ast::rebuild_table_literals::reserve_unfolded_table_slots(&mut body);
                 if reservation == Err(ast::rebuild_table_literals::OPEN_LIST_TAIL) {

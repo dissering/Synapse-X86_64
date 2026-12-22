@@ -1,0 +1,658 @@
+#![cfg(windows)]
+
+use std::io;
+use std::time::{Duration, Instant};
+
+use crate::models::{
+    BackendConsoleMessage, BackendExecutionResult, BackendResult, ScriptErrorInfo, ScriptErrorKind,
+};
+use crate::services::clients;
+use crate::services::pipe::{self, Pipe, PREFERRED_TAG};
+use crate::state::{AppState, PreparedRuntime};
+
+const MAX_SCRIPT_BYTES: usize = 10 * 1024 * 1024;
+const PENDING_GAME_MASK_MESSAGE: &str =
+    "bootstrap 0: no two live game Protos share the normal capability mask";
+const PENDING_SCRIPT_JOB_MESSAGE: &str = "matching script job not found";
+
+fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+fn is_session_transition_message(message: &str) -> bool {
+    if message.trim().is_empty() {
+        return false;
+    }
+    const MARKERS: [&str; 16] = [
+        "changing servers",
+        "still loading",
+        "guest VM not attached",
+        "guest session",
+        "DataModel",
+        "ScriptContext",
+        "session changed",
+        "matching script job",
+        "VM scheduler",
+        "environment prelude failed",
+        "environment stage",
+        "executor environment changed",
+        "guest image",
+        "no x86_64 ELF",
+        "VisualEngine",
+        "not attached",
+    ];
+    let lower = message.to_lowercase();
+    MARKERS.iter().any(|marker| lower.contains(&marker.to_lowercase()))
+}
+
+pub async fn resolve_tag(state: &AppState, pid: u32) -> String {
+    if let Some(prepared) = state.prepared_runtime(pid) {
+        return prepared.tag;
+    }
+    if let Some(tag) = state.attached_tag(pid) {
+        return tag;
+    }
+    let endpoints = tokio::task::spawn_blocking(pipe::list_pipe_endpoints)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    let tags = pipe::pipe_tags_for_pid(&endpoints, pid, PREFERRED_TAG);
+    tags.into_iter().next().unwrap_or_else(|| PREFERRED_TAG.to_string())
+}
+
+pub async fn probe(pid: u32, tag: &str, millis: u64) -> bool {
+    let Ok(mut pipe) = Pipe::open(pid, tag, millis).await else {
+        return false;
+    };
+    matches!(pipe.command_byte(b'P', millis).await, Ok(b'1'))
+}
+
+pub async fn is_attached(state: &AppState, pid: u32) -> bool {
+    let mut tried = std::collections::HashSet::new();
+    if let Some(tag) = state.attached_tag(pid) {
+        tried.insert(tag.clone());
+        if probe(pid, &tag, 750).await {
+            return true;
+        }
+    }
+    let endpoints = tokio::task::spawn_blocking(pipe::list_pipe_endpoints)
+        .await
+        .ok()
+        .and_then(Result::ok);
+    let endpoints = match endpoints {
+        Some(endpoints) => endpoints,
+        None => {
+            if !tried.insert(PREFERRED_TAG.to_string()) {
+                return false;
+            }
+            if !probe(pid, PREFERRED_TAG, 750).await {
+                return false;
+            }
+            state.set_attached_tag(pid, PREFERRED_TAG);
+            return true;
+        }
+    };
+    for tag in pipe::pipe_tags_for_pid(&endpoints, pid, PREFERRED_TAG) {
+        if !tried.insert(tag.clone()) {
+            continue;
+        }
+        if probe(pid, &tag, 150).await {
+            state.set_attached_tag(pid, &tag);
+            return true;
+        }
+    }
+    false
+}
+
+async fn query_session(pid: u32, tag: &str, millis: u64) -> io::Result<u64> {
+    let mut pipe = Pipe::open(pid, tag, millis).await?;
+    let identity = pipe.blob_command(b'I', millis).await?;
+    let fields: Vec<&str> = identity.split('\t').collect();
+    if fields.len() == 3 {
+        Ok(fields[2].parse::<u64>().unwrap_or(0))
+    } else {
+        Ok(0)
+    }
+}
+
+async fn query_version(pid: u32, tag: &str, millis: u64) -> io::Result<u8> {
+    let mut pipe = Pipe::open(pid, tag, millis).await?;
+    pipe.command_byte(b'V', millis).await
+}
+
+pub async fn prepare(state: &AppState, pid: u32) -> BackendResult {
+    let lock = state.preparation_lock(pid);
+    let _guard = lock.lock().await;
+    let tag = resolve_tag(state, pid).await;
+    let start = clients::identity_for_pid(pid).map(|identity| identity.start_filetime);
+
+    // A pipe tag carrying a payload hash must belong to the installed executor
+    // DLL; otherwise the game still has an older DLL loaded. Mirrors the
+    // ExpectedPayloadTag check in ExecutorBackendService.PrepareAsync.
+    if pipe::has_payload_hash(&tag) {
+        if let Some(dll) = crate::services::inject::executor_dll() {
+            if !tag.eq_ignore_ascii_case(&crate::services::inject::tag_for_dll(&dll)) {
+                state.clear_prepared(pid);
+                return BackendResult {
+                    pid,
+                    success: false,
+                    message: "Fully close and reopen the game to load the updated executor. Reopening Synapse X alone cannot replace the DLL already loaded by the game.".to_string(),
+                };
+            }
+        }
+    }
+
+    let known = state.prepared_runtime(pid);
+    if let Some(prepared) = &known {
+        if Some(prepared.start_filetime) != start {
+            state.clear_prepared(pid);
+        }
+    }
+    let known = state.prepared_runtime(pid);
+    let mut known_payload = false;
+    if let Some(prepared) = &known {
+        if prepared.tag == tag && Some(prepared.start_filetime) == start {
+            known_payload = true;
+        }
+    }
+
+    if !known_payload {
+        match query_version(pid, &tag, 1500).await {
+            Ok(b'3') => {}
+            Ok(_) => {
+                state.clear_prepared(pid);
+                return BackendResult {
+                    pid,
+                    success: false,
+                    message: "Restart the game to load the updated executor DLL.".to_string(),
+                };
+            }
+            Err(error) => {
+                state.clear_prepared(pid);
+                return BackendResult {
+                    pid,
+                    success: false,
+                    message: format!("Executor initialization failed: {error}"),
+                };
+            }
+        }
+    }
+
+    let session = match query_session(pid, &tag, 1500).await {
+        Ok(session) => session,
+        Err(error) => {
+            state.clear_prepared(pid);
+            return BackendResult {
+                pid,
+                success: false,
+                message: format!("Executor initialization failed: {error}"),
+            };
+        }
+    };
+    if session == 0 {
+        state.clear_prepared(pid);
+        return BackendResult {
+            pid,
+            success: false,
+            message: "The game is changing servers or still loading. Try again when the new session is ready."
+                .to_string(),
+        };
+    }
+    if let Some(prepared) = state.prepared_runtime(pid) {
+        if prepared.session == session && prepared.tag == tag && Some(prepared.start_filetime) == start {
+            return BackendResult { pid, success: true, message: "Executor ready.".to_string() };
+        }
+    }
+    state.clear_prepared(pid);
+
+    let began = Instant::now();
+    let mut tried_script_job = false;
+    loop {
+        let mut pipe = match Pipe::open(pid, &tag, 1500).await {
+            Ok(pipe) => pipe,
+            Err(error) => {
+                return BackendResult {
+                    pid,
+                    success: false,
+                    message: format!("Executor initialization failed: {error}"),
+                };
+            }
+        };
+        if let Err(error) = pipe.write_all(&[b'W'], 1500).await {
+            return BackendResult {
+                pid,
+                success: false,
+                message: format!("Executor initialization failed: {error}"),
+            };
+        }
+        let mut status = [0u8; 1];
+        if let Err(error) = pipe.read_exactly(&mut status, 1500).await {
+            return BackendResult {
+                pid,
+                success: false,
+                message: format!("Executor initialization failed: {error}"),
+            };
+        }
+        if status[0] != b'0' && status[0] != b'1' {
+            return BackendResult {
+                pid,
+                success: false,
+                message: "Executor initialization failed: the executor returned an invalid initialization status."
+                    .to_string(),
+            };
+        }
+        let message = match pipe.read_blob(1500).await {
+            Ok(message) => message,
+            Err(error) => {
+                return BackendResult {
+                    pid,
+                    success: false,
+                    message: format!("Executor initialization failed: {error}"),
+                };
+            }
+        };
+        drop(pipe);
+        if status[0] == b'1' {
+            let current = query_session(pid, &tag, 1500).await.unwrap_or(0);
+            if current == 0 || current != session {
+                return BackendResult {
+                    pid,
+                    success: false,
+                    message: "The game session changed during initialization. Try again when the new session is ready."
+                        .to_string(),
+                };
+            }
+            state.set_prepared(
+                pid,
+                PreparedRuntime {
+                    start_filetime: start.unwrap_or(0),
+                    tag: tag.clone(),
+                    session,
+                },
+            );
+            return BackendResult {
+                pid,
+                success: true,
+                message: if message.trim().is_empty() {
+                    "Executor initialization failed.".to_string()
+                } else {
+                    message
+                },
+            };
+        }
+        if !tried_script_job
+            && message == PENDING_SCRIPT_JOB_MESSAGE
+            && began.elapsed() < Duration::from_secs(15)
+        {
+            tried_script_job = true;
+            let probe = queue_source(state, pid, &tag, b"return true").await;
+            if probe.success {
+                state.set_prepared(
+                    pid,
+                    PreparedRuntime {
+                        start_filetime: start.unwrap_or(0),
+                        tag: tag.clone(),
+                        session,
+                    },
+                );
+                return BackendResult { pid, success: true, message: "Executor ready.".to_string() };
+            }
+        }
+        let pending = message == PENDING_GAME_MASK_MESSAGE || message == PENDING_SCRIPT_JOB_MESSAGE;
+        if !pending || began.elapsed() >= Duration::from_secs(15) {
+            return BackendResult {
+                pid,
+                success: false,
+                message: if message.trim().is_empty() {
+                    "Executor initialization failed.".to_string()
+                } else {
+                    message
+                },
+            };
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if clients::identity_for_pid(pid).map(|identity| identity.start_filetime) != start
+            || query_session(pid, &tag, 1500).await.unwrap_or(0) != session
+        {
+            return BackendResult {
+                pid,
+                success: false,
+                message: "The game session changed during initialization. Try again when the new session is ready."
+                    .to_string(),
+            };
+        }
+    }
+}
+
+async fn queue_source(state: &AppState, pid: u32, tag: &str, payload: &[u8]) -> BackendExecutionResult {
+    let lock = state.execution_lock(pid);
+    let _guard = lock.lock().await;
+    let mut pipe = match Pipe::open(pid, tag, 1500).await {
+        Ok(pipe) => pipe,
+        Err(error) => {
+            return BackendExecutionResult {
+                pid,
+                success: false,
+                message: format!("Executor pipe error: {error}"),
+                output: String::new(),
+            };
+        }
+    };
+    let mut header = [0u8; 5];
+    header[0] = b'A';
+    header[1..].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    if let Err(error) = pipe.write_all(&header, 1500).await {
+        return BackendExecutionResult {
+            pid,
+            success: false,
+            message: format!("Executor pipe error: {error}"),
+            output: String::new(),
+        };
+    }
+    if let Err(error) = pipe.write_all(payload, 1500).await {
+        return BackendExecutionResult {
+            pid,
+            success: false,
+            message: format!("Executor pipe error: {error}"),
+            output: String::new(),
+        };
+    }
+    let mut status = [0u8; 1];
+    if let Err(error) = pipe.read_exactly(&mut status, 1500).await {
+        return BackendExecutionResult {
+            pid,
+            success: false,
+            message: format!("Executor pipe error: {error}"),
+            output: String::new(),
+        };
+    }
+    if status[0] != b'0' && status[0] != b'1' {
+        return BackendExecutionResult {
+            pid,
+            success: false,
+            message: "Executor pipe error: the executor returned an invalid status byte.".to_string(),
+            output: String::new(),
+        };
+    }
+    let output = pipe.read_blob(1500).await.unwrap_or_default();
+    BackendExecutionResult {
+        pid,
+        success: status[0] == b'1',
+        message: if status[0] == b'1' { "Executed." } else { "Execution failed." }.to_string(),
+        output,
+    }
+}
+
+pub async fn execute(state: &AppState, pid: u32, source: &str) -> BackendExecutionResult {
+    let payload = source.as_bytes();
+    if payload.is_empty() || payload.len() > MAX_SCRIPT_BYTES {
+        return BackendExecutionResult {
+            pid,
+            success: false,
+            message: "Script must be between 1 byte and 10 MiB.".to_string(),
+            output: String::new(),
+        };
+    }
+    let recovery = Instant::now();
+    loop {
+        let preparation = prepare(state, pid).await;
+        if !preparation.success {
+            if is_session_transition_message(&preparation.message)
+                && recovery.elapsed() < Duration::from_secs(30)
+                && clients::identity_for_pid(pid).is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            return BackendExecutionResult {
+                pid,
+                success: false,
+                message: preparation.message,
+                output: String::new(),
+            };
+        }
+        let tag = resolve_tag(state, pid).await;
+        let result = queue_source(state, pid, &tag, payload).await;        if !result.success
+            && (is_session_transition_message(&result.message) || result.message.contains("pipe error"))
+            && recovery.elapsed() < Duration::from_secs(30)
+            && clients::identity_for_pid(pid).is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        }
+        if !result.success
+            && is_session_transition_message(&result.output)
+            && recovery.elapsed() < Duration::from_secs(30)
+            && clients::identity_for_pid(pid).is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        }
+        return result;
+    }
+}
+
+pub async fn poll_console(state: &AppState, pid: u32, after_id: u64) -> Vec<BackendConsoleMessage> {
+    if clients::identity_for_pid(pid).is_none() {
+        return Vec::new();
+    }
+    let tag = resolve_tag(state, pid).await;
+    let lock = state.execution_lock(pid);
+    let Ok(_guard) = tokio::time::timeout(Duration::from_millis(150), lock.lock()).await else {
+        return Vec::new();
+    };
+    let Ok(mut pipe) = Pipe::open(pid, &tag, 150).await else {
+        return Vec::new();
+    };
+    let mut request = [0u8; 9];
+    request[0] = b'O';
+    request[1..].copy_from_slice(&after_id.to_le_bytes());
+    if pipe.write_all(&request, 750).await.is_err() {
+        return Vec::new();
+    }
+    let mut count_bytes = [0u8; 4];
+    if pipe.read_exactly(&mut count_bytes, 750).await.is_err() {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes(count_bytes);
+    if count > 64 {
+        return Vec::new();
+    }
+    let mut results = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let mut header = [0u8; 9];
+        if pipe.read_exactly(&mut header, 750).await.is_err() {
+            return Vec::new();
+        }
+        let id = u64::from_le_bytes(header[0..8].try_into().unwrap());
+        let level = header[8];
+        let Ok(text) = pipe.read_blob(750).await else {
+            return Vec::new();
+        };
+        results.push(BackendConsoleMessage { pid, id, level, text });
+    }
+    results
+}
+
+pub async fn poll_errors(state: &AppState, pid: u32, after_id: u64) -> Vec<ScriptErrorInfo> {
+    if clients::identity_for_pid(pid).is_none() {
+        return Vec::new();
+    }
+    let tag = resolve_tag(state, pid).await;
+    let lock = state.execution_lock(pid);
+    let Ok(_guard) = tokio::time::timeout(Duration::from_millis(150), lock.lock()).await else {
+        return Vec::new();
+    };
+    let Ok(mut pipe) = Pipe::open(pid, &tag, 150).await else {
+        return Vec::new();
+    };
+    let mut request = [0u8; 9];
+    request[0] = b'R';
+    request[1..].copy_from_slice(&after_id.to_le_bytes());
+    if pipe.write_all(&request, 750).await.is_err() {
+        return Vec::new();
+    }
+    let mut count_bytes = [0u8; 4];
+    if pipe.read_exactly(&mut count_bytes, 750).await.is_err() {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes(count_bytes);
+    if count > 64 {
+        return Vec::new();
+    }
+    let mut results = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let mut header = [0u8; 9];
+        if pipe.read_exactly(&mut header, 750).await.is_err() {
+            return Vec::new();
+        }
+        let id = u64::from_le_bytes(header[0..8].try_into().unwrap());
+        let kind = match header[8] {
+            0 => ScriptErrorKind::Syntax,
+            1 => ScriptErrorKind::Runtime,
+            2 => ScriptErrorKind::Timeout,
+            3 => ScriptErrorKind::Environment,
+            _ => ScriptErrorKind::Internal,
+        };
+        let Ok(source) = pipe.read_blob(750).await else {
+            return Vec::new();
+        };
+        let Ok(message) = pipe.read_blob(750).await else {
+            return Vec::new();
+        };
+        let Ok(traceback) = pipe.read_blob(750).await else {
+            return Vec::new();
+        };
+        results.push(ScriptErrorInfo {
+            pid,
+            id,
+            kind,
+            source: if source.trim().is_empty() { "Synapse X User Script".to_string() } else { source },
+            message,
+            traceback,
+            timestamp_utc: now_rfc3339(),
+        });
+    }
+    results
+}
+
+pub async fn query_source(state: &AppState, pid: u32, source: &str) -> String {
+    if clients::identity_for_pid(pid).is_none() {
+        return String::new();
+    }
+    let tag = resolve_tag(state, pid).await;
+    let lock = state.execution_lock(pid);
+    let Ok(_guard) = tokio::time::timeout(Duration::from_millis(500), lock.lock()).await else {
+        return String::new();
+    };
+    let Ok(mut pipe) = Pipe::open(pid, &tag, 500).await else {
+        return String::new();
+    };
+    let payload = source.as_bytes();
+    let mut request = vec![0u8; 5 + payload.len()];
+    request[0] = b'X';
+    request[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    request[5..].copy_from_slice(payload);
+    if pipe.write_all(&request, 5000).await.is_err() {
+        return String::new();
+    }
+    let mut status = [0u8; 1];
+    if pipe.read_exactly(&mut status, 5000).await.is_err() {
+        return String::new();
+    }
+    let reply = pipe.read_blob(5000).await.unwrap_or_default();
+    if status[0] == b'1' { reply } else { String::new() }
+}
+
+pub async fn diagnostic(state: &AppState, pid: u32) -> Result<String, String> {
+    let tag = resolve_tag(state, pid).await;
+    let mut pipe = Pipe::open(pid, &tag, 1500)
+        .await
+        .map_err(|error| format!("Executor diagnostic request failed: {error}"))?;
+    pipe.blob_command(b'D', 1500)
+        .await
+        .map_err(|error| format!("Executor diagnostic request failed: {error}"))
+}
+
+pub async fn set_console_enabled(state: &AppState, pid: u32, enabled: bool) -> bool {
+    if clients::identity_for_pid(pid).is_none() {
+        return false;
+    }
+    let tag = resolve_tag(state, pid).await;
+    let lock = state.execution_lock(pid);
+    let Ok(_guard) = tokio::time::timeout(Duration::from_millis(150), lock.lock()).await else {
+        return false;
+    };
+    let Ok(mut pipe) = Pipe::open(pid, &tag, 150).await else {
+        return false;
+    };
+    if pipe
+        .write_all(&[b'C', if enabled { 1 } else { 0 }], 750)
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let mut ack = [0u8; 1];
+    if pipe.read_exactly(&mut ack, 750).await.is_err() {
+        return false;
+    }
+    ack[0] == b'1'
+}
+
+pub async fn attach(state: &AppState, pid: u32) -> BackendResult {
+    let runtimes = tokio::task::spawn_blocking(clients::discover_runtimes)
+        .await
+        .unwrap_or_default();
+    let Some(_runtime) = runtimes.into_iter().find(|runtime| runtime.pid == pid) else {
+        return BackendResult {
+            pid,
+            success: false,
+            message: "The selected Synapse X game runtime is no longer running.".to_string(),
+        };
+    };
+    if is_attached(state, pid).await {
+        let preparation = prepare(state, pid).await;
+        if !preparation.success {
+            return preparation;
+        }
+        state.ensure_client(pid);
+        return BackendResult { pid, success: true, message: "Executor already attached.".to_string() };
+    }
+
+    let Some(dll) = crate::services::inject::executor_dll() else {
+        return BackendResult {
+            pid,
+            success: false,
+            message: "The executor payload is not installed. Put synapse_x_executor.dll next to the application or in %LOCALAPPDATA%\\Synapse X\\payloads."
+                .to_string(),
+        };
+    };
+    let tag = crate::services::inject::tag_for_dll(&dll);
+    if let Err(error) = crate::services::inject::inject_library(pid, &dll) {
+        return BackendResult { pid, success: false, message: format!("Injection failed: {error}") };
+    }
+    let mut attached = false;
+    for _ in 0..20 {
+        if probe(pid, &tag, 750).await {
+            attached = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !attached {
+        return BackendResult {
+            pid,
+            success: false,
+            message: "The embedded executor was mapped, but its control pipe did not respond.".to_string(),
+        };
+    }
+    state.set_attached_tag(pid, &tag);
+    let preparation = prepare(state, pid).await;
+    if !preparation.success {
+        return preparation;
+    }
+    state.ensure_client(pid);
+    BackendResult { pid, success: true, message: "Executor attached.".to_string() }
+}

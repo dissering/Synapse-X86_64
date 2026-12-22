@@ -1,6 +1,6 @@
 # Synapse X (x86-64)
 
-Windows x86-64 Synapse X release packaged as a single `Synapse.X.exe`, with the built-in **Synapse v2.7** Luau decompiler, V3 `syn` / `syn.crypt` libraries, and a structured script error console. The shipped UI is the Svelte 5 + Tauri 2 app in `ui-tauri` (WebView2); the original WinForms UI in `ui/synapse-x` is kept as a fallback build.
+Windows x86-64 Synapse X: a Rust executor with the modified Luau environment and V3 `syn` / `syn.crypt` libraries, the built-in **Synapse v2.7** Luau decompiler, and a **Svelte 5 + Tauri 2** desktop UI rendered in WebView2. The UI lives in `ui-tauri`; it is the only UI. The original WinForms UI is retired and no longer part of the build.
 
 > [!CAUTION]
 > Use at your own risk. This project is not affiliated with Roblox Corporation, and third-party executors may violate Roblox's Terms of Use and lead to account action. Before redistributing, read [NOTICE.txt](NOTICE.txt) and the bundled AGPL/MIT license texts.
@@ -8,31 +8,31 @@ Windows x86-64 Synapse X release packaged as a single `Synapse.X.exe`, with the 
 > [!IMPORTANT]
 > Need help? Start with [BUILD.txt](BUILD.txt) for full build notes and [NOTICE.txt](NOTICE.txt) for attribution and license terms. For a ready-to-run build, download the [latest release](https://github.com/dissering/Synapse-X86_64/releases/latest).
 
+## What is in the box
 
-## Download
+| Piece | Where | What it does |
+| --- | --- | --- |
+| Executor | `rust/crates/synapse-x-executor` | Named-pipe control server, Luau environment, renderer, decompiler bridge |
+| Luau environment | `rust/env` | `syn` / `syn.crypt` V3 API, `Drawing`, `saveinstance`, Roblox shims |
+| Decompiler | `rust/vendor/synapse-decompiler` | Synapse v2.7, embedded in the executor |
+| Desktop UI | `ui-tauri` | Svelte 5 + TypeScript frontend, Tauri 2 shell; windows for editor, console, options, script hub, client manager and account key |
+| Editor assets | `ui-tauri/public/editor` | `ace.js`, `mode-lua.js`, `ext-language_tools.js`, `editor.html` |
+| CLVM mirror | `rust/crates/clvm-*` | Luau compiler and register VM in Rust |
 
-| Item | Detail |
-| --- | --- |
-| Source | [Latest release](https://github.com/dissering/Synapse-X86_64/releases/latest) |
-| Artifact | One self-contained `Synapse.X.exe` |
-| Updates | Automatic, SHA-256-verified |
-| Recipient runtime | [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) |
-
-> [!NOTE]
-> The release EXE bundles the .NET runtime, the executor DLL, and the built-in Synapse v2.7 decompiler. Recipient systems still need WebView2.
+The UI talks to the executor over its named control pipe `\\.\pipe\elixir_lua_<tag>_<pid>`: probe (`P`), version (`V`), identity/session (`I`), environment init (`W`), execute (`A`), console output (`O`), script errors (`R`), console enabled (`C`), synchronous source query (`X`) and diagnostics (`D`). The Tauri commands are listed in `ui-tauri/README.md`.
 
 ## Requirements
 
 | Requirement | Notes |
 | --- | --- |
 | Windows 10/11 x64 | Runs as the invoking user; no elevation is requested |
-| [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) | Runs the UI |
+| [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) | Runs the Tauri UI (present on current Windows) |
 | [Rust](https://www.rust-lang.org/tools/install) 1.85+ | With Cargo and the `clippy` component |
 | [Visual Studio 2022 C++ Build Tools](https://visualstudio.microsoft.com/vs/community/) | x64 C++ tools |
 | [CMake](https://cmake.org/download/) 3.20+ | Used by the offline test harness |
-| [.NET SDK](https://dotnet.microsoft.com/download) 6.0+ | Builds the .NET 6 Windows UI |
+| [.NET SDK](https://dotnet.microsoft.com/download) 6.0+ | Runs the theme merge test |
 | [Git](https://git-scm.com/downloads) and [PowerShell](https://learn.microsoft.com/powershell/scripting/install/installing-powershell) | Checkout and build scripts |
-| [Node.js](https://nodejs.org/) 20+ | Builds the Svelte frontend in `ui-tauri` (and the editor completion checks) |
+| [Node.js](https://nodejs.org/) 20+ and npm | Builds the Svelte frontend in `ui-tauri` |
 
 > [!TIP]
 > The build scripts fetch pinned [Luau 0.750](https://github.com/luau-lang/luau/tree/0.750) and, for strict Luau checks, [luau-lsp 1.71.0](https://github.com/JohnnyMorganz/luau-lsp/releases/tag/1.71.0) automatically. You do not need to install them by hand.
@@ -47,20 +47,15 @@ Run from the repository root in PowerShell:
    .\scripts\build-luau-0750.ps1
    ```
 
-2. Run the offline test harness and completion sync.
+2. Run the offline test harness, strict Luau checks and the theme merge test.
 
    ```powershell
    .\tests\run-offline-tests.ps1
-   ```
-
-3. Run the strict Luau checks and the theme merge test.
-
-   ```powershell
    .\tests\check-luau-strict.ps1
    .\tests\check-theme-merge.ps1
    ```
 
-4. Test, lint, and build the Rust executor.
+3. Test, lint and build the Rust executor.
 
    ```powershell
    Push-Location .\rust
@@ -70,17 +65,23 @@ Run from the repository root in PowerShell:
    Pop-Location
    ```
 
-5. Build the UI release. The Svelte 5 + Tauri 2 UI is the shipped UI; the WinForms build stays as a fallback.
+4. Build the UI and stage the release.
 
    ```powershell
-   # Shipped UI (Svelte 5 + Tauri 2):
    .\build-tauri.ps1 -SkipNativeBuild -RuntimeDll .\rust\target\release\synapse_x_executor.dll
-
-   # Fallback UI (WinForms), still supported:
-   .\build-ui.ps1 -SkipNativeBuild -RuntimeDll .\rust\target\release\synapse_x_executor.dll
    ```
 
-   `build-tauri.ps1` runs `npm ci` (or `npm install` when `node_modules` is absent), `npm run build`, then the Tauri build (or `cargo build --release` when the Tauri CLI is unavailable). If npm or the Tauri CLI cannot be reached offline it says so and falls back to `build-ui.ps1` unless `-NoFallback` is passed.
+   `build-tauri.ps1` installs `ui-tauri/node_modules` with `npm ci` (or `npm install` when `node_modules` is absent), runs `npm run build`, then the Tauri build (or `cargo build --release` in `ui-tauri/src-tauri` when the Tauri CLI is unavailable). It copies the executable to `release\Synapse X.exe` and the executor DLL next to it as `release\synapse_x_executor.dll`. If `release\Synapse X.exe` is locked by a running instance, the Tauri build stays in `ui-tauri/src-tauri/target/release` and a warning is printed.
+
+   Frontend-only and dev commands:
+
+   ```powershell
+   cd ui-tauri
+   npm install
+   npm run build      # Svelte frontend into dist/
+   npm run check      # svelte-check
+   npm run tauri dev  # run the app
+   ```
 
 ### CLVM (Rust)
 
@@ -93,8 +94,7 @@ cargo run --release -p clvm-cli -- --tests
 
 The conformance suite prints `CLVM conformance: 386/386 passed, 0 failed`.
 
-The Roblox bridge that hosted the C++ environment is the Rust mirror in
-`rust/crates/roblox-bridge`; the C++ copy is retired. From `rust/`:
+The Roblox bridge that hosted the C++ environment is the Rust mirror in `rust/crates/roblox-bridge`; the C++ copy is retired. From `rust/`:
 
 ```powershell
 cargo test -p roblox-bridge
@@ -104,42 +104,51 @@ cargo test -p roblox-bridge
 
 | Path | What it is |
 | --- | --- |
-| `release/Synapse X.exe` | Tauri build (shipped UI). The executor DLL sits next to it as `release/synapse_x_executor.dll`; it is also found in `%LOCALAPPDATA%\Synapse X\payloads` or via `SYNAPSE_X_EXECUTOR_DLL` |
-| `build-ui.ps1` output | WinForms fallback: `release/Synapse X.exe`, a single compressed, ReadyToRun file with the executor DLL and built-in Synapse v2.7 decompiler embedded; no sidecar `Injector.dll` or separate decompiler files are required |
+| `release/Synapse X.exe` | Tauri executable (Svelte UI) |
+| `release/synapse_x_executor.dll` | Executor payload that sits next to it; it is also found in `%LOCALAPPDATA%\Synapse X\payloads` or via `SYNAPSE_X_EXECUTOR_DLL` |
+| `ui-tauri/dist/` | Compiled frontend assets |
+| `ui-tauri/src-tauri/target/release/bundle/` | Optional NSIS/MSI installers |
+
+## Run
+
+Start `release\Synapse X.exe`, or `npm run tauri dev` from `ui-tauri`. The main window opens the editor; the console window follows the **Show Console** option, and the other windows open from the editor's buttons. Settings, tabs, scripts, auto-exec files and themes live under `%LOCALAPPDATA%\Synapse X`.
 
 ## Verify
 
 1. Run the build steps above and confirm every command exits `0`.
-2. Confirm the release folder contains only `Synapse X.exe` and print its size and SHA-256.
+2. Confirm the release folder contains exactly the executable and the executor DLL, and print their sizes and SHA-256 hashes.
 
    ```powershell
-   $entries = @(Get-ChildItem -LiteralPath .\release -Force)
-   if ($entries.Count -ne 1 -or $entries[0].Name -ne 'Synapse X.exe') {
-       throw "release folder must contain only Synapse X.exe: $($entries.Name -join ', ')"
+   $entries = @(Get-ChildItem -LiteralPath .\release -Force | Sort-Object Name)
+   $names = $entries.Name
+   if ($names -ne @('Synapse X.exe', 'synapse_x_executor.dll')) {
+       throw "unexpected release contents: $($names -join ', ')"
    }
-   $exe = $entries[0]
-   $hash = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-   Write-Output "asset=$($exe.Name)"
-   Write-Output "bytes=$($exe.Length)"
-   Write-Output "sha256=$hash"
+   foreach ($file in $entries) {
+       $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+       Write-Output "asset=$($file.Name) bytes=$($file.Length) sha256=$hash"
+   }
    ```
 
-   Expected output starts with `asset=Synapse X.exe`, followed by `bytes=` and `sha256=` lines.
+   Expected output has one `asset=Synapse X.exe` line and one `asset=synapse_x_executor.dll` line, each with `bytes=` and `sha256=`.
+
+3. Open the app, press **Attach** with a game running, and confirm the console shows the executor output. Attach failures are reported in the UI instead of being hidden.
 
 > [!NOTE]
-> [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs the same chain on `windows-latest` (Luau build, offline tests, strict Luau checks, theme merge test, Rust tests, clippy, executor DLL build) using `--locked` for Cargo. It then builds the Tauri UI (`ui-tauri` job: Node 20, `npm ci`, `npm run build`, `cargo check`, `build-tauri.ps1`) and keeps the WinForms single-file publish as a fallback job (`ui-winforms`, with its single-asset `release/` check). Tags matching `v*` publish the Tauri `release/Synapse X.exe` (plus `synapse_x_executor.dll`) with its SHA-256 in the release notes, or the WinForms exe when the Tauri artifact is missing.
+> [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs the same chain on `windows-latest`: pinned Luau build, offline tests, strict Luau checks, theme merge test, Rust tests, clippy, executor DLL build, then the `ui-tauri` job (Node 20, `npm ci`, `npm run build`, `cargo check`, `build-tauri.ps1`) and its release-asset check. Tags matching `v*` publish the Tauri `release/Synapse X.exe` plus `synapse_x_executor.dll`, with the SHA-256 in the release notes.
 
 ## What is verified / not verified
 
 **Verified by the offline harness and CI workflow**
 
-- The Windows CI workflow builds pinned Luau 0.750, runs the offline test harness and completion check, runs strict Luau checks, runs the theme merge test, runs Rust crate tests and clippy with warnings denied, builds the executor DLL, builds the single-file release, and verifies `release/` contains only `Synapse X.exe`.
-- Cargo and NuGet restore dependencies from the pinned project manifests.
+- CI builds pinned Luau 0.750, runs the offline test harness and completion sync, the strict Luau checks, the theme merge test, Rust crate tests and clippy with warnings denied, and the executor DLL build.
+- CI builds the Svelte frontend, runs `cargo check --locked` for the Tauri shell, builds the Tauri release and verifies the release assets.
+- Cargo restores dependencies from the pinned manifests and `Cargo.lock` files.
 
 **Not verified here**
 
 - No local build or test transcript is recorded in this README; run the steps above or check the latest CI run for current results.
-- The offline harness does not exercise a live Roblox client.
+- The offline harness does not exercise a live Roblox client, so injection, pipe traffic and window capture against a real game are not covered.
 - [NOTICE.txt](NOTICE.txt) records that no game save was run for the bundled UniversalSynSaveInstance integration.
 
 ## Synapse MCP
@@ -150,7 +159,7 @@ cargo test -p roblox-bridge
 
 See [NOTICE.txt](NOTICE.txt) for full attribution and license terms before redistribution. Key points:
 
-- The UI is adapted from SammyC's Synapse-ZUI (MIT license in `ui/synapse-x/LICENSE.txt`).
+- The UI is adapted from SammyC's Synapse-ZUI (MIT license in `ui-tauri/LICENSE-Synapse-ZUI.txt`).
 - The built-in Synapse v2.7 decompiler is derived from Tovek V2.7 (MIT license in `rust/vendor/synapse-decompiler/LICENSE.txt`).
 - The bundled UniversalSynSaveInstance integration is AGPL v3; `Drawing.luau` had no upstream license at download time and redistribution permission has not been established here.
 

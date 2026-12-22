@@ -1,0 +1,15 @@
+pub mod backend;
+pub mod capture;
+pub mod clients;
+pub mod console;
+pub mod inject;
+pub mod mcp;
+pub mod monitor;
+pub mod paths;
+pub mod pipe;
+pub mod scripthub;
+pub mod scripts;
+pub mod settings;
+pub mod tabs;
+pub mod theme;
+pub mod windows;

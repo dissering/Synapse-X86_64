@@ -1465,37 +1465,14 @@ getsynasset = getcustomasset
                                                                               
             
                                                                               
-local BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-local BASE64_INDEX = {}
-for index = 1, #BASE64 do
-    BASE64_INDEX[BASE64:sub(index, index)] = index - 1
-end
-
 publish("base64encode", function(data)
     assert(type(data) == "string", "base64encode expects a string")
     if synx.has("base64encode") then
         return synx.native("base64encode", data)
     end
-    local output = {}
-    local accumulator, bits = 0, 0
-    for index = 1, #data do
-        accumulator = accumulator * 256 + data:byte(index)
-        bits += 8
-        while bits >= 6 do
-            bits -= 6
-            local value = math.floor(accumulator / 2 ^ bits) % 64
-            output[#output + 1] = BASE64:sub(value + 1, value + 1)
-        end
-        accumulator = accumulator % 2 ^ bits
-    end
-    if bits > 0 then
-        local value = accumulator * 2 ^ (6 - bits) % 64
-        output[#output + 1] = BASE64:sub(value + 1, value + 1)
-    end
-    while #output % 4 ~= 0 do
-        output[#output + 1] = "="
-    end
-    return table.concat(output)
+    local encoded, reason = __synx_base64_encode_raw(data)
+    if encoded == nil then error(reason, 2) end
+    return encoded
 end)
 
 publish("base64decode", function(data)
@@ -1503,41 +1480,9 @@ publish("base64decode", function(data)
     if synx.has("base64decode") then
         return synx.native("base64decode", data)
     end
-                                                                               
-                                                                
-    data = data:gsub("%s", "")
-    local body, padding = data:match("^([A-Za-z0-9+/]*)(=*)$")
-    assert(body and #padding <= 2, "invalid base64 characters or padding")
-    local remainder = #body % 4
-    assert(remainder ~= 1, "invalid base64 length")
-    if #padding > 0 then
-        assert(#data % 4 == 0 and #padding == (4 - remainder) % 4,
-            "invalid base64 padding")
-    end
-    if remainder == 2 then
-        assert(BASE64_INDEX[body:sub(-1)] % 16 == 0, "invalid base64 trailing bits")
-    elseif remainder == 3 then
-        assert(BASE64_INDEX[body:sub(-1)] % 4 == 0, "invalid base64 trailing bits")
-    end
-    local output = {}
-    local accumulator, bits = 0, 0
-    for index = 1, #data do
-        local character = data:sub(index, index)
-        if character == "=" then
-            break
-        end
-        local value = BASE64_INDEX[character]
-        if value then
-            accumulator = accumulator * 64 + value
-            bits += 6
-            if bits >= 8 then
-                bits -= 8
-                output[#output + 1] = string.char(math.floor(accumulator / 2 ^ bits) % 256)
-                accumulator = accumulator % 2 ^ bits
-            end
-        end
-    end
-    return table.concat(output)
+    local decoded, reason = __synx_base64_decode_raw(data)
+    if decoded == nil then error(reason, 2) end
+    return decoded
 end)
 
                                                                         
@@ -1552,69 +1497,14 @@ base64 = { encode = base64encode, decode = base64decode }
 base64_encode = base64encode
 base64_decode = base64decode
 
-local MAX_CODEC_BYTES = 4 * 1024 * 1024
-
 publish("lz4compress", function(data)
     if synx.has("lz4compress") then
         return synx.native("lz4compress", data)
     end
     assert(type(data) == "string", "lz4compress expects a string")
-    local length = #data
-    assert(length <= MAX_CODEC_BYTES, "LZ4 input exceeds 4 MiB")
-    local output, recent = {}, {}
-    local function extra_length(remaining)
-        while remaining >= 255 do
-            output[#output + 1] = string.char(255)
-            remaining -= 255
-        end
-        output[#output + 1] = string.char(remaining)
-    end
-    local function word(position)
-        local a, b, c, d = data:byte(position, position + 3)
-        return a + b * 256 + c * 65536 + d * 16777216
-    end
-    local function bucket(key)
-        return bit32.bxor((key % 65536) * 251, math.floor(key / 65536) * 4051) % 65536
-    end
-    local anchor, position = 1, 1
-                                                                               
-                                                                             
-    while position <= length - 11 do
-        local key = word(position)
-        local slot = bucket(key)
-        local candidate = recent[slot]
-        recent[slot] = position
-        if candidate and position - candidate <= 65535 and word(candidate) == key then
-            local match_length = 4
-            while position + match_length <= length - 5
-                and data:byte(candidate + match_length) == data:byte(position + match_length) do
-                match_length += 1
-            end
-            local literals = position - anchor
-            local match_code = match_length - 4
-            output[#output + 1] = string.char(math.min(literals, 15) * 16 + math.min(match_code, 15))
-            if literals >= 15 then extra_length(literals - 15) end
-            output[#output + 1] = data:sub(anchor, position - 1)
-            local offset = position - candidate
-            output[#output + 1] = string.char(offset % 256, math.floor(offset / 256))
-            if match_code >= 15 then extra_length(match_code - 15) end
-            position += match_length
-            anchor = position
-            if position <= length - 11 then
-                for prior = position - 2, position - 1 do
-                    local prior_key = word(prior)
-                    recent[bucket(prior_key)] = prior
-                end
-            end
-        else
-            position += 1
-        end
-    end
-    local literals = length - anchor + 1
-    output[#output + 1] = string.char(math.min(literals, 15) * 16)
-    if literals >= 15 then extra_length(literals - 15) end
-    output[#output + 1] = data:sub(anchor)
-    return table.concat(output)
+    local compressed, reason = __synx_lz4_compress_raw(data)
+    if compressed == nil then error(reason, 2) end
+    return compressed
 end)
 
 publish("lz4decompress", function(data, size)
@@ -1622,80 +1512,9 @@ publish("lz4decompress", function(data, size)
         return synx.native("lz4decompress", data, size)
     end
     assert(type(data) == "string", "lz4decompress expects a string")
-    if size ~= nil then
-        assert(type(size) == "number" and size >= 0 and size <= MAX_CODEC_BYTES and size % 1 == 0,
-            "lz4decompress expects an integer size between 0 and 4 MiB")
-    end
-
-    local position = 1
-    local limit = size or MAX_CODEC_BYTES
-    local output = buffer.create(limit)
-    local written = 0
-    local input_length = #data
-    assert(input_length > 0, "truncated LZ4 block")
-    assert(input_length <= MAX_CODEC_BYTES + math.floor(MAX_CODEC_BYTES / 255) + 16,
-        "LZ4 input exceeds block limit")
-    while position <= input_length do
-        local token = data:byte(position)
-        position += 1
-        local literal_length = math.floor(token / 16)
-        if literal_length == 15 then
-            local extra
-            repeat
-                if position > input_length then
-                    error("truncated LZ4 literal length", 2)
-                end
-                extra = data:byte(position)
-                position += 1
-                literal_length += extra
-            until extra ~= 255
-        end
-        if position + literal_length - 1 > input_length then
-            error("truncated LZ4 literals", 2)
-        end
-        if literal_length > limit - written then error("LZ4 output exceeds requested size", 2) end
-        buffer.writestring(output, written, data:sub(position, position + literal_length - 1))
-        written += literal_length
-        position += literal_length
-        if position > input_length then
-            break
-        end
-        if position + 1 > input_length then
-            error("truncated LZ4 match offset", 2)
-        end
-        local offset = data:byte(position) + data:byte(position + 1) * 256
-        position += 2
-        if offset == 0 or offset > written then
-            error("invalid LZ4 match offset", 2)
-        end
-        local match_length = token % 16 + 4
-        if token % 16 == 15 then
-            local extra
-            repeat
-                if position > input_length then
-                    error("truncated LZ4 match length", 2)
-                end
-                extra = data:byte(position)
-                position += 1
-                match_length += extra
-            until extra ~= 255
-        end
-        if match_length > limit - written then error("LZ4 output exceeds requested size", 2) end
-        local source = written - offset
-        while match_length > 0 do
-                                                                         
-                                                                                
-            local count = math.min(written - source, match_length)
-            buffer.copy(output, written, output, source, count)
-            written += count
-            match_length -= count
-        end
-        if position > input_length then error("LZ4 block is missing final literals", 2) end
-    end
-    if size ~= nil and written ~= size then
-        error("LZ4 decompressed size mismatch", 2)
-    end
-    return buffer.readstring(output, 0, written)
+    local decompressed, reason = __synx_lz4_decompress_raw(data, size)
+    if decompressed == nil then error(reason, 2) end
+    return decompressed
 end)
 
                                                                               
@@ -12881,135 +12700,31 @@ end
 ------------------------------------------------------------------------
 -- bit library
 ------------------------------------------------------------------------
-do
-    local MOD = 4294967296
-    local function tobit(value)
-        local number = tonumber(value)
-        assert(type(number) == "number", "number expected")
-        if number ~= number or number == math.huge or number == -math.huge then return 0 end
-        local integer = number >= 0 and math.floor(number) or math.ceil(number)
-        return integer % MOD
+local function strict(native)
+    return function(...)
+        local result, reason = native(...)
+        if result == nil then error(reason, 2) end
+        return result
     end
-    local function divide(a, b)
-        if b == 0 then return 0 end
-        local quotient, remainder = 0, 0
-        for bit = 31, 0, -1 do
-            local weight = 2 ^ bit
-            local digit = math.floor(a / weight) % 2
-            remainder = remainder * 2 + digit
-            if remainder >= b then
-                remainder = remainder - b
-                quotient = quotient + weight
-            end
-        end
-        return quotient
-    end
-    local function multiply(a, b)
-        local a_low = a % 65536
-        local a_high = (a - a_low) / 65536
-        local b_low = b % 65536
-        local b_high = (b - b_low) / 65536
-        local low = a_low * b_low
-        local middle = a_low * b_high + a_high * b_low
-        return (low + (middle % 65536) * 65536) % MOD
-    end
-    local function variadic(operation)
-        return function(...)
-            local count = select("#", ...)
-            if count == 0 then return 0 end
-            local result = nil
-            for index = 1, count do
-                local value = select(index, ...)
-                local number = tonumber(value)
-                if type(number) == "number" then
-                    local current = tobit(number)
-                    if result == nil then result = current else result = operation(result, current) end
-                end
-            end
-            if result == nil then return 0 end
-            return result % MOD
-        end
-    end
-    local function shift_count(value)
-        local number = tonumber(value)
-        assert(type(number) == "number", "number expected")
-        if number ~= number or number == math.huge or number == -math.huge then return 0 end
-        local integer = number >= 0 and math.floor(number) or math.ceil(number)
-        return integer % 32
-    end
-    local function bnot(value) return (MOD - 1) - tobit(value) end
-    local function bswap(value)
-        local current = tobit(value)
-        local b0 = current % 256
-        local b1 = math.floor(current / 256) % 256
-        local b2 = math.floor(current / 65536) % 256
-        local b3 = math.floor(current / 16777216) % 256
-        return b0 * 16777216 + b1 * 65536 + b2 * 256 + b3
-    end
-    local function ror(value, count_value)
-        local current = tobit(value)
-        local count = shift_count(count_value)
-        if count == 0 then return current end
-        local half = 2 ^ count
-        return math.floor(current / half) + (current % half) * (MOD / half)
-    end
-    local function rol(value, count_value)
-        local current = tobit(value)
-        local count = shift_count(count_value)
-        if count == 0 then return current end
-        local half = MOD / (2 ^ count)
-        return (current % half) * (2 ^ count) + math.floor(current / half)
-    end
-    local function lshift(value, count_value)
-        local current = tobit(value)
-        local count = shift_count(count_value)
-        if count == 0 then return current end
-        return (current % (MOD / (2 ^ count))) * (2 ^ count)
-    end
-    local function rshift(value, count_value)
-        local current = tobit(value)
-        local count = shift_count(count_value)
-        if count == 0 then return current end
-        return math.floor(current / (2 ^ count))
-    end
-    local function arshift(value, count_value)
-        local current = tobit(value)
-        local count = shift_count(count_value)
-        local signed = current >= 2147483648 and (current - MOD) or current
-        if count == 0 then return current end
-        return math.floor(signed / (2 ^ count)) % MOD
-    end
-    local function tohex(value)
-        local current = tobit(value)
-        local digits = "0123456789abcdef"
-        local out = {}
-        for index = 1, 8 do
-            local place = 16 ^ (8 - index)
-            local nibble = math.floor(current / place) % 16
-            out[index] = string.sub(digits, nibble + 1, nibble + 1)
-        end
-        return table.concat(out)
-    end
-    local function tobit_value(value) return tobit(value) end
-    bit = {
-        badd = variadic(function(a, b) return (a + b) % MOD end),
-        bsub = variadic(function(a, b) return (a - b) % MOD end),
-        bmul = variadic(multiply),
-        bdiv = variadic(divide),
-        band = variadic(function(a, b) return bit32.band(a, b) end),
-        bor = variadic(function(a, b) return bit32.bor(a, b) end),
-        bxor = variadic(function(a, b) return bit32.bxor(a, b) end),
-        bnot = bnot,
-        bswap = bswap,
-        ror = ror,
-        rol = rol,
-        lshift = lshift,
-        rshift = rshift,
-        arshift = arshift,
-        tohex = tohex,
-        tobit = tobit_value,
-    }
 end
+bit = {
+    badd = __synx_bit_badd,
+    bsub = __synx_bit_bsub,
+    bmul = __synx_bit_bmul,
+    bdiv = __synx_bit_bdiv,
+    band = __synx_bit_band,
+    bor = __synx_bit_bor,
+    bxor = __synx_bit_bxor,
+    bnot = strict(__synx_bit_bnot),
+    bswap = strict(__synx_bit_bswap),
+    ror = strict(__synx_bit_ror),
+    rol = strict(__synx_bit_rol),
+    lshift = strict(__synx_bit_lshift),
+    rshift = strict(__synx_bit_rshift),
+    arshift = strict(__synx_bit_arshift),
+    tohex = strict(__synx_bit_tohex),
+    tobit = strict(__synx_bit_tobit),
+}
 
 ------------------------------------------------------------------------
 -- bytecode disassembler
