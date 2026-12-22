@@ -13,6 +13,8 @@ use guest::memory::{read_ptr, read_u32, read_window, write_ptr, write_raw};
 
 use crate::logging::trace;
 
+use super::last_winhttp_error;
+
 const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
 const SET_FIELD_RVA: usize = 0x236_4694;
 const PUSH_LSTRING_RVA: usize = 0x236_4f3d;
@@ -33,7 +35,14 @@ const HTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 const HTTP_QUERY_STATUS_TEXT: u32 = 20;
 const HTTP_QUERY_CONTENT_LENGTH: u32 = 5;
 const OPTION_DECOMPRESSION: u32 = 118;
-const MODULE_PIN_FLAGS: u32 = 0x0000_0004 | 0x0000_0001;                      
+const MODULE_PIN_FLAGS: u32 = 0x0000_0004 | 0x0000_0001;
+// WinHTTP timeout arguments are resolve, connect, send, receive in ms.
+// Receive covers the whole response read, so keep it generous; cancellation
+// still works because the Lua poll path can retire the job at any time.
+const TIMEOUT_RESOLVE_MS: i32 = 5_000;
+const TIMEOUT_CONNECT_MS: i32 = 15_000;
+const TIMEOUT_SEND_MS: i32 = 30_000;
+const TIMEOUT_RECEIVE_MS: i32 = 60_000;
 
 
                                                                        
@@ -79,12 +88,12 @@ fn wide(text: &str) -> Vec<u16> { text.encode_utf16().chain(std::iter::once(0)).
 struct Handle(usize);
 impl Handle {
     fn new(value: usize) -> Result<Self, String> {
-        if value == 0 { Err(format!("WinHTTP failed: {}", std::io::Error::last_os_error())) } else { Ok(Self(value)) }
+        if value == 0 { Err(last_winhttp_error()) } else { Ok(Self(value)) }
     }
 }
 impl Drop for Handle { fn drop(&mut self) { unsafe { WinHttpCloseHandle(self.0); } } }
 fn check(success: i32) -> Result<(), String> {
-    if success != 0 { Ok(()) } else { Err(format!("WinHTTP failed: {}", std::io::Error::last_os_error())) }
+    if success != 0 { Ok(()) } else { Err(last_winhttp_error()) }
 }
 
 struct UrlParts { secure: bool, host: String, port: u16, path: String }
@@ -309,9 +318,13 @@ fn send_request(url: &str, method: &str, body: &[u8], headers: &str) -> Result<R
     if !valid_headers(headers) {
         return Err("invalid HTTP headers".into());
     }
-    let session = Handle::new(unsafe { WinHttpOpen(wide("synx/v2.1.3b").as_ptr(),
+    // Luarmor's second stage only serves the real loader to the Roblox client
+    // agent; any other User-Agent gets a chunk that kicks the player as an
+    // unsupported executor. Match the agent Roblox's own HttpGet sends.
+    let session = Handle::new(unsafe { WinHttpOpen(wide("Roblox/WinInet").as_ptr(),
         session_access_type(&url.host), null(), null(), 0) })?;
-    check(unsafe { WinHttpSetTimeouts(session.0, 5000, 5000, 10000, 10000) })?;
+    check(unsafe { WinHttpSetTimeouts(session.0, TIMEOUT_RESOLVE_MS,
+        TIMEOUT_CONNECT_MS, TIMEOUT_SEND_MS, TIMEOUT_RECEIVE_MS) })?;
     let connection = Handle::new(unsafe { WinHttpConnect(session.0, wide(&url.host).as_ptr(), url.port, 0) })?;
     let request = Handle::new(unsafe { WinHttpOpenRequest(connection.0, wide(method).as_ptr(), wide(&url.path).as_ptr(), null(), null(), null(), if url.secure { SECURE } else { 0 }) })?;
     let decompression = 3u32;                       

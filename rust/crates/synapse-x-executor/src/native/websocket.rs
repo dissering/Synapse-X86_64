@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use guest::layout::{LS_BASE, LS_TOP, TAG_BOOLEAN, TAG_NUMBER, TAG_STRING, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
 use guest::memory::{read_ptr, read_u32, read_window, write_ptr, write_raw};
 
+use super::last_winhttp_error;
+
 const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
 const SET_FIELD_RVA: usize = 0x236_4694;
 const PUSH_LSTRING_RVA: usize = 0x236_4f3d;
@@ -24,6 +26,12 @@ const UTF8_MESSAGE: u32 = 2;
 const MAX_MESSAGE: usize = 1024 * 1024;
 const MAX_EVENTS: usize = 64;
 const ERROR_WINHTTP_TIMEOUT: u32 = 12002;
+// Resolve, connect, send, receive in ms. The receive loop retries on timeout,
+// so a long receive window does not delay a requested close.
+const TIMEOUT_RESOLVE_MS: i32 = 5_000;
+const TIMEOUT_CONNECT_MS: i32 = 15_000;
+const TIMEOUT_SEND_MS: i32 = 30_000;
+const TIMEOUT_RECEIVE_MS: i32 = 60_000;
 
 
 #[link(name = "winhttp")]
@@ -47,12 +55,12 @@ fn wide(value: &str) -> Vec<u16> { value.encode_utf16().chain(std::iter::once(0)
 struct Handle(usize);
 impl Handle {
     fn new(value: usize) -> Result<Self, String> {
-        if value == 0 { Err(format!("WinHTTP: {}", std::io::Error::last_os_error())) } else { Ok(Self(value)) }
+        if value == 0 { Err(last_winhttp_error()) } else { Ok(Self(value)) }
     }
 }
 impl Drop for Handle { fn drop(&mut self) { unsafe { WinHttpCloseHandle(self.0); } } }
 fn check(ok: i32) -> Result<(), String> {
-    if ok != 0 { Ok(()) } else { Err(format!("WinHTTP: {}", std::io::Error::last_os_error())) }
+    if ok != 0 { Ok(()) } else { Err(last_winhttp_error()) }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -151,8 +159,11 @@ fn sockets() -> &'static Mutex<HashMap<u64, Arc<Socket>>> { SOCKETS.get_or_init(
 
 fn connect(url: &str) -> Result<u64, String> {
     let url = parse_url(url)?;
-    let session = Handle::new(unsafe { WinHttpOpen(wide("synx/v2.1.3b").as_ptr(), 0, null(), null(), 0) })?;
-    check(unsafe { WinHttpSetTimeouts(session.0, 5000, 5000, 10000, 10000) })?;
+    // Same client agent as the HTTP path so services that whitelist Roblox
+    // recognise the WebSocket handshake too.
+    let session = Handle::new(unsafe { WinHttpOpen(wide("Roblox/WinInet").as_ptr(), 0, null(), null(), 0) })?;
+    check(unsafe { WinHttpSetTimeouts(session.0, TIMEOUT_RESOLVE_MS,
+        TIMEOUT_CONNECT_MS, TIMEOUT_SEND_MS, TIMEOUT_RECEIVE_MS) })?;
     let connection = Handle::new(unsafe { WinHttpConnect(session.0, wide(&url.host).as_ptr(), url.port, 0) })?;
     let request = Handle::new(unsafe { WinHttpOpenRequest(connection.0, wide("GET").as_ptr(), wide(&url.path).as_ptr(), null(), null(), null(), if url.secure { SECURE } else { 0 }) })?;
     check(unsafe { WinHttpSetOption(request.0, UPGRADE_TO_WEB_SOCKET, null(), 0) })?;

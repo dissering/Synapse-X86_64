@@ -72,7 +72,10 @@ namespace Synapse_X
         private void CreateSearchControls()
         {
             ScriptHubBox.Location = new Point(12, 73);
-            ScriptHubBox.Size = new Size(133, 239);
+            // The form is 390 px tall (Form3.Designer.cs ClientSize). The list
+            // runs down to the paging row, which now sits level with the
+            // Execute/Close row so the left column uses its full height.
+            ScriptHubBox.Size = new Size(133, 270);
             DisplayBox.Location = new Point(151, 73);
             DisplayBox.Size = new Size(301, 150);
 
@@ -95,14 +98,14 @@ namespace Synapse_X
             };
             searchButton = MakeSmallButton("Search", new Point(378, 39), new Size(74, 27));
             searchButton.Click += async (_, __) => await SearchOrFilterAsync();
-            previousButton = MakeSmallButton("<", new Point(12, 317), new Size(28, 25));
+            previousButton = MakeSmallButton("<", new Point(12, 348), new Size(28, 25));
             previousButton.Enabled = false;
             previousButton.Click += async (_, __) =>
             {
                 if (currentPage != null && currentPage.Page > 1)
                     await LoadOnlinePageAsync(currentPage.Page - 1);
             };
-            nextButton = MakeSmallButton(">", new Point(117, 317), new Size(28, 25));
+            nextButton = MakeSmallButton(">", new Point(117, 348), new Size(28, 25));
             nextButton.Enabled = false;
             nextButton.Click += async (_, __) =>
             {
@@ -112,7 +115,7 @@ namespace Synapse_X
             pageLabel = new Label
             {
                 Name = "ScriptPageLabel",
-                Location = new Point(42, 319),
+                Location = new Point(42, 350),
                 Size = new Size(73, 20),
                 TextAlign = ContentAlignment.MiddleCenter,
                 Text = "1 / 1",
