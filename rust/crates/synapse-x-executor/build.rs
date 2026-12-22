@@ -133,8 +133,8 @@ fn main() {
         assert_eq!(output.matches(marker).count(), 1, "missing or repeated marker {marker}");
     }
     assert_eq!(output.matches("-- @chunk").count(), 4, "bootstrap marker count changed");
-    // 29 RUNTIME_WRAPPER_NAMES plus actor.SOURCE_PREFIX and actor.SOURCE_SUFFIX.
-    assert_eq!(output.matches("\n-- @wrapper ").count(), 31, "wrapper marker count changed");
+    // 28 RUNTIME_WRAPPER_NAMES plus actor.SOURCE_PREFIX and actor.SOURCE_SUFFIX.
+    assert_eq!(output.matches("\n-- @wrapper ").count(), 30, "wrapper marker count changed");
     let output_path = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("init.lua");
     fs::write(output_path, output).expect("write prepared init.lua");
 }

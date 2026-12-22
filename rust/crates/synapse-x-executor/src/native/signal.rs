@@ -1,24 +1,63 @@
                                                                           
                                                                              
                              
-use std::{arch::asm, collections::{HashMap, HashSet}, ffi::c_char,
-    sync::atomic::{AtomicUsize, Ordering}};
+use std::{arch::{asm, global_asm}, collections::{HashMap, HashSet}, ffi::c_char,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering}};
 
-use guest::{layout::{LS_BASE, LS_GLOBAL, LS_STACK_LAST, LS_TOP, TAG_BOOLEAN, TAG_NIL,
-    TAG_NUMBER, TAG_TABLE, TVALUE_STRIDE}, memory::{plausible_ptr, read_ptr, read_raw,
-    read_u8, read_u32, write_ptr, write_raw}, Guest};
+use guest::{layout::{LS_BASE, LS_CALL_INFO, LS_GLOBAL, LS_GLOBALS, LS_NAMECALL, LS_STACK,
+    LS_STACK_LAST, LS_TOP, TAG_BOOLEAN, TAG_FUNCTION, TAG_NIL, TAG_NUMBER, TAG_STRING, TAG_TABLE,
+    TAG_THREAD, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE}, memory::{plausible_ptr, read_ptr,
+    read_raw, read_u8, read_u32, write_ptr, write_raw}, Guest};
 
 const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
 const SET_FIELD_RVA: usize = 0x236_4694;
 const CREATE_TABLE_RVA: usize = 0x236_5184;
 const SET_TABLE_RVA: usize = 0x236_4756;
+const SET_METATABLE_RVA: usize = 0x236_5e24;
 const LUA_GLOBALSINDEX: i32 = -10002;
 const TAG_USERDATA: u32 = 8;
+const TAG_MASK: u32 = 0x0f;
 const MAX_CONNECTIONS: usize = 256;
 const WAIT_SLOT_VTABLE_RVA: usize = 0x704_0c08;
 const NODE_UNLINK_RVA: usize = 0x214_53d4;
 const MAX_REGISTRY_REF: u32 = 0x100_0000;
+const C_UPREFS: usize = 0x30;
+const TABLE_LSIZENODE_OFFSET: usize = 4;
+const TABLE_NODE_OFFSET: usize = 0x10;
+const TABLE_ARRAY_COUNT_OFFSET: usize = 0x08;
+const TABLE_ARRAY_POINTER_OFFSET: usize = 0x18;
+const TABLE_METATABLE_OFFSET: usize = 0x28;
+const TABLE_NODE_STRIDE: usize = 0x20;
+const NODE_VALUE_TAG_OFFSET: usize = 0x0c;
+const NODE_KEY_PTR_OFFSET: usize = 0x10;
+const NODE_KEY_TAG_OFFSET: usize = 0x1c;
+const MAX_NODE_SCAN: usize = 1 << 18;
+const MAX_FIELD_KEY_LEN: usize = 64;
+const MAX_GLOBAL_CHAIN: usize = 8;
+const MAX_TEXT_BYTES: usize = 1024 * 1024;
+const MAX_SIGNAL_RESULTS: usize = 65535;
+const KIND_REPORT: u64 = 1;
+const KIND_GUARD_API: u64 = 2;
+const KIND_GUARD_WRAPPER: u64 = 3;
+const KIND_EXECUTOR_CALLER: u64 = 4;
+const KIND_CONNECTION: u64 = 5;
+const KIND_GETCONNECTIONS: u64 = 6;
+const KIND_FIRESIGNAL: u64 = 7;
+const KIND_DEFERRED_SPAWN: u64 = 8;
+const METHOD_DISABLE: u64 = 1;
+const METHOD_ENABLE: u64 = 2;
+const METHOD_DISCONNECT: u64 = 3;
+const METHOD_FIRE: u64 = 4;
+const METHOD_DEFER: u64 = 5;
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+static KEEPALIVE: AtomicUsize = AtomicUsize::new(0);
+static GUARDED_CALLBACKS: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_CALLBACKS: AtomicUsize = AtomicUsize::new(0);
+static CONNECTION_NODES: AtomicUsize = AtomicUsize::new(0);
+static REPORT_CLOSURE: AtomicUsize = AtomicUsize::new(0);
+static RAW_TASK_SPAWN: AtomicUsize = AtomicUsize::new(0);
+static EXECUTOR_GLOBALS: AtomicUsize = AtomicUsize::new(0);
+static NEXT_KEEPALIVE_KEY: AtomicU64 = AtomicU64::new(1);
 
 struct FsRestore(usize);
 impl FsRestore {
@@ -573,9 +612,1172 @@ unsafe extern "sysv64" fn detach_wait_raw(lua_state: usize) -> i32 {
     push_boolean(lua_state, detached)
 }
 
+// The guard dispatcher hands control back to the VM through this forwarder so a
+// failed callback can re-raise at assembly level after every Rust frame has
+// returned, and so a yielding callback can suspend the native frame.
+global_asm!(
+    ".globl synapse_signal_forward",
+    "synapse_signal_forward:",
+    "push r12",
+    "mov r12, rdi",
+    "call {inner}",
+    "mov rdi, r12",
+    "pop r12",
+    "cmp rax, -1",
+    "je 3f",
+    "cmp rax, {max_results}",
+    "jbe 2f",
+    "jmp rax",
+    "2:",
+    "ret",
+    "3:",
+    "mov rax, -1",
+    "ret",
+    inner = sym signal_forward_inner,
+    max_results = const MAX_SIGNAL_RESULTS,
+);
+
+unsafe extern "sysv64" {
+    fn synapse_signal_forward(lua_state: usize) -> i32;
+}
+
+fn cell_tag(cell: &[u8; TVALUE_STRIDE]) -> u32 {
+    u32::from_le_bytes(cell[12..16].try_into().unwrap()) & TAG_MASK
+}
+
+fn cell_address(cell: &[u8; TVALUE_STRIDE]) -> usize {
+    usize::from_le_bytes(cell[..8].try_into().unwrap())
+}
+
+fn cell_from(value: usize, tag: u32) -> [u8; TVALUE_STRIDE] {
+    let mut cell = [0u8; TVALUE_STRIDE];
+    cell[..8].copy_from_slice(&value.to_le_bytes());
+    cell[12..16].copy_from_slice(&tag.to_le_bytes());
+    cell
+}
+
+fn function_cell(value: usize) -> [u8; TVALUE_STRIDE] { cell_from(value, TAG_FUNCTION) }
+fn table_cell(value: usize) -> [u8; TVALUE_STRIDE] { cell_from(value, TAG_TABLE) }
+fn nil_cell() -> [u8; TVALUE_STRIDE] { cell_from(0, TAG_NIL) }
+
+fn read_cell(address: usize) -> Option<[u8; TVALUE_STRIDE]> {
+    let mut cell = [0u8; TVALUE_STRIDE];
+    read_raw(address, &mut cell).then_some(cell)
+}
+
+fn string_bytes(cell: &[u8; TVALUE_STRIDE]) -> Option<String> {
+    if cell_tag(cell) != TAG_STRING { return None; }
+    let string = cell_address(cell);
+    if !plausible_ptr(string) || read_u8(string + 1) != Some(TAG_STRING as u8) { return None; }
+    let length = read_u32(string + TSTRING_LEN)? as usize;
+    if length > MAX_TEXT_BYTES { return None; }
+    let mut bytes = vec![0u8; length];
+    if length > 0 && !read_raw(string + TSTRING_DATA, &mut bytes) { return None; }
+    String::from_utf8(bytes).ok()
+}
+
+fn is_table_object(pointer: usize) -> bool {
+    plausible_ptr(pointer) && read_u8(pointer + 1) == Some(TAG_TABLE as u8)
+}
+
+fn lookup_object_field(table: usize, key_ptr: usize, key_tag: u32) -> Option<(usize, u32)> {
+    if !is_table_object(table) { return None; }
+    let lsizenode = read_u8(table + TABLE_LSIZENODE_OFFSET)?;
+    if lsizenode > 20 { return None; }
+    let count = 1usize << lsizenode;
+    if count > MAX_NODE_SCAN { return None; }
+    let nodes = read_ptr(table + TABLE_NODE_OFFSET).filter(|&p| plausible_ptr(p))?;
+    for index in 0..count {
+        let entry = index.checked_mul(TABLE_NODE_STRIDE).and_then(|offset| nodes.checked_add(offset))?;
+        if read_u32(entry + NODE_KEY_TAG_OFFSET)? & TAG_MASK != key_tag { continue; }
+        if read_ptr(entry + NODE_KEY_PTR_OFFSET) != Some(key_ptr) { continue; }
+        return Some((read_ptr(entry).unwrap_or(0), read_u32(entry + NODE_VALUE_TAG_OFFSET)?));
+    }
+    None
+}
+
+fn lookup_string_field(table: usize, key: &str) -> Option<(usize, u32)> {
+    if !is_table_object(table) { return None; }
+    let lsizenode = read_u8(table + TABLE_LSIZENODE_OFFSET)?;
+    if lsizenode > 20 { return None; }
+    let count = 1usize << lsizenode;
+    if count > MAX_NODE_SCAN { return None; }
+    let nodes = read_ptr(table + TABLE_NODE_OFFSET).filter(|&p| plausible_ptr(p))?;
+    let mut bytes = [0u8; MAX_FIELD_KEY_LEN];
+    for index in 0..count {
+        let entry = index.checked_mul(TABLE_NODE_STRIDE).and_then(|offset| nodes.checked_add(offset))?;
+        if read_u32(entry + NODE_KEY_TAG_OFFSET)? & TAG_MASK != TAG_STRING { continue; }
+        let string = read_ptr(entry + NODE_KEY_PTR_OFFSET).filter(|&p| plausible_ptr(p))?;
+        if read_u8(string + 1) != Some(TAG_STRING as u8) { continue; }
+        let length = read_u32(string + TSTRING_LEN)? as usize;
+        if length == 0 || length > MAX_FIELD_KEY_LEN || length != key.len() { continue; }
+        if !read_raw(string + TSTRING_DATA, &mut bytes[..length]) { continue; }
+        if &bytes[..length] != key.as_bytes() { continue; }
+        return Some((read_ptr(entry).unwrap_or(0), read_u32(entry + NODE_VALUE_TAG_OFFSET)?));
+    }
+    None
+}
+
+fn lookup_number_field(table: usize, index: usize) -> Option<(usize, u32)> {
+    if index == 0 || !is_table_object(table) { return None; }
+    let count = read_u32(table + TABLE_ARRAY_COUNT_OFFSET)? as usize;
+    if index <= count {
+        let array = read_ptr(table + TABLE_ARRAY_POINTER_OFFSET).filter(|&p| plausible_ptr(p))?;
+        let slot = array.checked_add((index - 1).checked_mul(TVALUE_STRIDE)?)?;
+        let mut cell = [0u8; TVALUE_STRIDE];
+        if !read_raw(slot, &mut cell) || cell_tag(&cell) == TAG_NIL { return None; }
+        return Some((cell_address(&cell), u32::from_le_bytes(cell[12..16].try_into().unwrap())));
+    }
+    lookup_object_field(table, (index as f64).to_bits() as usize, TAG_NUMBER)
+}
+
+/// Resolves a global through the executor table and its `__index` chain, the
+/// way the wrapper's bare global reads do at call time.
+fn global_value(lua_state: usize, name: &str) -> Option<[u8; TVALUE_STRIDE]> {
+    // Lua closures resolve globals through their captured environment even
+    // when the engine invokes them on another thread, so use the executor
+    // table saved at registration rather than the caller's globals.
+    let globals = match EXECUTOR_GLOBALS.load(Ordering::Acquire) {
+        0 => read_ptr(lua_state + LS_GLOBALS)?,
+        saved => saved,
+    };
+    if !is_table_object(globals) { return None; }
+    let mut table = globals;
+    for _ in 0..MAX_GLOBAL_CHAIN {
+        if let Some((value, tag)) = lookup_string_field(table, name) {
+            if tag & TAG_MASK != TAG_NIL { return Some(cell_from(value, tag)); }
+        }
+        let metatable = read_ptr(table + TABLE_METATABLE_OFFSET).filter(|&p| is_table_object(p))?;
+        match lookup_string_field(metatable, "__index") {
+            Some((next, tag)) if tag & TAG_MASK == TAG_TABLE && is_table_object(next) => table = next,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn global_function(lua_state: usize, name: &str) -> Option<usize> {
+    global_value(lua_state, name)
+        .filter(|cell| cell_tag(cell) == TAG_FUNCTION)
+        .map(|cell| cell_address(&cell))
+}
+
+fn global_table(lua_state: usize, name: &str) -> Option<usize> {
+    global_value(lua_state, name)
+        .filter(|cell| cell_tag(cell) == TAG_TABLE && is_table_object(cell_address(cell)))
+        .map(|cell| cell_address(&cell))
+}
+
+fn table_field_function(table: usize, name: &str) -> Option<usize> {
+    lookup_string_field(table, name)
+        .filter(|(_, tag)| tag & TAG_MASK == TAG_FUNCTION)
+        .map(|(value, _)| value)
+}
+
+fn set_table_value(lua_state: usize, table: &[u8; TVALUE_STRIDE],
+    key: &[u8; TVALUE_STRIDE], value: &[u8; TVALUE_STRIDE]) -> bool {
+    let image = IMAGE_BASE.load(Ordering::Relaxed);
+    if image == 0 { return false; }
+    type Set = unsafe extern "sysv64" fn(usize, *const u8, *const u8, *const u8);
+    let set: Set = unsafe { std::mem::transmute(image + SET_TABLE_RVA) };
+    guest::exec::with_guest_fs(|| unsafe {
+        set(lua_state, table.as_ptr(), key.as_ptr(), value.as_ptr());
+    });
+    true
+}
+
+/// Pushes `text` and returns its cell. The string stays on the stack so it
+/// remains a GC root until the caller's next call resets the frame.
+fn push_text(lua_state: usize, text: &str) -> Option<[u8; TVALUE_STRIDE]> {
+    let top = read_ptr(lua_state + LS_TOP).filter(|&p| plausible_ptr(p))?;
+    if crate::native::fs::push_bytes(lua_state, text.as_bytes()) != 1 { return None; }
+    read_cell(top)
+}
+
+fn argument_cell(lua_state: usize, index: usize) -> Option<[u8; TVALUE_STRIDE]> {
+    let base = read_ptr(lua_state + LS_BASE).filter(|&p| plausible_ptr(p))?;
+    let top = read_ptr(lua_state + LS_TOP)?;
+    let slot = base.checked_add(index.checked_sub(1)?.checked_mul(TVALUE_STRIDE)?)?;
+    if slot >= top { return None; }
+    read_cell(slot)
+}
+
+fn argument_count(lua_state: usize) -> Option<usize> {
+    let base = read_ptr(lua_state + LS_BASE).filter(|&p| plausible_ptr(p))?;
+    let top = read_ptr(lua_state + LS_TOP)?;
+    if top < base || (top - base) % TVALUE_STRIDE != 0 { return None; }
+    let count = (top - base) / TVALUE_STRIDE;
+    (count <= MAX_SIGNAL_RESULTS).then_some(count)
+}
+
+fn result_cell(lua_state: usize, index: usize) -> Option<[u8; TVALUE_STRIDE]> {
+    let base = read_ptr(lua_state + LS_BASE)?;
+    read_cell(base + index * TVALUE_STRIDE)
+}
+
+fn result_boolean(lua_state: usize, index: usize) -> bool {
+    result_cell(lua_state, index).is_some_and(|cell| cell_tag(&cell) == TAG_BOOLEAN && cell[0] != 0)
+}
+
+fn push_one(lua_state: usize, cell: &[u8; TVALUE_STRIDE]) -> usize {
+    if append_cell(lua_state, cell) { 1 } else { 0 }
+}
+
+/// Calls `closure` with `arguments`, leaving the results at the frame base.
+fn call_lua(lua_state: usize, closure: usize,
+    arguments: &[[u8; TVALUE_STRIDE]]) -> Result<usize, usize> {
+    let Some(base) = read_ptr(lua_state + LS_BASE).filter(|&p| plausible_ptr(p)) else { return Err(0); };
+    let Some(last) = read_ptr(lua_state + LS_STACK_LAST) else { return Err(0); };
+    // yieldable_call shifts the arguments up one slot to insert the closure.
+    let Some(required) = arguments.len().checked_add(1)
+        .and_then(|count| count.checked_mul(TVALUE_STRIDE))
+        .and_then(|bytes| base.checked_add(bytes)) else { return Err(0); };
+    if required > last { return Err(0); }
+    for (index, cell) in arguments.iter().enumerate() {
+        if !write_raw(base + index * TVALUE_STRIDE, cell) { return Err(0); }
+    }
+    if !write_ptr(lua_state + LS_TOP, base + arguments.len() * TVALUE_STRIDE) { return Err(0); }
+    let count = crate::native::newcclosure::yieldable_call(lua_state, closure);
+    if count == usize::MAX { return Err(usize::MAX); }
+    if count == crate::native::newcclosure::runtime_error_address() { return Err(count); }
+    Ok(count)
+}
+
+fn raise_text(lua_state: usize, message: &str) -> usize {
+    let _ = crate::native::fs::push_bytes(lua_state, message.as_bytes());
+    crate::native::newcclosure::runtime_error_address()
+}
+
+fn upvalue_cell(closure: usize, index: usize) -> Option<[u8; TVALUE_STRIDE]> {
+    let offset = C_UPREFS.checked_add(index.checked_mul(TVALUE_STRIDE)?)?;
+    read_cell(closure.checked_add(offset)?)
+}
+
+fn upvalue_number(closure: usize, index: usize) -> Option<f64> {
+    let cell = upvalue_cell(closure, index)?;
+    if cell_tag(&cell) != TAG_NUMBER { return None; }
+    Some(f64::from_bits(u64::from_le_bytes(cell[..8].try_into().ok()?)))
+}
+
+fn kind_from_number(value: f64) -> Option<u64> {
+    if !value.is_finite() || value < 0.0 || value.fract() != 0.0
+        || value > u64::MAX as f64 { return None; }
+    Some(value as u64)
+}
+
+fn current_closure(lua_state: usize) -> Option<usize> {
+    let call_info = read_ptr(lua_state + LS_CALL_INFO)?;
+    let slot = read_ptr(call_info + 0x10).filter(|&p| plausible_ptr(p))?;
+    let stack = read_ptr(lua_state + LS_STACK)?;
+    let top = read_ptr(lua_state + LS_TOP)?;
+    if slot < stack || slot >= top || (slot - stack) % TVALUE_STRIDE != 0 { return None; }
+    if read_u32(slot + 12)? != TAG_FUNCTION { return None; }
+    read_ptr(slot).filter(|&p| plausible_ptr(p))
+}
+
+/// Roots `cell` in the keepalive table so the guest GC keeps it alive.
+fn keep_cell(lua_state: usize, cell: &[u8; TVALUE_STRIDE]) -> bool {
+    let table = KEEPALIVE.load(Ordering::Acquire);
+    if table == 0 { return false; }
+    let key = cell_f64(NEXT_KEEPALIVE_KEY.fetch_add(1, Ordering::Relaxed) as f64);
+    set_table_value(lua_state, &table_cell(table), &key, cell)
+}
+
+fn keep_closure(lua_state: usize, closure: usize) -> bool {
+    keep_cell(lua_state, &function_cell(closure))
+}
+
+fn build_closure(lua_state: usize, name: &std::ffi::CStr, kind: u64,
+    extra: &[[u8; TVALUE_STRIDE]]) -> Option<usize> {
+    let image = IMAGE_BASE.load(Ordering::Relaxed);
+    let continuation = crate::native::newcclosure::yieldable_continuation();
+    if image == 0 || continuation == 0 { return None; }
+    let slot = read_ptr(lua_state + LS_TOP).filter(|&p| plausible_ptr(p))?;
+    let last = read_ptr(lua_state + LS_STACK_LAST)?;
+    let mut top = slot;
+    for cell in std::iter::once(cell_f64(kind as f64)).chain(extra.iter().copied()) {
+        if top.checked_add(TVALUE_STRIDE)? > last { return None; }
+        if !write_raw(top, &cell) || !write_ptr(lua_state + LS_TOP, top + TVALUE_STRIDE) { return None; }
+        top += TVALUE_STRIDE;
+    }
+    guest::exec::with_guest_fs(|| unsafe {
+        let push: unsafe extern "sysv64" fn(usize,
+            unsafe extern "sysv64" fn(usize) -> i32, *const c_char, i32, usize) =
+            std::mem::transmute(image + PUSH_CCLOSURE_RVA);
+        push(lua_state, synapse_signal_forward, name.as_ptr(),
+            (1 + extra.len()) as i32, continuation);
+    });
+    read_ptr(slot).filter(|&p| plausible_ptr(p))
+}
+
+fn create_weak_key_table(image: usize, lua_state: usize) -> Option<usize> {
+    type Create = unsafe extern "sysv64" fn(usize, i32, i32);
+    type SetField = unsafe extern "sysv64" fn(usize, i32, *const c_char);
+    type SetMetatable = unsafe extern "sysv64" fn(usize, i32) -> i32;
+    let create: Create = unsafe { std::mem::transmute(image + CREATE_TABLE_RVA) };
+    let set_field: SetField = unsafe { std::mem::transmute(image + SET_FIELD_RVA) };
+    let set_metatable: SetMetatable = unsafe { std::mem::transmute(image + SET_METATABLE_RVA) };
+    let top = read_ptr(lua_state + LS_TOP)?;
+    let built = (|| -> Option<()> {
+        guest::exec::with_guest_fs(|| unsafe {
+            create(lua_state, 0, 0);
+            create(lua_state, 0, 0);
+        });
+        if crate::native::fs::push_bytes(lua_state, b"k") != 1 { return None; }
+        guest::exec::with_guest_fs(|| unsafe {
+            set_field(lua_state, -2, c"__mode".as_ptr());
+            set_metatable(lua_state, -2);
+        });
+        Some(())
+    })();
+    let _ = write_ptr(lua_state + LS_TOP, top);
+    built.and(read_ptr(top).filter(|&p| is_table_object(p)))
+}
+
+fn callback_message(text_ok: bool, text: Option<&str>) -> String {
+    if text_ok { text.map(str::to_owned).unwrap_or_else(|| "unknown error".into()) }
+    else { "unknown error".into() }
+}
+
+fn traceback_or_message(message: &str, traced: Option<&str>) -> String {
+    match traced {
+        Some(traced) if !traced.is_empty() => traced.to_owned(),
+        _ => message.to_owned(),
+    }
+}
+
+fn caller_is_executor(ok: bool, value: Option<(u32, bool)>) -> bool {
+    ok && value.is_some_and(|(tag, truth)| tag & TAG_MASK == TAG_BOOLEAN && truth)
+}
+
+fn report_signal_callback(lua_state: usize) -> Result<usize, usize> {
+    let failure = argument_cell(lua_state, 1).unwrap_or_else(nil_cell);
+    let pcall = global_function(lua_state, "pcall");
+    let tostring = global_function(lua_state, "tostring");
+    let (text_ok, text) = match (pcall, tostring) {
+        (Some(pcall), Some(tostring)) => {
+            let count = call_lua(lua_state, pcall, &[function_cell(tostring), failure])?;
+            let ok = count >= 1 && result_boolean(lua_state, 0);
+            let text = if count >= 2 { result_cell(lua_state, 1).and_then(|cell| string_bytes(&cell)) } else { None };
+            (ok, text)
+        }
+        _ => (false, None),
+    };
+    let message = callback_message(text_ok, text.as_deref());
+    let mut trace = message.clone();
+    if let Some(traceback) = global_table(lua_state, "debug").and_then(|table| table_field_function(table, "traceback")) {
+        if let Some(pcall) = pcall {
+            if let Some(message_cell) = push_text(lua_state, &message) {
+                let count = call_lua(lua_state, pcall,
+                    &[function_cell(traceback), message_cell, cell_f64(2.0)])?;
+                let ok = count >= 1 && result_boolean(lua_state, 0);
+                let traced = if count >= 2 { result_cell(lua_state, 1).and_then(|cell| string_bytes(&cell)) } else { None };
+                trace = traceback_or_message(&message, ok.then_some(traced.as_deref()).flatten());
+            }
+        }
+    }
+    let environment = match global_function(lua_state, "getgenv") {
+        Some(getgenv) => {
+            let count = call_lua(lua_state, getgenv, &[])?;
+            if count >= 1 { result_cell(lua_state, 0).filter(|cell| cell_tag(cell) == TAG_TABLE).map(|cell| cell_address(&cell)) } else { None }
+        }
+        None => None,
+    };
+    let report = environment
+        .and_then(|environment| lookup_string_field(environment, "__synx_report_error_raw"))
+        .filter(|(_, tag)| tag & TAG_MASK == TAG_FUNCTION)
+        .map(|(value, _)| value);
+    if let Some(report) = report {
+        if let Some(pcall) = pcall {
+            if let (Some(kind), Some(source), Some(message_cell), Some(trace_cell)) =
+                (push_text(lua_state, "runtime"), push_text(lua_state, "Synapse X User Script"),
+                    push_text(lua_state, &message), push_text(lua_state, &trace)) {
+                let _ = call_lua(lua_state, pcall,
+                    &[function_cell(report), kind, source, message_cell, trace_cell])?;
+            }
+        }
+    } else if let (Some(pcall), Some(warn)) = (pcall, global_function(lua_state, "warn")) {
+        let text = format!("[Synapse X] Runtime Error\n{trace}");
+        if let Some(text_cell) = push_text(lua_state, &text) {
+            let _ = call_lua(lua_state, pcall, &[function_cell(warn), text_cell])?;
+        }
+    }
+    match push_text(lua_state, &message) {
+        Some(_) => Ok(1),
+        None => Ok(0),
+    }
+}
+
+fn executor_caller(lua_state: usize) -> Result<bool, usize> {
+    let Some(caller) = global_function(lua_state, "checkcaller") else { return Ok(false); };
+    let Some(pcall) = global_function(lua_state, "pcall") else { return Ok(false); };
+    let count = call_lua(lua_state, pcall, &[function_cell(caller)])?;
+    let ok = count >= 1 && result_boolean(lua_state, 0);
+    let value = if count >= 2 {
+        result_cell(lua_state, 1).map(|cell| (u32::from_le_bytes(cell[12..16].try_into().unwrap()), cell[0] != 0))
+    } else { None };
+    Ok(caller_is_executor(ok, value))
+}
+
+fn guard_api(lua_state: usize) -> Result<usize, usize> {
+    let callback = argument_cell(lua_state, 1).unwrap_or_else(nil_cell);
+    if cell_tag(&callback) != TAG_FUNCTION { return Ok(push_one(lua_state, &callback)); }
+    let guarded_table = GUARDED_CALLBACKS.load(Ordering::Acquire);
+    let original_table = ORIGINAL_CALLBACKS.load(Ordering::Acquire);
+    if guarded_table == 0 || original_table == 0 { return Ok(0); }
+    if let Some((value, tag)) = lookup_object_field(guarded_table, cell_address(&callback), TAG_FUNCTION) {
+        if tag & TAG_MASK != TAG_NIL { return Ok(push_one(lua_state, &cell_from(value, tag))); }
+    }
+    let Some(guarded) = build_closure(lua_state, c"signal guard", KIND_GUARD_WRAPPER, &[callback]) else {
+        return Ok(0);
+    };
+    // The weak-keyed table holds the guarded closure as a strong value, so it
+    // lives exactly as long as the callback key, like the Lua tables did.
+    let guarded_cell = function_cell(guarded);
+    set_table_value(lua_state, &table_cell(guarded_table), &callback, &guarded_cell);
+    set_table_value(lua_state, &table_cell(original_table), &guarded_cell, &callback);
+    Ok(1)
+}
+
+fn guard_wrapper(lua_state: usize, closure: usize) -> Result<usize, usize> {
+    let Some(callback) = upvalue_cell(closure, 1) else { return Ok(0); };
+    let Some(xpcall) = global_function(lua_state, "xpcall") else { return Ok(0); };
+    let report = REPORT_CLOSURE.load(Ordering::Acquire);
+    if report == 0 { return Ok(0); }
+    let count = argument_count(lua_state).unwrap_or(0);
+    let mut arguments = Vec::with_capacity(count + 2);
+    arguments.push(function_cell(cell_address(&callback)));
+    arguments.push(function_cell(report));
+    for index in 1..=count {
+        match argument_cell(lua_state, index) {
+            Some(cell) => arguments.push(cell),
+            None => break,
+        }
+    }
+    call_lua(lua_state, xpcall, &arguments)
+}
+
+fn field_cell(table: usize, name: &str) -> Option<[u8; TVALUE_STRIDE]> {
+    lookup_string_field(table, name).map(|(value, tag)| cell_from(value, tag))
+}
+
+fn field_boolean(table: usize, name: &str) -> bool {
+    field_cell(table, name).is_some_and(|cell| cell_tag(&cell) == TAG_BOOLEAN && cell[0] != 0)
+}
+
+fn field_is_false(table: usize, name: &str) -> bool {
+    field_cell(table, name).is_some_and(|cell| cell_tag(&cell) == TAG_BOOLEAN && cell[0] == 0)
+}
+
+fn set_field_value(lua_state: usize, table: usize, name: &str,
+    value: &[u8; TVALUE_STRIDE]) -> bool {
+    let Some(top) = read_ptr(lua_state + LS_TOP) else { return false; };
+    let Some(key) = push_text(lua_state, name) else { return false; };
+    let ok = set_table_value(lua_state, &table_cell(table), &key, value);
+    let _ = write_ptr(lua_state + LS_TOP, top);
+    ok
+}
+
+fn create_table(lua_state: usize, array: i32, hash: i32) -> Option<usize> {
+    let image = IMAGE_BASE.load(Ordering::Relaxed);
+    if image == 0 { return None; }
+    type Create = unsafe extern "sysv64" fn(usize, i32, i32);
+    let create: Create = unsafe { std::mem::transmute(image + CREATE_TABLE_RVA) };
+    guest::exec::with_guest_fs(|| unsafe { create(lua_state, array, hash); });
+    read_ptr(lua_state + LS_TOP)
+        .and_then(|top| top.checked_sub(TVALUE_STRIDE))
+        .and_then(read_ptr)
+}
+
+fn pop_cells(lua_state: usize, count: usize) -> bool {
+    let Some(top) = read_ptr(lua_state + LS_TOP) else { return false; };
+    let Some(reduced) = top.checked_sub(count.saturating_mul(TVALUE_STRIDE)) else {
+        return false;
+    };
+    write_ptr(lua_state + LS_TOP, reduced)
+}
+
+/// Per-invocation scratch values rooted in the keepalive table. Entries survive
+/// a yield (the drop never runs) but a fresh id per invocation prevents reuse.
+struct Scratch {
+    lua_state: usize,
+    id: u64,
+    table: usize,
+}
+
+impl Scratch {
+    fn new(lua_state: usize) -> Option<Self> {
+        let keepalive = KEEPALIVE.load(Ordering::Acquire);
+        if keepalive == 0 { return None; }
+        let id = NEXT_KEEPALIVE_KEY.fetch_add(1, Ordering::Relaxed);
+        let table = create_table(lua_state, 0, 8)?;
+        if !set_table_value(lua_state, &table_cell(keepalive), &cell_f64(id as f64),
+            &table_cell(table)) {
+            return None;
+        }
+        let _ = pop_cells(lua_state, 1);
+        Some(Self { lua_state, id, table })
+    }
+
+    fn put(&self, slot: usize, cell: &[u8; TVALUE_STRIDE]) -> bool {
+        set_table_value(self.lua_state, &table_cell(self.table), &cell_f64(slot as f64), cell)
+    }
+
+    fn get(&self, slot: usize) -> Option<[u8; TVALUE_STRIDE]> {
+        lookup_number_field(self.table, slot).map(|(value, tag)| cell_from(value, tag))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let keepalive = KEEPALIVE.load(Ordering::Acquire);
+        if keepalive != 0 {
+            set_table_value(self.lua_state, &table_cell(keepalive),
+                &cell_f64(self.id as f64), &nil_cell());
+        }
+    }
+}
+
+fn method_name(method: u64) -> Option<&'static str> {
+    match method {
+        METHOD_DISABLE => Some("Disable"),
+        METHOD_ENABLE => Some("Enable"),
+        METHOD_DISCONNECT => Some("Disconnect"),
+        METHOD_FIRE => Some("Fire"),
+        METHOD_DEFER => Some("Defer"),
+        _ => None,
+    }
+}
+
+fn set_method(lua_state: usize, connection: usize, method: u64, state: usize) -> bool {
+    let Some(name) = method_name(method) else { return false; };
+    let Some(closure) = build_closure(lua_state, c"signal connection method", KIND_CONNECTION,
+        &[cell_f64(method as f64), table_cell(state)]) else {
+        return false;
+    };
+    let value = function_cell(closure);
+    let ok = set_field_value(lua_state, connection, name, &value);
+    let _ = pop_cells(lua_state, 1);
+    ok
+}
+
+fn number_is(cell: &[u8; TVALUE_STRIDE], wanted: f64) -> bool {
+    cell_tag(cell) == TAG_NUMBER
+        && f64::from_bits(u64::from_le_bytes(cell[..8].try_into().unwrap())) == wanted
+}
+
+fn number_nonzero(cell: Option<&[u8; TVALUE_STRIDE]>) -> bool {
+    match cell {
+        Some(cell) if cell_tag(cell) == TAG_NUMBER =>
+            f64::from_bits(u64::from_le_bytes(cell[..8].try_into().unwrap())) != 0.0,
+        Some(cell) => cell_tag(cell) != TAG_NIL,
+        None => false,
+    }
+}
+
+/// Builds one connection object and its methods. The connection is left on the
+/// stack; the caller roots it and restores the stack.
+fn build_connection(lua_state: usize, row: usize, signal: &[u8; TVALUE_STRIDE],
+    registry: usize) -> Option<(usize, [u8; TVALUE_STRIDE])> {
+    let row_field = |index: usize| lookup_number_field(row, index).map(|(value, tag)| cell_from(value, tag));
+    let foreign = row_field(3).is_some_and(|cell| cell_tag(&cell) == TAG_BOOLEAN && cell[0] != 0);
+    let native = row_field(4).unwrap_or_else(nil_cell);
+    let waiter = row_field(6).is_some_and(|cell| number_is(&cell, 1.0));
+    let node = row_field(7).unwrap_or_else(nil_cell);
+    let thread_ref = row_field(1).unwrap_or_else(nil_cell);
+    let function_ref = row_field(2).unwrap_or_else(nil_cell);
+    let enabled = row_field(5).is_some_and(|cell| cell_tag(&cell) == TAG_BOOLEAN && cell[0] != 0);
+    let thread = if !foreign && number_nonzero(Some(&thread_ref)) {
+        registry_lookup(registry, &thread_ref)
+    } else { None };
+    let callback = if !foreign && number_nonzero(Some(&function_ref)) {
+        registry_lookup(registry, &function_ref)
+    } else { None };
+    let lua_connection = number_nonzero(Some(&thread_ref)) && number_nonzero(Some(&function_ref));
+    let public_callback = callback.filter(|cell| cell_tag(cell) == TAG_FUNCTION).map(|cell| {
+        let original_table = ORIGINAL_CALLBACKS.load(Ordering::Acquire);
+        let mapped = if original_table != 0 {
+            lookup_object_field(original_table, cell_address(&cell), TAG_FUNCTION)
+        } else { None };
+        match mapped {
+            Some((value, tag)) if tag & TAG_MASK == TAG_FUNCTION => cell_from(value, tag),
+            _ => cell,
+        }
+    });
+    let public_thread = thread.filter(|cell| cell_tag(cell) == TAG_THREAD);
+
+    let connection = create_table(lua_state, 0, 8)?;
+    if !set_field_value(lua_state, connection, "Enabled", &cell_boolean(enabled)) { return None; }
+    if !set_field_value(lua_state, connection, "ForeignState", &cell_boolean(foreign)) { return None; }
+    if !set_field_value(lua_state, connection, "LuaConnection", &cell_boolean(lua_connection)) { return None; }
+    if !set_field_value(lua_state, connection, "Function", public_callback.as_ref().unwrap_or(&nil_cell())) { return None; }
+    if !set_field_value(lua_state, connection, "Thread", public_thread.as_ref().unwrap_or(&nil_cell())) { return None; }
+
+    let state = create_table(lua_state, 0, 10)?;
+    for (name, value) in [
+        ("signal", *signal),
+        ("native", native),
+        ("node", node),
+        ("thread", public_thread.unwrap_or_else(nil_cell)),
+        // Fire/Defer invoke the registered closure, not the public original:
+        // the guarded wrapper is what reports callback errors.
+        ("callback", callback.unwrap_or_else(nil_cell)),
+        ("waiter", cell_boolean(waiter)),
+        ("foreign", cell_boolean(foreign)),
+        ("disconnected", cell_boolean(false)),
+    ] {
+        if !set_field_value(lua_state, state, name, &value) { return None; }
+    }
+    if waiter {
+        for method in [METHOD_DISABLE, METHOD_ENABLE, METHOD_DISCONNECT, METHOD_FIRE, METHOD_DEFER] {
+            if !set_method(lua_state, connection, method, state) { return None; }
+        }
+    } else {
+        for method in [METHOD_DISABLE, METHOD_ENABLE, METHOD_DISCONNECT] {
+            if !set_method(lua_state, connection, method, state) { return None; }
+        }
+        if public_callback.is_some() {
+            for method in [METHOD_FIRE, METHOD_DEFER] {
+                if !set_method(lua_state, connection, method, state) { return None; }
+            }
+        }
+    }
+    Some((connection, node))
+}
+
+fn registry_lookup(registry: usize, reference: &[u8; TVALUE_STRIDE]) -> Option<[u8; TVALUE_STRIDE]> {
+    if cell_tag(reference) != TAG_NUMBER { return None; }
+    let value = f64::from_bits(u64::from_le_bytes(reference[..8].try_into().unwrap()));
+    if !value.is_finite() || value <= 0.0 || value.fract() != 0.0 || value > u32::MAX as f64 {
+        return None;
+    }
+    lookup_number_field(registry, value as usize).map(|(pointer, tag)| cell_from(pointer, tag))
+}
+
+fn getconnections_full(lua_state: usize) -> Result<usize, usize> {
+    const UNVERIFIED: &str = "getconnections: this signal class is not verified in this build";
+    let Some(signal) = argument_cell(lua_state, 1) else { return Err(raise_text(lua_state, UNVERIFIED)); };
+    let Some(scratch) = Scratch::new(lua_state) else { return Ok(0); };
+    // Root the signal before the first call overwrites the argument slot.
+    if !scratch.put(3, &signal) { return Ok(0); }
+    let Some(raw_get) = global_function(lua_state, "__synx_signal_connections_raw") else {
+        return Err(raise_text(lua_state, UNVERIFIED));
+    };
+    let _ = call_lua(lua_state, raw_get, &[signal])?;
+    let Some(raw_cell) = result_cell(lua_state, 0) else { return Err(raise_text(lua_state, UNVERIFIED)); };
+    if cell_tag(&raw_cell) != TAG_TABLE { return Err(raise_text(lua_state, UNVERIFIED)); }
+    let raw = cell_address(&raw_cell);
+    if !scratch.put(1, &raw_cell) { return Ok(0); }
+    let Some(getreg) = global_function(lua_state, "getreg") else { return Ok(0); };
+    let _ = call_lua(lua_state, getreg, &[])?;
+    let Some(registry_cell) = result_cell(lua_state, 0) else { return Ok(0); };
+    if cell_tag(&registry_cell) != TAG_TABLE { return Ok(0); }
+    let registry = cell_address(&registry_cell);
+    if !scratch.put(2, &registry_cell) { return Ok(0); }
+    let Some(result_table) = create_table(lua_state, 8, 0) else { return Ok(0); };
+    if !scratch.put(4, &table_cell(result_table)) { return Ok(0); }
+    let _ = pop_cells(lua_state, 1);
+    let mut rows = 0usize;
+    while rows < MAX_CONNECTIONS && lookup_number_field(raw, rows + 1).is_some() { rows += 1; }
+    let nodes_table = CONNECTION_NODES.load(Ordering::Acquire);
+    let saved = read_ptr(lua_state + LS_BASE).unwrap_or(0);
+    let mut written = 0usize;
+    for index in 1..=rows {
+        let Some((row, tag)) = lookup_number_field(raw, index) else { break; };
+        if tag & TAG_MASK != TAG_TABLE || !is_table_object(row) { break; }
+        let built = build_connection(lua_state, row, &signal, registry);
+        if let Some((connection, node)) = built {
+            written += 1;
+            let key = cell_f64(written as f64);
+            set_table_value(lua_state, &table_cell(result_table), &key, &table_cell(connection));
+            if nodes_table != 0 {
+                set_table_value(lua_state, &table_cell(nodes_table),
+                    &table_cell(connection), &node);
+            }
+        }
+        let _ = write_ptr(lua_state + LS_TOP, saved);
+        if built.is_none() { break; }
+    }
+    let Some(result) = scratch.get(4) else { return Ok(0); };
+    Ok(push_one(lua_state, &result))
+}
+
+fn call_global_first(lua_state: usize, name: &str,
+    arguments: &[[u8; TVALUE_STRIDE]]) -> Result<Option<[u8; TVALUE_STRIDE]>, usize> {
+    let Some(function) = global_function(lua_state, name) else { return Ok(None); };
+    let count = call_lua(lua_state, function, arguments)?;
+    Ok((count >= 1).then(|| result_cell(lua_state, 0)).flatten())
+}
+
+fn truthy(cell: Option<[u8; TVALUE_STRIDE]>) -> bool {
+    cell.is_some_and(|cell| cell_tag(&cell) != TAG_NIL && !(cell_tag(&cell) == TAG_BOOLEAN && cell[0] == 0))
+}
+
+fn pack_arguments(lua_state: usize, first: usize) -> Option<usize> {
+    let count = argument_count(lua_state)?;
+    let kept = count.saturating_sub(first.saturating_sub(1));
+    let table = create_table(lua_state, kept as i32, 0)?;
+    for index in first..=count {
+        let cell = argument_cell(lua_state, index)?;
+        set_table_value(lua_state, &table_cell(table), &cell_f64((index - first + 1) as f64), &cell);
+    }
+    set_field_value(lua_state, table, "n", &cell_f64(kept as f64));
+    Some(table)
+}
+
+fn unpack_arguments(table: usize) -> Vec<[u8; TVALUE_STRIDE]> {
+    let Some(count_cell) = field_cell(table, "n") else { return Vec::new(); };
+    if cell_tag(&count_cell) != TAG_NUMBER { return Vec::new(); }
+    let count = f64::from_bits(u64::from_le_bytes(count_cell[..8].try_into().unwrap()));
+    if !count.is_finite() || count < 0.0 || count.fract() != 0.0 || count > MAX_SIGNAL_RESULTS as f64 {
+        return Vec::new();
+    }
+    // table.unpack keeps embedded nils, so holes become explicit nil cells
+    // instead of being skipped.
+    (1..=count as usize).map(|index| lookup_number_field(table, index)
+        .map(|(value, tag)| cell_from(value, tag)).unwrap_or_else(nil_cell)).collect()
+}
+
+fn state_boolean(state: usize, name: &str) -> bool {
+    field_boolean(state, name)
+}
+
+fn state_cell(state: usize, name: &str) -> Option<[u8; TVALUE_STRIDE]> {
+    field_cell(state, name)
+}
+
+fn mark_disconnected(lua_state: usize, self_table: usize, state: usize) {
+    set_field_value(lua_state, state, "disconnected", &cell_boolean(true));
+    set_field_value(lua_state, self_table, "Enabled", &cell_boolean(false));
+}
+
+fn connection_method(lua_state: usize, closure: usize) -> Result<usize, usize> {
+    let Some(method) = upvalue_number(closure, 1).and_then(kind_from_number) else { return Ok(0); };
+    let Some(state_value) = upvalue_cell(closure, 2) else { return Ok(0); };
+    if cell_tag(&state_value) != TAG_TABLE { return Ok(0); }
+    let state = cell_address(&state_value);
+    let Some(self_cell) = argument_cell(lua_state, 1) else { return Ok(0); };
+    if cell_tag(&self_cell) != TAG_TABLE { return Ok(0); }
+    let self_table = cell_address(&self_cell);
+    // Calls below overwrite the argument slot; keep the connection reachable
+    // through the state table that the method closures own.
+    set_field_value(lua_state, state, "self", &self_cell);
+    let signal = state_cell(state, "signal").unwrap_or_else(nil_cell);
+    let native = state_cell(state, "native").unwrap_or_else(nil_cell);
+    let node = state_cell(state, "node").unwrap_or_else(nil_cell);
+    let waiter = state_boolean(state, "waiter");
+    match method {
+        METHOD_DISABLE => {
+            if state_boolean(state, "disconnected") { return Ok(0); }
+            if waiter {
+                let ok = cell_tag(&node) == TAG_NUMBER
+                    && truthy(call_global_first(lua_state, "__synx_signal_setenabled_node_raw",
+                        &[signal, node, cell_boolean(false)])?);
+                if !ok { return Err(raise_text(lua_state, "connection could not be disabled")); }
+            } else {
+                if cell_tag(&native) == TAG_NIL {
+                    return Err(raise_text(lua_state, "connection has no verified native handle"));
+                }
+                let ok = truthy(call_global_first(lua_state, "__synx_signal_setenabled_raw",
+                    &[signal, native, cell_boolean(false)])?);
+                if !ok { return Err(raise_text(lua_state, "connection could not be disabled")); }
+            }
+            set_field_value(lua_state, self_table, "Enabled", &cell_boolean(false));
+            Ok(0)
+        }
+        METHOD_ENABLE => {
+            if state_boolean(state, "disconnected") {
+                return Err(raise_text(lua_state, "disconnected connection cannot be enabled"));
+            }
+            if waiter {
+                let ok = cell_tag(&node) == TAG_NUMBER
+                    && truthy(call_global_first(lua_state, "__synx_signal_setenabled_node_raw",
+                        &[signal, node, cell_boolean(true)])?);
+                if !ok { return Err(raise_text(lua_state, "connection could not be enabled")); }
+            } else {
+                if cell_tag(&native) == TAG_NIL {
+                    return Err(raise_text(lua_state, "connection has no verified native handle"));
+                }
+                let ok = truthy(call_global_first(lua_state, "__synx_signal_setenabled_raw",
+                    &[signal, native, cell_boolean(true)])?);
+                if !ok { return Err(raise_text(lua_state, "connection could not be enabled")); }
+            }
+            set_field_value(lua_state, self_table, "Enabled", &cell_boolean(true));
+            Ok(0)
+        }
+        METHOD_DISCONNECT => {
+            if state_boolean(state, "disconnected") { return Ok(0); }
+            if waiter {
+                if cell_tag(&node) == TAG_NUMBER {
+                    let _ = call_global_first(lua_state, "__synx_signal_detach_wait_raw",
+                        &[signal, node])?;
+                }
+                mark_disconnected(lua_state, self_table, state);
+                return Ok(0);
+            }
+            if cell_tag(&native) == TAG_NIL {
+                return Err(raise_text(lua_state, "connection has no verified native handle"));
+            }
+            let current = call_global_first(lua_state, "__synx_signal_connections_raw", &[signal])?;
+            let Some(current) = current.filter(|cell| cell_tag(cell) == TAG_TABLE) else {
+                return Err(raise_text(lua_state, "connection membership could not be verified"));
+            };
+            let mut linked = false;
+            for index in 1..=MAX_CONNECTIONS {
+                let Some((item, tag)) = lookup_number_field(cell_address(&current), index) else { break; };
+                if tag & TAG_MASK != TAG_TABLE { break; }
+                if lookup_number_field(item, 4).is_some_and(|(value, tag)|
+                    tag & TAG_MASK == TAG_USERDATA && value == cell_address(&native)) {
+                    linked = true;
+                    break;
+                }
+            }
+            if linked {
+                let ok = truthy(call_global_first(lua_state, "__synx_signal_setenabled_raw",
+                    &[signal, native, cell_boolean(true)])?);
+                if !ok { return Err(raise_text(lua_state, "connection could not be disconnected")); }
+                call_object_method(lua_state, &native, "Disconnect")?;
+            }
+            mark_disconnected(lua_state, self_table, state);
+            Ok(0)
+        }
+        METHOD_FIRE | METHOD_DEFER if waiter => {
+            if state_boolean(state, "disconnected") || !field_boolean(self_table, "Enabled")
+                || field_boolean(self_table, "ForeignState") { return Ok(0); }
+            let Some(target) = field_cell(self_table, "Thread").filter(|cell| cell_tag(cell) == TAG_THREAD)
+                else { return Ok(0); };
+            // The detach call overwrites the argument slots, so the varargs are
+            // packed and rooted first, exactly where the Lua version packed them.
+            let Some(scratch) = Scratch::new(lua_state) else { return Ok(0); };
+            let Some(packed) = pack_arguments(lua_state, 2) else { return Ok(0); };
+            if !scratch.put(1, &table_cell(packed)) { return Ok(0); }
+            let ok = cell_tag(&node) == TAG_NUMBER
+                && truthy(call_global_first(lua_state, "__synx_signal_detach_wait_raw",
+                    &[signal, node])?);
+            if !ok { return Err(raise_text(lua_state, "waiter could not be detached")); }
+            mark_disconnected(lua_state, self_table, state);
+            let Some(arguments) = scratch.get(1).filter(|cell| cell_tag(cell) == TAG_TABLE)
+                else { return Ok(0); };
+            if method == METHOD_FIRE {
+                let Some(spawn) = raw_task_spawn(lua_state) else { return Ok(0); };
+                let mut call_arguments = vec![target];
+                call_arguments.extend(unpack_arguments(cell_address(&arguments)));
+                let _ = call_lua(lua_state, spawn, &call_arguments)?;
+                Ok(0)
+            } else {
+                let Some(task) = global_table(lua_state, "task") else { return Ok(0); };
+                let Some(defer) = table_field_function(task, "defer") else { return Ok(0); };
+                let saved = read_ptr(lua_state + LS_TOP).unwrap_or(0);
+                let outcome = (|| -> Result<(), usize> {
+                    let Some(deferred) = build_closure(lua_state, c"signal deferred spawn",
+                        KIND_DEFERRED_SPAWN, &[target, arguments]) else {
+                        return Ok(());
+                    };
+                    let _ = call_lua(lua_state, defer, &[function_cell(deferred)])?;
+                    Ok(())
+                })();
+                outcome?;
+                let _ = write_ptr(lua_state + LS_TOP, saved);
+                Ok(0)
+            }
+        }
+        METHOD_FIRE => {
+            let Some(callback) = state_cell(state, "callback").filter(|cell| cell_tag(cell) == TAG_FUNCTION)
+                else { return Ok(0); };
+            let count = argument_count(lua_state).unwrap_or(1);
+            let mut arguments = Vec::with_capacity(count.saturating_sub(1));
+            for index in 2..=count {
+                if let Some(cell) = argument_cell(lua_state, index) { arguments.push(cell); }
+            }
+            call_lua(lua_state, cell_address(&callback), &arguments)
+        }
+        METHOD_DEFER => {
+            let Some(callback) = state_cell(state, "callback").filter(|cell| cell_tag(cell) == TAG_FUNCTION)
+                else { return Ok(0); };
+            let Some(task) = global_table(lua_state, "task") else { return Ok(0); };
+            let Some(defer) = table_field_function(task, "defer") else { return Ok(0); };
+            let count = argument_count(lua_state).unwrap_or(1);
+            let mut arguments = vec![function_cell(cell_address(&callback))];
+            for index in 2..=count {
+                if let Some(cell) = argument_cell(lua_state, index) { arguments.push(cell); }
+            }
+            call_lua(lua_state, defer, &arguments)
+        }
+        _ => Ok(0),
+    }
+}
+
+fn call_object_method(lua_state: usize, object: &[u8; TVALUE_STRIDE],
+    name: &str) -> Result<(), usize> {
+    let Some(getrawmetatable) = global_function(lua_state, "getrawmetatable") else { return Ok(()); };
+    let _ = call_lua(lua_state, getrawmetatable, &[*object])?;
+    let Some(metatable_cell) = result_cell(lua_state, 0).filter(|cell| cell_tag(cell) == TAG_TABLE) else {
+        return Ok(());
+    };
+    let metatable = cell_address(&metatable_cell);
+    let method = match lookup_string_field(metatable, "__index") {
+        Some((value, tag)) if tag & TAG_MASK == TAG_FUNCTION => {
+            let Some(name_cell) = push_text(lua_state, name) else { return Ok(()); };
+            let _ = call_lua(lua_state, value, &[*object, name_cell])?;
+            result_cell(lua_state, 0)
+        }
+        Some((value, tag)) if tag & TAG_MASK == TAG_TABLE =>
+            lookup_string_field(value, name).map(|(value, tag)| cell_from(value, tag)),
+        _ => None,
+    };
+    if let Some(method) = method.filter(|cell| cell_tag(cell) == TAG_FUNCTION) {
+        let _ = call_lua(lua_state, cell_address(&method), &[*object])?;
+        return Ok(());
+    }
+    // Some userdata only implement namecall: the method name travels in
+    // lua_State::namecall instead of as an argument.
+    let Some((namecall, tag)) = lookup_string_field(metatable, "__namecall") else { return Ok(()); };
+    if tag & TAG_MASK != TAG_FUNCTION { return Ok(()); }
+    let Some(top) = read_ptr(lua_state + LS_TOP) else { return Ok(()); };
+    let Some(name_cell) = push_text(lua_state, name) else { return Ok(()); };
+    let name_pointer = cell_address(&name_cell);
+    let Some(scratch) = Scratch::new(lua_state) else { return Ok(()); };
+    if !scratch.put(1, &name_cell) { return Ok(()); }
+    let old = read_ptr(lua_state + LS_NAMECALL).unwrap_or(0);
+    if !write_ptr(lua_state + LS_NAMECALL, name_pointer) { return Ok(()); }
+    let outcome = call_lua(lua_state, namecall, &[*object]);
+    let _ = write_ptr(lua_state + LS_NAMECALL, old);
+    // A yield or an error owns the stack from here; only a normal return can
+    // drop the method-name string.
+    outcome?;
+    let _ = write_ptr(lua_state + LS_TOP, top);
+    Ok(())
+}
+
+fn raw_task_spawn(lua_state: usize) -> Option<usize> {
+    let saved = RAW_TASK_SPAWN.load(Ordering::Acquire);
+    if saved != 0 { return Some(saved); }
+    global_table(lua_state, "task").and_then(|task| table_field_function(task, "spawn"))
+}
+
+fn deferred_spawn(lua_state: usize, closure: usize) -> Result<usize, usize> {
+    let Some(target) = upvalue_cell(closure, 1).filter(|cell| cell_tag(cell) == TAG_THREAD) else {
+        return Ok(0);
+    };
+    let Some(arguments) = upvalue_cell(closure, 2).filter(|cell| cell_tag(cell) == TAG_TABLE) else {
+        return Ok(0);
+    };
+    let Some(spawn) = raw_task_spawn(lua_state) else { return Ok(0); };
+    let mut values = vec![target];
+    values.extend(unpack_arguments(cell_address(&arguments)));
+    let _ = call_lua(lua_state, spawn, &values)?;
+    Ok(0)
+}
+
+const ACTOR_SIGNAL_DISPATCH_SOURCE: &str = "\
+local packed = table.pack(...)
+local nodes = packed[1]
+local registry = getreg()
+for _, node in ipairs(nodes) do
+    local tref, fref, waiter, enabled, same = __synx_signal_node_refs_raw(node)
+    if same == true and enabled == true then
+        if waiter == true then
+            if type(tref) == \"number\" and __synx_signal_detach_node_raw(node) then
+                local target = registry[tref]
+                if type(target) == \"thread\" then
+                    task.spawn(target, table.unpack(packed, 2, packed.n))
+                end
+            end
+        elseif type(fref) == \"number\" then
+            local callback = registry[fref]
+            if type(callback) == \"function\" then
+                task.spawn(callback, table.unpack(packed, 2, packed.n))
+            end
+        end
+    end
+end
+";
+
+fn dispatch_foreign(lua_state: usize, signal: &[u8; TVALUE_STRIDE], connections: usize,
+    arguments: usize) -> Result<(), usize> {
+    if global_function(lua_state, "__synx_signal_owner_actor_raw").is_none() { return Ok(()); }
+    let Some(getgenv) = global_function(lua_state, "getgenv") else { return Ok(()); };
+    let _ = call_lua(lua_state, getgenv, &[])?;
+    let Some(environment) = result_cell(lua_state, 0).filter(|cell| cell_tag(cell) == TAG_TABLE)
+        else { return Ok(()); };
+    let environment = cell_address(&environment);
+    // `rawget(environment, "run_on_actor") or run_on_actor`: nil and false
+    // fall through, any other non-function value wins and then fails the type
+    // check, exactly like the Lua expression.
+    let runner = match lookup_string_field(environment, "run_on_actor") {
+        Some((value, tag)) if tag & TAG_MASK == TAG_FUNCTION => Some(value),
+        Some((value, tag)) if tag & TAG_MASK == TAG_BOOLEAN && value == 0 =>
+            global_function(lua_state, "run_on_actor"),
+        Some((_, tag)) if tag & TAG_MASK == TAG_NIL =>
+            global_function(lua_state, "run_on_actor"),
+        Some(_) => None,
+        None => global_function(lua_state, "run_on_actor"),
+    };
+    let Some(runner) = runner else { return Ok(()); };
+    let Some(raw_owner) = global_function(lua_state, "__synx_signal_owner_actor_raw") else {
+        return Ok(());
+    };
+    let Some(pcall) = global_function(lua_state, "pcall") else { return Ok(()); };
+    let Some(type_of) = global_function(lua_state, "typeof") else { return Ok(()); };
+    let Some(scratch) = Scratch::new(lua_state) else { return Ok(()); };
+    let Some(passes) = create_table(lua_state, 0, 8) else { return Ok(()); };
+    if !scratch.put(10, &table_cell(passes)) { return Ok(()); }
+    let _ = pop_cells(lua_state, 1);
+    let nodes_table = CONNECTION_NODES.load(Ordering::Acquire);
+    let mut order: Vec<([u8; TVALUE_STRIDE], Vec<[u8; TVALUE_STRIDE]>)> = Vec::new();
+    for index in 1..=MAX_CONNECTIONS {
+        let Some((connection, tag)) = lookup_number_field(connections, index) else { break; };
+        if tag & TAG_MASK != TAG_TABLE { break; }
+        if !field_boolean(connection, "Enabled") || !field_boolean(connection, "ForeignState") {
+            continue;
+        }
+        if nodes_table == 0 { continue; }
+        let Some((node, node_tag)) = lookup_object_field(nodes_table, connection, TAG_TABLE)
+            else { continue; };
+        if node_tag & TAG_MASK != TAG_NUMBER { continue; }
+        let node = cell_from(node, node_tag);
+        let _ = call_lua(lua_state, pcall, &[function_cell(raw_owner), *signal, node])?;
+        if !result_boolean(lua_state, 0) { continue; }
+        let Some(actor) = result_cell(lua_state, 1) else { continue; };
+        let _ = call_lua(lua_state, type_of, &[actor])?;
+        if result_cell(lua_state, 0).and_then(|cell| string_bytes(&cell)).as_deref() != Some("Instance") {
+            continue;
+        }
+        let key = cell_address(&actor);
+        let position = order.iter().position(|(saved, _)| cell_address(saved) == key);
+        let index = match position {
+            Some(index) => index,
+            None => {
+                // Root the actor as a strong key while the insert may rehash.
+                if !append_cell(lua_state, &actor) {
+                    return Ok(());
+                }
+                let rooted_actor = read_ptr(lua_state + LS_TOP)
+                    .and_then(|top| top.checked_sub(TVALUE_STRIDE))
+                    .and_then(read_cell)
+                    .unwrap_or(actor);
+                let inserted = set_table_value(lua_state, &table_cell(passes),
+                    &rooted_actor, &cell_boolean(true));
+                let _ = pop_cells(lua_state, 1);
+                if !inserted { return Ok(()); }
+                order.push((actor, Vec::new()));
+                order.len() - 1
+            }
+        };
+        order[index].1.push(node);
+    }
+    let values = unpack_arguments(arguments);
+    for (actor, nodes) in order {
+        let Some(nodes_table) = create_table(lua_state, nodes.len() as i32, 0) else { return Ok(()); };
+        for (index, node) in nodes.iter().enumerate() {
+            set_table_value(lua_state, &table_cell(nodes_table), &cell_f64((index + 1) as f64), node);
+        }
+        let Some(pass) = create_table(lua_state, (values.len() + 1) as i32, 0) else { return Ok(()); };
+        set_table_value(lua_state, &table_cell(pass), &cell_f64(1.0), &table_cell(nodes_table));
+        for (index, value) in values.iter().enumerate() {
+            set_table_value(lua_state, &table_cell(pass), &cell_f64((index + 2) as f64), value);
+        }
+        let pass_count = values.len() + 1;
+        set_field_value(lua_state, pass, "n", &cell_f64(pass_count as f64));
+        if !scratch.put(11, &table_cell(pass)) { return Ok(()); }
+        // The pass is rooted now; the nodes table was copied into it.
+        let _ = pop_cells(lua_state, 2);
+        let Some(source) = push_text(lua_state, ACTOR_SIGNAL_DISPATCH_SOURCE) else { return Ok(()); };
+        let mut call_arguments = vec![function_cell(runner), actor, source];
+        call_arguments.extend(unpack_arguments(pass));
+        let _ = call_lua(lua_state, pcall, &call_arguments)?;
+    }
+    Ok(())
+}
+
+fn firesignal_full(lua_state: usize) -> Result<usize, usize> {
+    let signal = argument_cell(lua_state, 1).unwrap_or_else(nil_cell);
+    // Varargs live in the argument slots a call overwrites, so pack and root
+    // them before the typeof validation call.
+    let Some(scratch) = Scratch::new(lua_state) else { return Ok(0); };
+    if !scratch.put(3, &signal) { return Ok(0); }
+    let Some(arguments) = pack_arguments(lua_state, 2) else { return Ok(0); };
+    if !scratch.put(1, &table_cell(arguments)) { return Ok(0); }
+    let Some(type_of) = global_function(lua_state, "typeof") else { return Ok(0); };
+    let _ = call_lua(lua_state, type_of, &[signal])?;
+    let kind = result_cell(lua_state, 0).and_then(|cell| string_bytes(&cell));
+    if kind.as_deref() != Some("RBXScriptSignal") {
+        return Err(raise_text(lua_state, "firesignal expects an RBXScriptSignal"));
+    }
+    let saved = read_ptr(lua_state + LS_BASE).unwrap_or(0);
+    let outcome = (|| -> Result<(), usize> {
+        let Some(getconnections) = global_function(lua_state, "getconnections") else { return Ok(()); };
+        let _ = call_lua(lua_state, getconnections, &[signal])?;
+        let Some(connections) = result_cell(lua_state, 0).filter(|cell| cell_tag(cell) == TAG_TABLE)
+            else { return Ok(()); };
+        if !scratch.put(2, &connections) { return Ok(()); }
+        let connections = cell_address(&connections);
+        let values = unpack_arguments(arguments);
+        let Some(pcall) = global_function(lua_state, "pcall") else { return Ok(()); };
+        let task = global_table(lua_state, "task");
+        for index in 1..=MAX_CONNECTIONS {
+            let Some((connection, tag)) = lookup_number_field(connections, index) else { break; };
+            if tag & TAG_MASK != TAG_TABLE { break; }
+            if !field_boolean(connection, "Enabled") || !field_is_false(connection, "ForeignState") {
+                continue;
+            }
+            let function = field_cell(connection, "Function");
+            if let Some(function) = function.filter(|cell| cell_tag(cell) == TAG_FUNCTION) {
+                if let Some(spawn) = task.and_then(|task| table_field_function(task, "spawn")) {
+                    let mut call_arguments = vec![function];
+                    call_arguments.extend(values.iter().copied());
+                    let _ = call_lua(lua_state, spawn, &call_arguments)?;
+                }
+            } else if field_cell(connection, "Thread").is_some_and(|cell| cell_tag(&cell) == TAG_THREAD) {
+                let fire = field_cell(connection, "Fire").filter(|cell| cell_tag(cell) == TAG_FUNCTION);
+                if let Some(fire) = fire {
+                    let mut call_arguments = vec![function_cell(cell_address(&fire)), table_cell(connection)];
+                    call_arguments.extend(values.iter().copied());
+                    let _ = call_lua(lua_state, pcall, &call_arguments)?;
+                }
+            }
+        }
+        dispatch_foreign(lua_state, &signal, connections, arguments)
+    })();
+    outcome?;
+    let _ = write_ptr(lua_state + LS_TOP, saved);
+    Ok(0)
+}
+
+unsafe extern "sysv64" fn signal_forward_inner(lua_state: usize) -> usize {
+    let _fs = FsRestore::new();
+    let Some(closure) = current_closure(lua_state) else { return 0; };
+    let Some(kind) = upvalue_number(closure, 0).and_then(kind_from_number) else { return 0; };
+    let outcome = match kind {
+        KIND_REPORT => report_signal_callback(lua_state),
+        KIND_GUARD_API => guard_api(lua_state),
+        KIND_GUARD_WRAPPER => guard_wrapper(lua_state, closure),
+        KIND_EXECUTOR_CALLER => executor_caller(lua_state)
+            .map(|value| if push_boolean(lua_state, value) == 1 { 1 } else { 0 }),
+        KIND_CONNECTION => connection_method(lua_state, closure),
+        KIND_GETCONNECTIONS => getconnections_full(lua_state),
+        KIND_FIRESIGNAL => firesignal_full(lua_state),
+        KIND_DEFERRED_SPAWN => deferred_spawn(lua_state, closure),
+        _ => Ok(0),
+    };
+    match outcome {
+        Ok(count) => count,
+        Err(address) => address,
+    }
+}
+
 pub fn register() -> Result<(), String> {
     let snapshot = guest::exec::ready_snapshot()?;
     IMAGE_BASE.store(snapshot.image_base, Ordering::Relaxed);
+    if let Some(globals) = read_ptr(snapshot.lua_state + LS_GLOBALS).filter(|&p| is_table_object(p)) {
+        EXECUTOR_GLOBALS.store(globals, Ordering::Release);
+    }
+    // The wrapper captures task.spawn before the task proxy is installed, so
+    // waiter dispatch must keep the raw spawn rather than the guarded proxy.
+    if let Some(spawn) = global_table(snapshot.lua_state, "task")
+        .and_then(|task| table_field_function(task, "spawn")) {
+        RAW_TASK_SPAWN.store(spawn, Ordering::Release);
+    }
     guest::exec::with_guest_fs(|| unsafe {
         let push: unsafe extern "sysv64" fn(usize, unsafe extern "sysv64" fn(usize) -> i32,
             *const c_char, i32, usize) = std::mem::transmute(snapshot.image_base + PUSH_CCLOSURE_RVA);
@@ -600,6 +1802,60 @@ pub fn register() -> Result<(), String> {
             c"__synx_signal_owner_actor_raw".as_ptr(), 0, 0);
         set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__synx_signal_owner_actor_raw".as_ptr());
     });
+    let lua_state = snapshot.lua_state;
+    let image = snapshot.image_base;
+    let keepalive = guest::exec::with_guest_fs(|| unsafe {
+        type Create = unsafe extern "sysv64" fn(usize, i32, i32);
+        let create: Create = std::mem::transmute(image + CREATE_TABLE_RVA);
+        create(lua_state, 0, 0);
+        read_ptr(lua_state + LS_TOP)
+            .and_then(|top| top.checked_sub(TVALUE_STRIDE))
+            .and_then(read_ptr)
+    }).ok_or("signal keepalive table is unavailable")?;
+    KEEPALIVE.store(keepalive, Ordering::Release);
+    guest::exec::with_guest_fs(|| unsafe {
+        let set: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
+            std::mem::transmute(image + SET_FIELD_RVA);
+        set(lua_state, LUA_GLOBALSINDEX, c"__synx_signal_keepalive".as_ptr());
+    });
+    for (slot, name) in [(0usize, "guarded callback"), (1, "original callback"),
+        (2, "connection node")] {
+        let table = create_weak_key_table(image, lua_state)
+            .ok_or_else(|| format!("signal {name} table is unavailable"))?;
+        // Root it while the keepalive insert can still trigger a collection.
+        if !append_cell(lua_state, &table_cell(table))
+            || !keep_cell(lua_state, &table_cell(table)) {
+            return Err(format!("signal {name} table could not be rooted"));
+        }
+        let _ = pop_cells(lua_state, 1);
+        match slot {
+            0 => GUARDED_CALLBACKS.store(table, Ordering::Release),
+            1 => ORIGINAL_CALLBACKS.store(table, Ordering::Release),
+            _ => CONNECTION_NODES.store(table, Ordering::Release),
+        }
+    }
+    let top = read_ptr(lua_state + LS_TOP).ok_or("signal registration stack is unavailable")?;
+    let report = build_closure(lua_state, c"signal callback report", KIND_REPORT, &[])
+        .ok_or("signal callback report closure is unavailable")?;
+    REPORT_CLOSURE.store(report, Ordering::Release);
+    if !keep_closure(lua_state, report) { return Err("signal callback report could not be rooted".into()); }
+    let _guard = build_closure(lua_state, c"guard_signal_callback", KIND_GUARD_API, &[])
+        .ok_or("signal callback guard is unavailable")?;
+    let _caller = build_closure(lua_state, c"executor_caller", KIND_EXECUTOR_CALLER, &[])
+        .ok_or("signal executor caller is unavailable")?;
+    let _connections = build_closure(lua_state, c"getconnections", KIND_GETCONNECTIONS, &[])
+        .ok_or("signal getconnections is unavailable")?;
+    let _firesignal = build_closure(lua_state, c"firesignal", KIND_FIRESIGNAL, &[])
+        .ok_or("signal firesignal is unavailable")?;
+    guest::exec::with_guest_fs(|| unsafe {
+        let set: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
+            std::mem::transmute(image + SET_FIELD_RVA);
+        set(lua_state, LUA_GLOBALSINDEX, c"firesignal".as_ptr());
+        set(lua_state, LUA_GLOBALSINDEX, c"getconnections".as_ptr());
+        set(lua_state, LUA_GLOBALSINDEX, c"__synx_signal_executor_caller_raw".as_ptr());
+        set(lua_state, LUA_GLOBALSINDEX, c"__synx_signal_guard_callback_raw".as_ptr());
+    });
+    let _ = write_ptr(lua_state + LS_TOP, top);
     Ok(())
 }
 
@@ -630,3 +1886,86 @@ pub fn register() -> Result<(), String> {
                                                                                  
      
  
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_decoding_rejects_non_numeric_upvalues() {
+        for kind in [KIND_REPORT, KIND_GUARD_API, KIND_GUARD_WRAPPER, KIND_EXECUTOR_CALLER,
+            KIND_CONNECTION, KIND_GETCONNECTIONS, KIND_FIRESIGNAL, KIND_DEFERRED_SPAWN] {
+            assert_eq!(kind_from_number(kind as f64), Some(kind));
+        }
+        assert_eq!(kind_from_number(0.5), None);
+        assert_eq!(kind_from_number(-1.0), None);
+        assert_eq!(kind_from_number(f64::NAN), None);
+        assert_eq!(kind_from_number(f64::INFINITY), None);
+        assert_eq!(kind_from_number(f64::MAX), None);
+    }
+
+    #[test]
+    fn cell_tags_ignore_variant_bits() {
+        let tagged = cell_from(0x1234, TAG_NUMBER | 0x40);
+        assert_eq!(cell_tag(&tagged), TAG_NUMBER);
+        assert_eq!(cell_address(&tagged), 0x1234);
+        assert_eq!(cell_tag(&nil_cell()), TAG_NIL);
+        assert_eq!(cell_tag(&function_cell(7)), TAG_FUNCTION);
+        assert_eq!(cell_tag(&table_cell(9)), TAG_TABLE);
+    }
+
+    #[test]
+    fn callback_message_falls_back_exactly_like_the_lua_expression() {
+        assert_eq!(callback_message(true, Some("boom")), "boom");
+        assert_eq!(callback_message(true, None), "unknown error");
+        assert_eq!(callback_message(false, Some("ignored")), "unknown error");
+    }
+
+    #[test]
+    fn traceback_replacement_requires_a_nonempty_string() {
+        assert_eq!(traceback_or_message("boom", Some("trace")), "trace");
+        assert_eq!(traceback_or_message("boom", Some("")), "boom");
+        assert_eq!(traceback_or_message("boom", None), "boom");
+    }
+
+    #[test]
+    fn executor_caller_matches_the_lua_truth_test() {
+        assert!(caller_is_executor(true, Some((TAG_BOOLEAN, true))));
+        assert!(!caller_is_executor(true, Some((TAG_BOOLEAN, false))));
+        assert!(!caller_is_executor(false, Some((TAG_BOOLEAN, true))));
+        assert!(!caller_is_executor(true, Some((TAG_NUMBER, true))));
+        assert!(!caller_is_executor(true, None));
+    }
+
+    #[test]
+    fn connection_method_names_cover_the_wrapper_branches() {
+        assert_eq!(method_name(METHOD_DISABLE), Some("Disable"));
+        assert_eq!(method_name(METHOD_ENABLE), Some("Enable"));
+        assert_eq!(method_name(METHOD_DISCONNECT), Some("Disconnect"));
+        assert_eq!(method_name(METHOD_FIRE), Some("Fire"));
+        assert_eq!(method_name(METHOD_DEFER), Some("Defer"));
+        assert_eq!(method_name(0), None);
+        assert_eq!(method_name(99), None);
+    }
+
+    #[test]
+    fn truthiness_matches_lua() {
+        assert!(!truthy(None));
+        assert!(!truthy(Some(nil_cell())));
+        assert!(!truthy(Some(cell_boolean(false))));
+        assert!(truthy(Some(cell_boolean(true))));
+        assert!(truthy(Some(cell_f64(0.0))));
+        assert!(truthy(Some(cell_f64(f64::NAN))));
+    }
+
+    #[test]
+    fn number_row_checks_match_lua_equality() {
+        assert!(number_is(&cell_f64(1.0), 1.0));
+        assert!(!number_is(&cell_f64(2.0), 1.0));
+        assert!(!number_is(&cell_from(0, TAG_BOOLEAN), 1.0));
+        assert!(number_nonzero(Some(&cell_f64(3.0))));
+        assert!(!number_nonzero(Some(&cell_f64(0.0))));
+        assert!(!number_nonzero(Some(&nil_cell())));
+        assert!(!number_nonzero(None));
+    }
+}

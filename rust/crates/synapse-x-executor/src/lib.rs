@@ -53,7 +53,6 @@ const RUNTIME_WRAPPER_NAMES: &[&str] = &[
     "fs.LOADSTRING_WRAPPER",
     "function_hash.WRAPPER",
     "hidden.WRAPPER",
-    "hook.WRAPPER",
     "http.WRAPPER",
     "identity.WRAPPER",
     "interaction.WRAPPER",
@@ -621,7 +620,6 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
     run_chunk(runtime_wrapper_bytecode("identity.WRAPPER")?, "synx_identity_wrappers")?;
     native::hook::register()?;
     native::hook_layers::register()?;
-    run_chunk(runtime_wrapper_bytecode("hook.WRAPPER")?, "synx_hook_wrappers")?;
     run_chunk(runtime_wrapper_bytecode("metamethod.WRAPPER")?, "synx_metamethod_wrappers")?;
     run_chunk(runtime_wrapper_bytecode("signal.WRAPPER")?, "synx_signal_wrappers")?;
         }

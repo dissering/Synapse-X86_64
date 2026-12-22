@@ -1,23 +1,24 @@
-//! Layered hook bookkeeping moved out of `hook.WRAPPER`.
+//! Layered hook machinery moved out of `hook.WRAPPER`.
 //!
 //! The public functions keep their names and error strings; this module owns
-//! the layer/handle state machine. VM-facing callbacks are added on top of the
-//! pure transitions below, which are unit-tested without a guest.
+//! the layer/handle state machine, the native proxy factories, the Lua
+//! dispatcher and the alias tables the wrapper used to publish.
 
-// The VM-facing callbacks land on top of these transitions; until then the
-// state machine is exercised by its unit tests only.
+// Some state-machine accessors are exercised by unit tests only.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::arch::{asm, global_asm};
-use std::ffi::c_char;
+use std::ffi::{c_char, CString};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use guest::layout::{LS_BASE, LS_CALL_INFO, LS_STACK, LS_TOP, TAG_BOOLEAN, TAG_FUNCTION, TAG_NIL, TAG_NUMBER, TAG_STRING,
-    TAG_TABLE, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
+use guest::layout::{CLOSURE_ENV, LS_BASE, LS_CALL_INFO, LS_GLOBALS, LS_STACK, LS_TOP, TAG_BOOLEAN,
+    TAG_FUNCTION, TAG_NIL, TAG_NUMBER, TAG_STRING, TAG_TABLE, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
 use guest::memory::{plausible_ptr, read_ptr, read_raw, read_u32, read_u8, write_ptr, write_raw};
 
 const TAG_USERDATA: u32 = 8;
+/// Tag bits in a TValue may carry variant flags; only the low nibble is the type.
+const TAG_MASK: u32 = 0x0f;
 
 const C_CALLBACK: usize = 0x28;
 const C_UPREFS: usize = 0x30;
@@ -26,8 +27,19 @@ const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
 const SET_FIELD_RVA: usize = 0x236_4694;
 const CREATE_TABLE_RVA: usize = 0x236_5184;
 const SET_TABLE_RVA: usize = 0x236_4756;
+const SET_METATABLE_RVA: usize = 0x236_5e24;
 const LUA_GLOBALSINDEX: i32 = -10002;
 const MAX_RESULTS_HANDOFF: usize = 65535;
+// Luau table node layout used by the guest's hash part (see elixir-guest
+// env_native for the same walk over the global table).
+const TABLE_LSIZENODE_OFFSET: usize = 4;
+const TABLE_NODE_OFFSET: usize = 0x10;
+const TABLE_NODE_STRIDE: usize = 0x20;
+const NODE_VALUE_TAG_OFFSET: usize = 0x0c;
+const NODE_KEY_PTR_OFFSET: usize = 0x10;
+const NODE_KEY_TAG_OFFSET: usize = 0x1c;
+const MAX_NODE_SCAN: usize = 1 << 18;
+const MAX_FIELD_KEY_LEN: usize = 32;
 const LAYER_DISPATCH_BASE: u64 = 1 << 32;
 const META_DISPATCH_BASE: u64 = 1 << 33;
 
@@ -54,6 +66,19 @@ struct Backends {
     preserve_info: usize,
     is_protected: usize,
     original_aliases: usize,
+    // Native wiring set at registration: a zero factory/backend slot selects
+    // the native implementation instead of a Lua helper.
+    protected_functions: usize,
+}
+
+impl Backends {
+    fn native(original_aliases: usize, protected_functions: usize, lua_dispatcher: usize,
+        raw_hook: usize, raw_restore: usize) -> Self {
+        Self {
+            proxy_factory: 0, meta_factory: 0, lua_dispatcher, raw_hook, raw_restore,
+            preserve_info: 0, is_protected: 0, original_aliases, protected_functions,
+        }
+    }
 }
 
 struct FsRestore(usize);
@@ -96,8 +121,57 @@ global_asm!(
     max_results = const MAX_RESULTS_HANDOFF,
 );
 
+// Native proxies installed as ordinary closures keep the same hand-off
+// contract: the dispatcher may yield, or re-raise after every Rust frame is
+// gone, so the raw 64-bit result must leave through assembly.
+global_asm!(
+    ".globl synapse_hook_proxy_forward",
+    "synapse_hook_proxy_forward:",
+    "push r12",
+    "mov r12, rdi",
+    "call {dispatch}",
+    "mov rdi, r12",
+    "pop r12",
+    "cmp rax, -1",
+    "je 6f",
+    "cmp rax, {max_results}",
+    "jbe 5f",
+    "jmp rax",
+    "5:",
+    "ret",
+    "6:",
+    "mov rax, -1",
+    "ret",
+    dispatch = sym proxy_forward_inner,
+    max_results = const MAX_RESULTS_HANDOFF,
+);
+
+global_asm!(
+    ".globl synapse_hook_meta_forward",
+    "synapse_hook_meta_forward:",
+    "push r12",
+    "mov r12, rdi",
+    "call {dispatch}",
+    "mov rdi, r12",
+    "pop r12",
+    "cmp rax, -1",
+    "je 8f",
+    "cmp rax, {max_results}",
+    "jbe 7f",
+    "jmp rax",
+    "7:",
+    "ret",
+    "8:",
+    "mov rax, -1",
+    "ret",
+    dispatch = sym meta_forward_inner,
+    max_results = const MAX_RESULTS_HANDOFF,
+);
+
 unsafe extern "sysv64" {
     fn synapse_hook_layers_forward(lua_state: usize) -> i32;
+    fn synapse_hook_proxy_forward(lua_state: usize) -> i32;
+    fn synapse_hook_meta_forward(lua_state: usize) -> i32;
 }
 
 fn number_at(lua_state: usize, index: usize) -> Option<f64> {
@@ -150,6 +224,139 @@ fn shift_arguments(lua_state: usize, count: usize) -> bool {
     write_ptr(lua_state + LS_TOP, top - dropped)
 }
 
+/// Byte offset of a C upvalue inside a C closure.
+fn upvalue_offset(index: usize) -> Option<usize> {
+    index.checked_mul(TVALUE_STRIDE).and_then(|offset| C_UPREFS.checked_add(offset))
+}
+
+/// Decodes a TValue number cell. Tags can carry variant bits, so only the low
+/// nibble is compared.
+fn number_value(cell: &[u8; TVALUE_STRIDE]) -> Option<f64> {
+    if u32::from_le_bytes(cell[12..16].try_into().ok()?) & TAG_MASK != TAG_NUMBER { return None; }
+    Some(f64::from_bits(u64::from_le_bytes(cell[..8].try_into().ok()?)))
+}
+
+fn cell_tag(cell: &[u8; TVALUE_STRIDE]) -> u32 {
+    u32::from_le_bytes(cell[12..16].try_into().unwrap()) & TAG_MASK
+}
+
+fn read_guest_string(string: usize) -> Option<String> {
+    if !plausible_ptr(string) || read_u8(string + 1) != Some(TAG_STRING as u8) { return None; }
+    let length = read_u32(string + TSTRING_LEN)? as usize;
+    if length == 0 || length > 1024 * 1024 { return None; }
+    let mut bytes = vec![0u8; length];
+    if !read_raw(string + TSTRING_DATA, &mut bytes) { return None; }
+    String::from_utf8(bytes).ok()
+}
+
+fn text_from_cell(cell: &[u8; TVALUE_STRIDE]) -> Option<String> {
+    if cell_tag(cell) != TAG_STRING { return None; }
+    read_guest_string(usize::from_le_bytes(cell[..8].try_into().ok()?))
+}
+
+fn upvalue_cell(closure: usize, index: usize) -> Option<[u8; TVALUE_STRIDE]> {
+    let offset = upvalue_offset(index)?;
+    let mut cell = [0u8; TVALUE_STRIDE];
+    read_raw(closure.checked_add(offset)?, &mut cell).then_some(cell)
+}
+
+fn upvalue_number(closure: usize, index: usize) -> Option<f64> {
+    number_value(&upvalue_cell(closure, index)?)
+}
+
+fn upvalue_text(closure: usize, index: usize) -> Option<String> {
+    text_from_cell(&upvalue_cell(closure, index)?)
+}
+
+/// Dispatch ids are stored as doubles; reject anything a cell could not hold.
+fn dispatch_id_from_number(value: f64) -> Option<u64> {
+    if !value.is_finite() || value < 0.0 || value > u64::MAX as f64 { return None; }
+    Some(value as u64)
+}
+
+/// Dispatch id carried by a native proxy upvalue.
+fn dispatch_id(closure: usize) -> Option<u64> {
+    dispatch_id_from_number(upvalue_number(closure, 0)?)
+}
+
+fn is_table_object(pointer: usize) -> bool {
+    plausible_ptr(pointer) && read_u8(pointer + 1) == Some(TAG_TABLE as u8)
+}
+
+fn node_count(lsizenode: u8) -> Option<usize> {
+    if lsizenode > 20 { return None; }
+    let count = 1usize << lsizenode;
+    (count <= MAX_NODE_SCAN).then_some(count)
+}
+
+/// Compares one hash node key against a pointer/tag pair.
+fn node_key_matches(entry: &[u8; TABLE_NODE_STRIDE], key_ptr: usize, key_tag: u32) -> bool {
+    let tag = u32::from_le_bytes(
+        entry[NODE_KEY_TAG_OFFSET..NODE_KEY_TAG_OFFSET + 4].try_into().unwrap()) & TAG_MASK;
+    let pointer = usize::from_le_bytes(
+        entry[NODE_KEY_PTR_OFFSET..NODE_KEY_PTR_OFFSET + 8].try_into().unwrap());
+    tag == key_tag && pointer == key_ptr
+}
+
+fn table_lookup_string(table: usize, key: &str) -> Option<(usize, u32)> {
+    if !is_table_object(table) { return None; }
+    let count = node_count(read_u8(table + TABLE_LSIZENODE_OFFSET)?)?;
+    let nodes = read_ptr(table + TABLE_NODE_OFFSET).filter(|&p| plausible_ptr(p))?;
+    let mut bytes = [0u8; MAX_FIELD_KEY_LEN];
+    for index in 0..count {
+        let entry = index.checked_mul(TABLE_NODE_STRIDE).and_then(|offset| nodes.checked_add(offset))?;
+        let Some(key_tag) = read_u32(entry + NODE_KEY_TAG_OFFSET).map(|tag| tag & TAG_MASK) else { continue; };
+        if key_tag != TAG_STRING { continue; }
+        let Some(string) = read_ptr(entry + NODE_KEY_PTR_OFFSET).filter(|&p| plausible_ptr(p)) else { continue; };
+        if read_u8(string + 1) != Some(TAG_STRING as u8) { continue; }
+        let Some(length) = read_u32(string + TSTRING_LEN).map(|n| n as usize) else { continue; };
+        if length == 0 || length > MAX_FIELD_KEY_LEN || length != key.len() { continue; }
+        if !read_raw(string + TSTRING_DATA, &mut bytes[..length]) { continue; }
+        if &bytes[..length] != key.as_bytes() { continue; }
+        return Some((read_ptr(entry)?, read_u32(entry + NODE_VALUE_TAG_OFFSET)?));
+    }
+    None
+}
+
+fn table_lookup_function(table: usize, target: usize) -> Option<[u8; TVALUE_STRIDE]> {
+    if !is_table_object(table) { return None; }
+    let count = node_count(read_u8(table + TABLE_LSIZENODE_OFFSET)?)?;
+    let nodes = read_ptr(table + TABLE_NODE_OFFSET).filter(|&p| plausible_ptr(p))?;
+    for index in 0..count {
+        let entry = index.checked_mul(TABLE_NODE_STRIDE).and_then(|offset| nodes.checked_add(offset))?;
+        let mut raw = [0u8; TABLE_NODE_STRIDE];
+        if !read_raw(entry, &mut raw) { return None; }
+        if !node_key_matches(&raw, target, TAG_FUNCTION) { continue; }
+        let mut value = [0u8; TVALUE_STRIDE];
+        value.copy_from_slice(&raw[..TVALUE_STRIDE]);
+        return Some(value);
+    }
+    None
+}
+
+fn global_table(lua_state: usize) -> Option<usize> {
+    read_ptr(lua_state + LS_GLOBALS).filter(|&p| is_table_object(p))
+}
+
+fn global_field(lua_state: usize, name: &str) -> Option<(usize, u32)> {
+    table_lookup_string(global_table(lua_state)?, name)
+}
+
+fn global_function(lua_state: usize, name: &str) -> Option<usize> {
+    let (value, tag) = global_field(lua_state, name)?;
+    (tag & TAG_MASK == TAG_FUNCTION && plausible_ptr(value)).then_some(value)
+}
+
+fn global_table_field(lua_state: usize, name: &str) -> Option<usize> {
+    let (value, tag) = global_field(lua_state, name)?;
+    (tag & TAG_MASK == TAG_TABLE && is_table_object(value)).then_some(value)
+}
+
+fn table_field_function(table: usize, name: &str) -> Option<usize> {
+    let (value, tag) = table_lookup_string(table, name)?;
+    (tag & TAG_MASK == TAG_FUNCTION && plausible_ptr(value)).then_some(value)
+}
+
 /// The Lua wrapper's metamethod call filter, kept pure for testing.
 pub(crate) fn metamethod_accepts(method: &str, arguments: &[u32], namecall: Option<&str>) -> bool {
     if method == "__index" {
@@ -176,32 +383,59 @@ fn current_namecall(lua_state: usize) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+fn layer_target(id: u64) -> Option<usize> {
+    let guard = HOOKS.lock().unwrap_or_else(|poison| poison.into_inner());
+    guard.as_ref().and_then(|table| table.dispatch_target(id.checked_sub(LAYER_DISPATCH_BASE)?))
+}
+
 fn dispatch_layer(lua_state: usize, id: u64) -> usize {
-    let target = {
-        let guard = HOOKS.lock().unwrap_or_else(|poison| poison.into_inner());
-        guard.as_ref().and_then(|table| table.dispatch_target(id - LAYER_DISPATCH_BASE))
-    };
-    let Some(target) = target else { return 0; };
+    let Some(target) = layer_target(id) else { return 0; };
     if !shift_arguments(lua_state, 1) { return 0; }
     crate::native::newcclosure::yieldable_call(lua_state, target)
 }
 
-fn dispatch_meta(lua_state: usize, id: u64) -> usize {
-    let method = string_at(lua_state, 2).unwrap_or_default();
+/// Native proxy path: the dispatch id is an upvalue, not a stack argument.
+fn dispatch_layer_native(lua_state: usize, id: u64) -> usize {
+    let Some(target) = layer_target(id) else { return 0; };
+    crate::native::newcclosure::yieldable_call(lua_state, target)
+}
+
+fn metamethod_target(lua_state: usize, id: u64, method: &str) -> Option<usize> {
     let targets = {
         let guard = HOOKS.lock().unwrap_or_else(|poison| poison.into_inner());
-        guard.as_ref().and_then(|table| table.metamethod_target(id - META_DISPATCH_BASE))
+        guard.as_ref().and_then(|table| table.metamethod_target(id.checked_sub(META_DISPATCH_BASE)?))
     };
-    let Some((replacement, base_original)) = targets else { return 0; };
-    if !shift_arguments(lua_state, 2) { return 0; }
+    let (replacement, base_original) = targets?;
     let namecall = current_namecall(lua_state);
     let tags = argument_tags(lua_state);
-    let target = if metamethod_accepts(&method, &tags, namecall.as_deref()) {
-        replacement
-    } else {
-        base_original
-    };
+    Some(if metamethod_accepts(method, &tags, namecall.as_deref()) { replacement } else { base_original })
+}
+
+fn dispatch_meta(lua_state: usize, id: u64) -> usize {
+    let method = string_at(lua_state, 2).unwrap_or_default();
+    let Some(target) = metamethod_target(lua_state, id, &method) else { return 0; };
+    if !shift_arguments(lua_state, 2) { return 0; }
     crate::native::newcclosure::yieldable_call(lua_state, target)
+}
+
+fn dispatch_meta_native(lua_state: usize, id: u64, method: &str) -> usize {
+    let Some(target) = metamethod_target(lua_state, id, method) else { return 0; };
+    crate::native::newcclosure::yieldable_call(lua_state, target)
+}
+
+unsafe extern "sysv64" fn proxy_forward_inner(lua_state: usize) -> usize {
+    let _fs = FsRestore::new();
+    let Some(closure) = current_closure(lua_state) else { return 0; };
+    let Some(id) = dispatch_id(closure) else { return 0; };
+    dispatch_layer_native(lua_state, id)
+}
+
+unsafe extern "sysv64" fn meta_forward_inner(lua_state: usize) -> usize {
+    let _fs = FsRestore::new();
+    let Some(closure) = current_closure(lua_state) else { return 0; };
+    let Some(id) = dispatch_id(closure) else { return 0; };
+    let Some(method) = upvalue_text(closure, 1) else { return 0; };
+    dispatch_meta_native(lua_state, id, &method)
 }
 
 fn function_at(lua_state: usize, index: usize) -> Option<usize> {
@@ -361,7 +595,7 @@ fn api_init(lua_state: usize) -> usize {
     }
     *BACKENDS.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(Backends {
         proxy_factory, meta_factory, lua_dispatcher, raw_hook, raw_restore, preserve_info,
-        is_protected, original_aliases,
+        is_protected, original_aliases, protected_functions: 0,
     });
     for value in values { keep(lua_state, value); }
     0
@@ -442,8 +676,91 @@ fn restore_target(lua_state: usize, target: usize, backends: Backends) -> Result
     Ok(result_boolean(lua_state, 0))
 }
 
+type PushClosure = unsafe extern "sysv64" fn(usize, unsafe extern "sysv64" fn(usize) -> i32,
+    *const c_char, i32, usize);
+type SetField = unsafe extern "sysv64" fn(usize, i32, *const c_char);
+type CreateTable = unsafe extern "sysv64" fn(usize, i32, i32);
+type SetMetatable = unsafe extern "sysv64" fn(usize, i32) -> i32;
+
+/// Reads a string argument into a TValue without leaving it on the stack.
+fn text_cell(lua_state: usize, text: &str) -> Option<[u8; TVALUE_STRIDE]> {
+    let top = read_ptr(lua_state + LS_TOP).filter(|&p| plausible_ptr(p))?;
+    if crate::native::fs::push_bytes(lua_state, text.as_bytes()) != 1 { return None; }
+    let mut cell = [0u8; TVALUE_STRIDE];
+    let ok = read_raw(top, &mut cell);
+    let _ = write_ptr(lua_state + LS_TOP, top);
+    ok.then_some(cell)
+}
+
+fn native_is_protected(table: usize, target: usize) -> bool {
+    table_lookup_function(table, target)
+        .is_some_and(|cell| cell_tag(&cell) == TAG_BOOLEAN && cell[0] != 0)
+}
+
+/// The wrapper's preserve_function_info: copy debug.info metadata from the
+/// target onto the closure the caller now holds. Every step is best effort,
+/// exactly like the pcall chain it replaces.
+fn preserve_function_info(lua_state: usize, target: usize) {
+    // Resolved at call time like hook_debug_table(): the debug library can be
+    // replaced after registration.
+    let Some(library) = global_table_field(lua_state, "debug") else { return; };
+    let Some(info) = table_field_function(library, "info") else { return; };
+    let Some(setinfo) = table_field_function(library, "setinfo") else { return; };
+    let Some(options) = text_cell(lua_state, "nsl") else { return; };
+    let Ok(count) = call_backend(lua_state, info, &[cell_function(target), options]) else {
+        return;
+    };
+    let mut fields = Vec::new();
+    for (index, name) in [(0usize, "name"), (1, "source"), (2, "line")] {
+        if index >= count { break; }
+        let Some(cell) = read_result(lua_state, index) else { continue; };
+        let accepted = if name == "line" { cell_tag(&cell) == TAG_NUMBER } else { cell_tag(&cell) == TAG_STRING };
+        if accepted { fields.push((name, cell)); }
+    }
+    if fields.is_empty() { return; }
+    let image = IMAGE_BASE.load(Ordering::Acquire);
+    if image == 0 { return; }
+    let create: CreateTable = unsafe { std::mem::transmute(image + CREATE_TABLE_RVA) };
+    let set_field: SetField = unsafe { std::mem::transmute(image + SET_FIELD_RVA) };
+    guest::exec::with_guest_fs(|| unsafe { create(lua_state, 0, 0); });
+    for (name, cell) in fields {
+        if !push_cell(lua_state, &cell) { break; }
+        let Ok(key) = CString::new(name) else { break; };
+        guest::exec::with_guest_fs(|| unsafe { set_field(lua_state, -2, key.as_ptr()); });
+    }
+    let Some(table_slot) = read_ptr(lua_state + LS_TOP).and_then(|top| top.checked_sub(TVALUE_STRIDE))
+        else { return; };
+    let mut table_cell = [0u8; TVALUE_STRIDE];
+    if !read_raw(table_slot, &mut table_cell) { return; }
+    let _ = call_backend(lua_state, setinfo, &[cell_function(target), table_cell]);
+    if let Some(base) = read_ptr(lua_state + LS_BASE) { let _ = write_ptr(lua_state + LS_TOP, base); }
+}
+
+/// Builds a native C closure over `upvalues`, leaving it on the stack at
+/// `slot`. The closure is the caller's to root before the stack is reset.
+fn build_c_closure(lua_state: usize, callback: unsafe extern "sysv64" fn(usize) -> i32,
+    name: &std::ffi::CStr, upvalues: &[[u8; TVALUE_STRIDE]]) -> Option<usize> {
+    let image = IMAGE_BASE.load(Ordering::Acquire);
+    let continuation = crate::native::newcclosure::yieldable_continuation();
+    if image == 0 || continuation == 0 { return None; }
+    let slot = read_ptr(lua_state + LS_TOP).filter(|&p| plausible_ptr(p))?;
+    let mut top = slot;
+    for cell in upvalues {
+        if !write_raw(top, cell) || !write_ptr(lua_state + LS_TOP, top + TVALUE_STRIDE) { return None; }
+        top += TVALUE_STRIDE;
+    }
+    guest::exec::with_guest_fs(|| unsafe {
+        let push: PushClosure = std::mem::transmute(image + PUSH_CCLOSURE_RVA);
+        push(lua_state, callback, name.as_ptr(), upvalues.len() as i32, continuation);
+    });
+    read_ptr(slot).filter(|&p| plausible_ptr(p))
+}
+
 fn create_proxy(lua_state: usize, backends: Backends, dispatch: u64,
     environment: Option<usize>) -> Result<usize, usize> {
+    if backends.proxy_factory == 0 {
+        return create_native_proxy(lua_state, dispatch, environment);
+    }
     let mut args = vec![cell_number(dispatch as f64)];
     if let Some(environment) = environment { args.push(cell_table(environment)); }
     call_backend(lua_state, backends.proxy_factory, &args)?;
@@ -451,8 +768,38 @@ fn create_proxy(lua_state: usize, backends: Backends, dispatch: u64,
         .ok_or_else(|| raise(lua_state, "hookfunction could not create the proxy closure"))
 }
 
+fn create_native_proxy(lua_state: usize, dispatch: u64,
+    environment: Option<usize>) -> Result<usize, usize> {
+    let name = c"hook proxy";
+    let Some(proxy) = build_c_closure(lua_state, synapse_hook_proxy_forward, name,
+        &[cell_number(dispatch as f64)]) else {
+        return Err(raise(lua_state, "hookfunction could not create the proxy closure"));
+    };
+    // The wrapper ran pcall(setfenv, proxy, env); writing the closure's own
+    // environment cell has the same effect before the proxy is published.
+    if let Some(environment) = environment {
+        let _ = write_raw(proxy + CLOSURE_ENV, &cell_table(environment));
+    }
+    keep(lua_state, proxy);
+    let Some(base) = read_ptr(lua_state + LS_BASE) else { return Ok(proxy); };
+    let _ = write_ptr(lua_state + LS_TOP, base);
+    Ok(proxy)
+}
+
 fn create_metamethod(lua_state: usize, backends: Backends, dispatch: u64,
     method: &[u8; TVALUE_STRIDE]) -> Result<usize, usize> {
+    if backends.meta_factory == 0 {
+        let name = c"hook metamethod";
+        let Some(wrapper) = build_c_closure(lua_state, synapse_hook_meta_forward, name,
+            &[cell_number(dispatch as f64), *method]) else {
+            return Err(raise(lua_state, "hookfunction could not create the metamethod wrapper"));
+        };
+        keep(lua_state, wrapper);
+        if let Some(slot) = read_ptr(lua_state + LS_TOP).and_then(|top| top.checked_sub(TVALUE_STRIDE)) {
+            let _ = write_ptr(lua_state + LS_TOP, slot);
+        }
+        return Ok(wrapper);
+    }
     call_backend(lua_state, backends.meta_factory, &[cell_number(dispatch as f64), *method])?;
     result_function(lua_state, 0)
         .ok_or_else(|| raise(lua_state, "hookfunction could not create the metamethod wrapper"))
@@ -520,12 +867,15 @@ fn api_hookfunction(lua_state: usize, metamethod: bool) -> usize {
     let Some(backends) = backends() else {
         return raise(lua_state, "hook layers are not configured");
     };
-    match call_backend(lua_state, backends.is_protected, &[cell_function(target)]) {
-        Ok(_) => if result_boolean(lua_state, 0) {
-            return raise(lua_state, "hookfunction: this function cannot be hooked");
-        },
-        Err(address) => return address,
-    }
+    let protected = if backends.is_protected == 0 {
+        native_is_protected(backends.protected_functions, target)
+    } else {
+        match call_backend(lua_state, backends.is_protected, &[cell_function(target)]) {
+            Ok(_) => result_boolean(lua_state, 0),
+            Err(address) => return address,
+        }
+    };
+    if protected { return raise(lua_state, "hookfunction: this function cannot be hooked"); }
     // Root both closures before any helper call clobbers the argument slots.
     keep(lua_state, target);
     keep(lua_state, replacement);
@@ -594,7 +944,12 @@ fn api_hookfunction(lua_state: usize, metamethod: bool) -> usize {
     for value in [installed, proxy, native_original] {
         keep(lua_state, value);
     }
-    let _ = call_backend(lua_state, backends.preserve_info, &[cell_function(target)]);
+    if backends.preserve_info == 0 {
+        preserve_function_info(lua_state, target);
+    } else {
+        let _ = call_backend(lua_state, backends.preserve_info, &[cell_function(target)]);
+        if let Some(base) = read_ptr(lua_state + LS_BASE) { let _ = write_ptr(lua_state + LS_TOP, base); }
+    }
     let count = push_function(lua_state, proxy);
     count + push_text(lua_state, &handle)
 }
@@ -866,21 +1221,96 @@ pub(crate) fn format_handle(counter: u64, random: &mut impl FnMut() -> u16) -> S
         random(), random(), random(), random(), random(), random())
 }
 
-/// Installs the dispatch closures and the native API surface. The proxy and
-/// metamethod factories are supplied later by the environment wiring.
+/// Creates a table with a weak-key metatable, as the wrapper's
+/// `setmetatable({}, { __mode = "k" })` did.
+fn create_weak_key_table(snapshot: guest::exec::Snapshot) -> Option<usize> {
+    let lua_state = snapshot.lua_state;
+    let create: CreateTable = unsafe { std::mem::transmute(snapshot.image_base + CREATE_TABLE_RVA) };
+    let set_field: SetField = unsafe { std::mem::transmute(snapshot.image_base + SET_FIELD_RVA) };
+    let set_metatable: SetMetatable = unsafe { std::mem::transmute(snapshot.image_base + SET_METATABLE_RVA) };
+    let top = read_ptr(lua_state + LS_TOP)?;
+    let built = (|| -> Option<()> {
+        guest::exec::with_guest_fs(|| unsafe {
+            create(lua_state, 0, 0);
+            create(lua_state, 0, 0);
+        });
+        if crate::native::fs::push_bytes(lua_state, b"k") != 1 { return None; }
+        guest::exec::with_guest_fs(|| unsafe {
+            set_field(lua_state, -2, c"__mode".as_ptr());
+            set_metatable(lua_state, -2);
+        });
+        Some(())
+    })();
+    let _ = write_ptr(lua_state + LS_TOP, top);
+    built.and(read_ptr(top).filter(|&p| is_table_object(p)))
+}
+
+/// Loads `return __synx_lua_dispatch(...)` without running it: the loaded
+/// chunk is itself the zero-upvalue Lua dispatcher the raw hook copies into a
+/// Lua target when a replacement has too many upvalues.
+fn load_dispatcher(snapshot: guest::exec::Snapshot) -> Result<usize, String> {
+    let bytecode = crate::scripts::luau::compile("return __synx_lua_dispatch(...)")?;
+    let lua_state = snapshot.lua_state;
+    let top = read_ptr(lua_state + LS_TOP).ok_or("hook dispatcher stack is unavailable")?;
+    guest::exec::load_into_state(&snapshot, lua_state, &bytecode, "synx_hook_dispatch")
+        .map_err(|error| format!("hook dispatcher could not be loaded: {error}"))?;
+    let closure = read_ptr(top).filter(|&p| plausible_ptr(p));
+    let _ = write_ptr(lua_state + LS_TOP, top);
+    let closure = closure.ok_or("hook dispatcher closure is unreadable")?;
+    keep(lua_state, closure);
+    Ok(closure)
+}
+
+fn publish_cell(lua_state: usize, name: &str, cell: &[u8; TVALUE_STRIDE]) -> bool {
+    let Ok(key) = CString::new(name) else { return false; };
+    let image = IMAGE_BASE.load(Ordering::Acquire);
+    if image == 0 || !push_cell(lua_state, cell) { return false; }
+    let set_field: SetField = unsafe { std::mem::transmute(image + SET_FIELD_RVA) };
+    guest::exec::with_guest_fs(|| unsafe { set_field(lua_state, LUA_GLOBALSINDEX, key.as_ptr()); });
+    true
+}
+
+fn publish_global(lua_state: usize, name: &str, value: usize) -> bool {
+    publish_cell(lua_state, name, &cell_function(value))
+}
+
+const HOOK_ALIASES: &[&str] = &["hookfunction", "replaceclosure", "hook_closure", "hook_func",
+    "hook_function", "hookclosure", "hookfunc", "replace_closure"];
+const RESTORE_ALIASES: &[&str] = &["restorefunction", "restore_func", "restore_function",
+    "restorefunc", "unhook_function", "unhookfunction"];
+const ISHOOKED_ALIASES: &[&str] = &["isfunctionhooked", "is_function_hooked", "ishooked"];
+
+/// Reproduces the wrapper's tail: every alias points at the layered closures
+/// and the tables other wrappers read are published under their old names.
+fn publish_wrapper_globals(lua_state: usize, api: &[usize; 6],
+    original_aliases: usize, protected_functions: usize) {
+    for name in HOOK_ALIASES { publish_global(lua_state, name, api[0]); }
+    for name in RESTORE_ALIASES { publish_global(lua_state, name, api[1]); }
+    for name in ISHOOKED_ALIASES { publish_global(lua_state, name, api[2]); }
+    for (name, value) in [
+        ("__synx_hookfunction_metamethod", api[3]),
+        ("__synx_call_original_function", api[4]),
+        ("__synx_protected_functions_table", protected_functions),
+    ] { publish_global(lua_state, name, value); }
+    publish_cell(lua_state, "__synx_original_aliases", &cell_table(original_aliases));
+    publish_cell(lua_state, "__synx_protected_functions", &cell_table(protected_functions));
+}
+
+/// Installs the dispatch closures and the native API surface. The wrapper that
+/// used to hand factories to `__synx_hook_layers_init_raw` is now fully native:
+/// proxies are C closures, the Lua dispatcher is a loaded chunk and the alias
+/// tables are built here.
 pub(crate) fn register() -> Result<(), String> {
     let snapshot = guest::exec::ready_snapshot()?;
     IMAGE_BASE.store(snapshot.image_base, Ordering::Release);
     *HOOKS.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(HookTable::new());
     let continuation = crate::native::newcclosure::yieldable_continuation();
     if continuation == 0 { return Err("yieldable continuation is unavailable for hook layers".into()); }
+    let mut api = [0usize; 6];
     guest::exec::with_guest_fs(|| unsafe {
-        let push: unsafe extern "sysv64" fn(usize, unsafe extern "sysv64" fn(usize) -> i32,
-            *const c_char, i32, usize) = std::mem::transmute(snapshot.image_base + PUSH_CCLOSURE_RVA);
-        let set_field: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
-            std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
-        let create: unsafe extern "sysv64" fn(usize, i32, i32) =
-            std::mem::transmute(snapshot.image_base + CREATE_TABLE_RVA);
+        let push: PushClosure = std::mem::transmute(snapshot.image_base + PUSH_CCLOSURE_RVA);
+        let set_field: SetField = std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
+        let create: CreateTable = std::mem::transmute(snapshot.image_base + CREATE_TABLE_RVA);
         let forward: unsafe extern "sysv64" fn(usize) -> i32 =
             std::mem::transmute(synapse_hook_layers_forward as *const () as usize);
 
@@ -897,14 +1327,14 @@ pub(crate) fn register() -> Result<(), String> {
             .ok_or("hook keepalive table is unreadable")?;
         KEEPALIVE.store(table, Ordering::Release);
 
-        for (name, id) in [
+        for (index, (name, id)) in [
             (c"__synx_hookfunction_layered_raw", API_HOOKFUNCTION),
             (c"__synx_restorefunction_layered_raw", API_RESTOREFUNCTION),
             (c"__synx_isfunctionhooked_layered_raw", API_ISFUNCTIONHOOKED),
             (c"__synx_hookfunction_metamethod_raw", API_HOOKMETAMETHOD),
             (c"__synx_call_original_function_raw", API_CALLORIGINAL),
             (c"__synx_hook_layers_init_raw", API_INIT),
-        ] {
+        ].into_iter().enumerate() {
             let top = read_ptr(snapshot.lua_state + LS_TOP)
                 .ok_or("hook API stack is unavailable")?;
             if !write_raw(top, &cell_number(id as f64))
@@ -912,14 +1342,32 @@ pub(crate) fn register() -> Result<(), String> {
                 return Err("hook API upvalue could not be pushed".to_string());
             }
             push(snapshot.lua_state, forward, name.as_ptr(), 1, continuation);
+            api[index] = read_ptr(top).unwrap_or(0);
             set_field(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());
         }
         for name in [c"__synx_hook_layer_call", c"__synx_hook_meta_call"] {
             push(snapshot.lua_state, forward, name.as_ptr(), 0, continuation);
             set_field(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());
         }
-        Ok(())
-    })
+        Ok::<(), String>(())
+    })?;
+    if api.contains(&0) { return Err("hook API closures are unavailable".into()); }
+    let original_aliases = create_weak_key_table(snapshot)
+        .ok_or("hook alias table is unavailable")?;
+    let protected_functions = match global_table_field(snapshot.lua_state, "__synx_protected_functions") {
+        Some(table) => table,
+        None => create_weak_key_table(snapshot)
+            .ok_or("hook protected table is unavailable")?,
+    };
+    let lua_dispatcher = load_dispatcher(snapshot)?;
+    let raw_hook = global_function(snapshot.lua_state, "__synx_hookfunction_raw")
+        .ok_or("hookfunction backend is unavailable")?;
+    let raw_restore = global_function(snapshot.lua_state, "__synx_restorefunction_raw")
+        .ok_or("restorefunction backend is unavailable")?;
+    *BACKENDS.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(Backends::native(
+        original_aliases, protected_functions, lua_dispatcher, raw_hook, raw_restore));
+    publish_wrapper_globals(snapshot.lua_state, &api, original_aliases, protected_functions);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -958,6 +1406,69 @@ mod tests {
         assert!(LAYER_DISPATCH_BASE > u64::from(u32::MAX));
         assert!(META_DISPATCH_BASE > LAYER_DISPATCH_BASE);
         assert!((META_DISPATCH_BASE - LAYER_DISPATCH_BASE) >= (1u64 << 32));
+    }
+
+    #[test]
+    fn proxy_upvalue_ids_decode_as_numbers() {
+        assert_eq!(dispatch_id_from_number(LAYER_DISPATCH_BASE as f64), Some(LAYER_DISPATCH_BASE));
+        assert_eq!(dispatch_id_from_number(META_DISPATCH_BASE as f64), Some(META_DISPATCH_BASE));
+        assert_eq!(dispatch_id_from_number(0.0), Some(0));
+        assert_eq!(dispatch_id_from_number(-1.0), None);
+        assert_eq!(dispatch_id_from_number(f64::NAN), None);
+        assert_eq!(dispatch_id_from_number(f64::INFINITY), None);
+    }
+
+    #[test]
+    fn upvalue_offsets_follow_the_c_closure_layout() {
+        assert_eq!(upvalue_offset(0), Some(C_UPREFS));
+        assert_eq!(upvalue_offset(1), Some(C_UPREFS + TVALUE_STRIDE));
+        assert_eq!(upvalue_offset(2), Some(C_UPREFS + 2 * TVALUE_STRIDE));
+        assert_eq!(upvalue_offset(usize::MAX), None);
+    }
+
+    #[test]
+    fn number_cells_ignore_variant_tag_bits() {
+        let mut cell = [0u8; TVALUE_STRIDE];
+        cell[..8].copy_from_slice(&1.5f64.to_bits().to_le_bytes());
+        cell[12..16].copy_from_slice(&TAG_NUMBER.to_le_bytes());
+        assert_eq!(number_value(&cell), Some(1.5));
+        assert_eq!(cell_tag(&cell), TAG_NUMBER);
+        cell[12..16].copy_from_slice(&(TAG_NUMBER | 0x40).to_le_bytes());
+        assert_eq!(number_value(&cell), Some(1.5));
+        cell[12..16].copy_from_slice(&TAG_STRING.to_le_bytes());
+        assert_eq!(number_value(&cell), None);
+        assert_eq!(cell_tag(&cell), TAG_STRING);
+    }
+
+    #[test]
+    fn hash_node_keys_match_pointer_and_tag() {
+        let mut entry = [0u8; TABLE_NODE_STRIDE];
+        entry[NODE_KEY_PTR_OFFSET..NODE_KEY_PTR_OFFSET + 8].copy_from_slice(&0x1234usize.to_le_bytes());
+        entry[NODE_KEY_TAG_OFFSET..NODE_KEY_TAG_OFFSET + 4].copy_from_slice(&TAG_FUNCTION.to_le_bytes());
+        assert!(node_key_matches(&entry, 0x1234, TAG_FUNCTION));
+        assert!(!node_key_matches(&entry, 0x1235, TAG_FUNCTION));
+        assert!(!node_key_matches(&entry, 0x1234, TAG_STRING));
+    }
+
+    #[test]
+    fn hash_node_counts_are_bounded() {
+        assert_eq!(node_count(0), Some(1));
+        assert_eq!(node_count(4), Some(16));
+        assert_eq!(node_count(18), Some(MAX_NODE_SCAN));
+        assert_eq!(node_count(19), None);
+        assert_eq!(node_count(255), None);
+    }
+
+    #[test]
+    fn alias_lists_cover_the_public_names() {
+        assert_eq!(HOOK_ALIASES[0], "hookfunction");
+        assert!(HOOK_ALIASES.contains(&"replaceclosure"));
+        assert!(HOOK_ALIASES.contains(&"hookfunc"));
+        assert_eq!(RESTORE_ALIASES[0], "restorefunction");
+        assert!(RESTORE_ALIASES.contains(&"restorefunc"));
+        assert!(RESTORE_ALIASES.contains(&"unhookfunction"));
+        assert_eq!(ISHOOKED_ALIASES[0], "isfunctionhooked");
+        assert!(ISHOOKED_ALIASES.contains(&"ishooked"));
     }
     #[test]
     fn handles_keep_the_uuid_shape() {
