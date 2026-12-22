@@ -69,8 +69,9 @@ The first Rust build downloads and compiles the Tauri dependency tree.
 ## Build
 
 The shipped path is the `ui-tauri` job in `.github/workflows/ci.yml`: it
-installs and builds the frontend, runs the Tauri release build, and copies the
-executable (plus `synapse_x_executor.dll`) to `release\Synapse X.exe`.
+installs and builds the frontend, runs the Tauri release build, stages the
+executable and `synapse_x_executor.dll`, and packs both into
+`release\Synapse-X-windows-x64.zip`, which is the only release asset.
 
 ```powershell
 cd ui-tauri

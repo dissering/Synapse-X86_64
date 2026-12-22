@@ -2,6 +2,10 @@
 
 Windows x86-64 Synapse X: a Rust executor with a modified Luau environment and the V3 `syn` / `syn.crypt` libraries, the built-in Synapse v2.7 Luau decompiler, and a Svelte 5 + Tauri 2 desktop UI rendered in WebView2. The UI lives in `ui-tauri`; it is the only UI.
 
+## Download
+
+The release is one archive, [`Synapse-X-windows-x64.zip`](https://github.com/dissering/Synapse-X86_64/releases/latest). Extract it and run `Synapse X.exe`; keep `synapse_x_executor.dll` in the same folder, since the UI loads the executor payload from beside the executable (or from `%LOCALAPPDATA%\Synapse X\payloads`).
+
 > [!CAUTION]
 > Use at your own risk. This project is not affiliated with Roblox Corporation, and third-party executors may violate Roblox's Terms of Use and lead to account action. Before redistributing, read [NOTICE.txt](NOTICE.txt) and the bundled AGPL/MIT license texts.
 
@@ -61,6 +65,8 @@ From the repository root in PowerShell. The same steps run in [`.github/workflow
    New-Item -ItemType Directory release -Force | Out-Null
    Copy-Item ui-tauri\src-tauri\target\release\synapse-x.exe 'release\Synapse X.exe' -Force
    Copy-Item rust\target\release\synapse_x_executor.dll release\synapse_x_executor.dll -Force
+   Compress-Archive -Path 'release\Synapse X.exe', 'release\synapse_x_executor.dll' `
+       -DestinationPath 'release\Synapse-X-windows-x64.zip' -Force
    ```
 
    Frontend-only commands:
@@ -86,13 +92,12 @@ Build output:
 
 | Path | What it is |
 | --- | --- |
-| `release/Synapse X.exe` | Tauri executable (Svelte UI) |
-| `release/synapse_x_executor.dll` | Executor payload next to it |
+| `release/Synapse-X-windows-x64.zip` | Single release archive: `Synapse X.exe` and `synapse_x_executor.dll` |
 | `ui-tauri/dist/` | Compiled frontend assets |
 
 ## Run
 
-Start `release\Synapse X.exe`, or `npm run tauri dev` from `ui-tauri`. The main window opens the editor; the console window follows the **Show Console** option. Settings, tabs, scripts, auto-exec files and themes live under `%LOCALAPPDATA%\Synapse X`.
+Extract `release\Synapse-X-windows-x64.zip` and start `Synapse X.exe` with `synapse_x_executor.dll` next to it, or run `npm run tauri dev` from `ui-tauri`. The main window opens the editor; the console window follows the **Show Console** option. Settings, tabs, scripts, auto-exec files and themes live under `%LOCALAPPDATA%\Synapse X`.
 
 `Synapse X.exe --mcp` starts the stdio MCP server; see [docs/MCP.md](docs/MCP.md).
 

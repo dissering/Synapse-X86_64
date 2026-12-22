@@ -3,6 +3,11 @@
 Release notes are taken from the matching `## <tag>` section below.
 Sections use the public categories Added, Fixed and Removed.
 
+## v0.4.1
+
+### Changed
+- The release is a single archive, `Synapse-X-windows-x64.zip`. Extract it and run `Synapse X.exe` with `synapse_x_executor.dll` next to it.
+
 ## v0.3.6-experimental
 
 ### Added
@@ -70,3 +75,15 @@ Sections use the public categories Added, Fixed and Removed.
 
 ### Fixed
 - Identity probe accepts a zeroed TLS mask instead of failing.
+
+## v0.4.0
+
+### Added
+- Native Rust implementations for base64, LZ4, bit32 and disassembly parsing.
+- Violation reader prints the full security mask, deltas and bit flips.
+- Decompiler phase instrumentation for S_LATE, destruct, restructure and SSA rename.
+
+### Changed
+- Svelte + Tauri is the only UI; the WinForms project is retired.
+- tools/ removed from the repository.
+

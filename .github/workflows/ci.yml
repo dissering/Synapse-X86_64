@@ -710,17 +710,39 @@ jobs:
         run: |
           $dir = 'release-tauri'
           $flavour = 'Svelte 5 + Tauri 2'
-          if (-not (Test-Path -LiteralPath "$dir\Synapse X.exe")) {
-            throw 'No UI artifact was produced by the ui-tauri job.'
+          $exePath = Join-Path $dir 'Synapse X.exe'
+          $dllPath = Join-Path $dir 'synapse_x_executor.dll'
+          foreach ($path in @($exePath, $dllPath)) {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Release artifact is missing: $path"
+            }
           }
           $tag = "${{ github.ref_name }}"
           $repository = $env:GITHUB_REPOSITORY
-          $asset = Join-Path $dir 'Synapse X.exe'
-          $assets = @($asset)
-          $executor = Join-Path $dir 'synapse_x_executor.dll'
-          if (Test-Path -LiteralPath $executor) { $assets += $executor }
-          $exe = Get-Item -LiteralPath $asset
-          $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          # One release asset: the executable and the executor DLL at the archive root.
+          $zipName = 'Synapse-X-windows-x64.zip'
+          $zipPath = Join-Path (Resolve-Path -LiteralPath $dir).Path $zipName
+          if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+          try {
+            $entries = @(
+              @{ Path = $exePath; Name = 'Synapse X.exe' },
+              @{ Path = $dllPath; Name = 'synapse_x_executor.dll' }
+            )
+            foreach ($entry in $entries) {
+              $source = (Resolve-Path -LiteralPath $entry.Path).Path
+              [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $archive, $source, $entry.Name, [System.IO.Compression.CompressionLevel]::Optimal)
+            }
+          }
+          finally {
+            $archive.Dispose()
+          }
+          $zip = Get-Item -LiteralPath $zipPath
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $assets = @($zipPath)
           gh release view $tag -R $repository --json tagName *> $null
           $releaseExists = ($LASTEXITCODE -eq 0)
           # Changelog section for this tag, read from the tagged commit.
@@ -735,15 +757,16 @@ jobs:
             gh release upload $tag @assets -R $repository --clobber
             if ($LASTEXITCODE -ne 0) { throw 'Release asset upload failed.' }
           } else {
-            $notes = @"
-          Synapse X $tag
-
-          $section
-
-          - UI: $flavour
-          - SHA-256: $hash
-          - Size: $($exe.Length) bytes
-          "@
+            $notes = @(
+              "Synapse X $tag",
+              "",
+              $section,
+              "",
+              "- UI: $flavour",
+              "- Asset: $zipName (extract both files into one folder)",
+              "- SHA-256: $hash",
+              "- Size: $($zip.Length) bytes"
+            ) -join "`n"
             gh release create $tag @assets -R $repository --title "Synapse X $tag" --notes $notes
             if ($LASTEXITCODE -ne 0) { throw 'Release creation failed.' }
           }
