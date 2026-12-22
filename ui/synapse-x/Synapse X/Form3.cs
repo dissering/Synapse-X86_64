@@ -22,19 +22,19 @@ namespace Synapse_X
         {
             Timeout = TimeSpan.FromSeconds(15)
         };
-        private ComboBox sourceSelector;
         private TextBox searchBox;
         private Button searchButton;
         private Button previousButton;
         private Button nextButton;
         private Label pageLabel;
-        private Label attributionLabel;
         private CancellationTokenSource catalogCancellation;
         private CancellationTokenSource selectionCancellation;
         private ScriptbloxPage currentPage;
         private string currentQuery = "";
         private bool executing;
-        private bool IsOnline => sourceSelector?.SelectedIndex == 0;
+        // The hub always browses the online ScriptBlox catalog; the old
+        // source dropdown and its local-file mode were removed.
+        private bool IsOnline => true;
 
         public ScriptHub()
         {
@@ -76,33 +76,6 @@ namespace Synapse_X
             DisplayBox.Location = new Point(151, 73);
             DisplayBox.Size = new Size(301, 150);
 
-            sourceSelector = new ComboBox
-            {
-                Name = "ScriptSourceSelector",
-                Location = new Point(12, 40),
-                Size = new Size(133, 25),
-                DropDownStyle = ComboBoxStyle.DropDownList,
-                FlatStyle = FlatStyle.Flat,
-                BackColor = ScriptHubBox.BackColor,
-                ForeColor = ScriptHubBox.ForeColor
-            };
-            sourceSelector.Items.AddRange(new object[] { "ScriptBlox", "Local" });
-            sourceSelector.SelectedIndex = 0;
-            sourceSelector.SelectedIndexChanged += async (_, __) =>
-            {
-                CancelPendingRequests();
-                currentQuery = "";
-                searchBox.Clear();
-                currentPage = null;
-                attributionLabel.Visible = IsOnline;
-                previousButton.Visible = IsOnline;
-                nextButton.Visible = IsOnline;
-                pageLabel.Visible = IsOnline;
-                searchButton.Text = IsOnline ? "Search" : "Filter";
-                searchButton.Enabled = true;
-                if (IsOnline) await LoadOnlinePageAsync(1);
-                else ShowLocalItems();
-            };
 
             searchBox = new TextBox
             {
@@ -145,19 +118,8 @@ namespace Synapse_X
                 Text = "1 / 1",
                 ForeColor = ScriptHubBox.ForeColor
             };
-            attributionLabel = new Label
-            {
-                Name = "ScriptbloxAttribution",
-                Location = new Point(12, 349),
-                Size = new Size(133, 25),
-                Text = ScriptbloxClient.Attribution,
-                TextAlign = ContentAlignment.MiddleCenter,
-                Font = new Font("Segoe UI", 7F),
-                ForeColor = Color.LightGray
-            };
-            Controls.AddRange(new Control[] { sourceSelector, searchBox, searchButton,
-                previousButton, nextButton, pageLabel, attributionLabel });
-            sourceSelector.BringToFront();
+            Controls.AddRange(new Control[] { searchBox, searchButton,
+                previousButton, nextButton, pageLabel });
             searchBox.BringToFront();
             searchButton.BringToFront();
         }

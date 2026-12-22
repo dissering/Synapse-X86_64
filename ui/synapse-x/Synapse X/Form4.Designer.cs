@@ -1,4 +1,4 @@
-﻿namespace Synapse_X
+namespace Synapse_X
 {
     partial class Options
     {
@@ -142,7 +142,7 @@
             this.TabClosingPrompt.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
             this.TabClosingPrompt.Font = new System.Drawing.Font("Calibri", 12F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point);
             this.TabClosingPrompt.ForeColor = System.Drawing.Color.White;
-            this.TabClosingPrompt.Location = new System.Drawing.Point(17, 109);
+            this.TabClosingPrompt.Location = new System.Drawing.Point(17, 102);
             this.TabClosingPrompt.Name = "TabClosingPrompt";
             this.TabClosingPrompt.Size = new System.Drawing.Size(265, 23);
             this.TabClosingPrompt.TabIndex = 3;
@@ -156,7 +156,7 @@
             this.ClearEditorPrompt.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
             this.ClearEditorPrompt.Font = new System.Drawing.Font("Calibri", 12F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point);
             this.ClearEditorPrompt.ForeColor = System.Drawing.Color.White;
-            this.ClearEditorPrompt.Location = new System.Drawing.Point(17, 76);
+            this.ClearEditorPrompt.Location = new System.Drawing.Point(17, 72);
             this.ClearEditorPrompt.Name = "ClearEditorPrompt";
             this.ClearEditorPrompt.Size = new System.Drawing.Size(265, 23);
             this.ClearEditorPrompt.TabIndex = 3;
@@ -170,7 +170,7 @@
             this.TopMostCheck.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
             this.TopMostCheck.Font = new System.Drawing.Font("Calibri", 12F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point);
             this.TopMostCheck.ForeColor = System.Drawing.Color.White;
-            this.TopMostCheck.Location = new System.Drawing.Point(17, 142);
+            this.TopMostCheck.Location = new System.Drawing.Point(17, 132);
             this.TopMostCheck.Name = "TopMostCheck";
             this.TopMostCheck.Size = new System.Drawing.Size(265, 23);
             this.TopMostCheck.TabIndex = 3;
@@ -184,7 +184,7 @@
             this.UnlockFPS.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
             this.UnlockFPS.Font = new System.Drawing.Font("Calibri", 12F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point);
             this.UnlockFPS.ForeColor = System.Drawing.Color.White;
-            this.UnlockFPS.Location = new System.Drawing.Point(17, 45);
+            this.UnlockFPS.Location = new System.Drawing.Point(17, 42);
             this.UnlockFPS.Name = "UnlockFPS";
             this.UnlockFPS.Size = new System.Drawing.Size(264, 23);
             this.UnlockFPS.TabIndex = 3;
@@ -210,7 +210,7 @@
             this.ConsoleEnabled.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
             this.ConsoleEnabled.Font = new System.Drawing.Font("Calibri", 12F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point);
             this.ConsoleEnabled.ForeColor = System.Drawing.Color.White;
-            this.ConsoleEnabled.Location = new System.Drawing.Point(17, 175);
+            this.ConsoleEnabled.Location = new System.Drawing.Point(17, 162);
             this.ConsoleEnabled.Name = "ConsoleEnabled";
             this.ConsoleEnabled.Size = new System.Drawing.Size(265, 23);
             this.ConsoleEnabled.TabIndex = 3;
@@ -222,11 +222,11 @@
             this.McpEnabled.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
             this.McpEnabled.Font = new System.Drawing.Font("Calibri", 12F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point);
             this.McpEnabled.ForeColor = System.Drawing.Color.White;
-            this.McpEnabled.Location = new System.Drawing.Point(17, 205);
+            this.McpEnabled.Location = new System.Drawing.Point(17, 192);
             this.McpEnabled.Name = "McpEnabled";
             this.McpEnabled.Size = new System.Drawing.Size(265, 23);
             this.McpEnabled.TabIndex = 4;
-            this.McpEnabled.Text = "                                   Enable Synapse MCP";
+            this.McpEnabled.Text = "                                         Enable Synapse MCP";
             this.McpEnabled.UseVisualStyleBackColor = true;
             this.McpEnabled.CheckedChanged += new System.EventHandler(this.McpEnabled_CheckedChanged);
                
