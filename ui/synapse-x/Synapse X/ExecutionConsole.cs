@@ -28,6 +28,7 @@ namespace Synapse_X
         public string Source { get; set; } = "";
         public string Text { get; set; } = "";
         public ScriptErrorInfo ErrorReport { get; set; }
+        public bool IsNotice { get; set; }
 
         internal static ConsoleEntry Output(int pid, string text)
         {
@@ -63,6 +64,17 @@ namespace Synapse_X
                 Text = report.Message ?? "",
                 TimestampUtc = report.TimestampUtc,
                 ErrorReport = report
+            };
+        }
+
+        internal static ConsoleEntry Notice(string text)
+        {
+            return new ConsoleEntry
+            {
+                Kind = ConsoleEntryKind.Warning,
+                Source = "Console",
+                Text = text ?? "",
+                IsNotice = true
             };
         }
 
@@ -137,6 +149,7 @@ namespace Synapse_X
         private const int TopPad = 10;
         private const int RightPad = 10;
         private const int TabWidth = 4;
+        private const int MaxLogCharacters = 400000;
 
         private sealed class LogLine
         {
@@ -146,6 +159,9 @@ namespace Synapse_X
             public bool Icon;
             public bool Trace;
             public int Indent;
+            public int BlockId;
+            public int RepeatCount = 1;
+            public bool Notice;
         }
 
         private sealed class Row
@@ -166,6 +182,10 @@ namespace Synapse_X
         private int firstVisibleRow;
         private bool layoutDirty = true;
         private int lastLayoutWidth = -1;
+        private int nextBlockId = 1;
+        private int droppedBlockCount;
+        private string lastEntrySignature;
+        private LogLine lastEntryFirstLine;
 
         internal event Action ScrollMetricsChanged;
 
@@ -219,7 +239,18 @@ namespace Synapse_X
         internal void AppendEntry(ConsoleEntry entry)
         {
             if (entry == null || IsDisposed) return;
+            string signature = EntrySignature(entry);
+            if (signature != null && signature == lastEntrySignature && lastEntryFirstLine != null)
+            {
+                // Same entry again: fold it into the previous row instead of stacking copies.
+                lastEntryFirstLine.RepeatCount++;
+                layoutDirty = true;
+                RebuildLayout();
+                ScrollToBottom();
+                return;
+            }
             var added = new List<LogLine>();
+            int blockId = nextBlockId;
             string stamp = entry.TimestampUtc.ToLocalTime().ToString("HH:mm:ss");
             string body = (entry.Text ?? "").Replace("\r\n", "\n").Replace('\r', '\n').TrimEnd('\n');
             if (entry.ErrorReport != null)
@@ -232,9 +263,9 @@ namespace Synapse_X
                     first += " (" + report.Source.Trim() + ")";
                 if (messageLines.Length > 0 && messageLines[0].Length > 0)
                     first += ": " + messageLines[0];
-                added.Add(new LogLine { Kind = ConsoleEntryKind.Error, Timestamp = stamp, Text = first, Icon = true });
+                added.Add(new LogLine { Kind = ConsoleEntryKind.Error, Timestamp = stamp, Text = first, Icon = true, BlockId = blockId });
                 for (int index = 1; index < messageLines.Length; index++)
-                    added.Add(new LogLine { Kind = ConsoleEntryKind.Error, Text = messageLines[index], Indent = 3 });
+                    added.Add(new LogLine { Kind = ConsoleEntryKind.Error, Text = messageLines[index], Indent = 3, BlockId = blockId });
                 if (!string.IsNullOrWhiteSpace(report.Traceback) &&
                     !string.Equals(report.Traceback.Trim(), message.Trim(), StringComparison.Ordinal))
                 {
@@ -246,7 +277,8 @@ namespace Synapse_X
                             Kind = ConsoleEntryKind.Error,
                             Text = traceLine,
                             Trace = true,
-                            Indent = 5
+                            Indent = 5,
+                            BlockId = blockId
                         });
                     }
                 }
@@ -264,14 +296,19 @@ namespace Synapse_X
                         Timestamp = index == 0 ? stamp : "",
                         Text = text,
                         Icon = index == 0,
-                        Indent = index == 0 ? 0 : 3
+                        Indent = index == 0 ? 0 : 3,
+                        BlockId = blockId
                     });
                 }
             }
+            if (added.Count == 0) return;
+            nextBlockId++;
+            lastEntrySignature = signature;
+            lastEntryFirstLine = added[0];
             foreach (var line in added)
             {
                 lines.Add(line);
-                totalCharacters += (line.Timestamp?.Length ?? 0) + (line.Text?.Length ?? 0) + 8;
+                totalCharacters += LineCost(line);
             }
             TrimToLimit();
             layoutDirty = true;
@@ -279,15 +316,70 @@ namespace Synapse_X
             ScrollToBottom();
         }
 
+        private static int LineCost(LogLine line)
+        {
+            return (line.Timestamp?.Length ?? 0) + (line.Text?.Length ?? 0) + 8;
+        }
+
         private void TrimToLimit()
         {
-            const int maxCharacters = 400000;
-            while (totalCharacters > maxCharacters && lines.Count > 1)
+            var removedBlocks = new HashSet<int>();
+            bool noticeRemoved = false;
+            while (totalCharacters > MaxLogCharacters && lines.Count > 1)
             {
                 var line = lines[0];
-                totalCharacters -= (line.Timestamp?.Length ?? 0) + (line.Text?.Length ?? 0) + 8;
+                totalCharacters -= LineCost(line);
                 lines.RemoveAt(0);
+                if (line.Notice)
+                {
+                    noticeRemoved = true;
+                    continue;
+                }
+                removedBlocks.Add(line.BlockId);
+                if (ReferenceEquals(line, lastEntryFirstLine))
+                {
+                    // The row a repeat would fold into is gone; start a fresh block.
+                    lastEntrySignature = null;
+                    lastEntryFirstLine = null;
+                }
             }
+            if (removedBlocks.Count == 0 && !noticeRemoved) return;
+            droppedBlockCount += removedBlocks.Count;
+            string text = droppedBlockCount == 1
+                ? "1 entry dropped (console limit)"
+                : droppedBlockCount + " entries dropped (console limit)";
+            if (lines.Count > 0 && lines[0].Notice)
+            {
+                totalCharacters -= LineCost(lines[0]);
+                lines[0].Text = text;
+                totalCharacters += LineCost(lines[0]);
+            }
+            else
+            {
+                var notice = new LogLine
+                {
+                    Kind = ConsoleEntryKind.Warning,
+                    Text = text,
+                    Notice = true,
+                    BlockId = 0
+                };
+                lines.Insert(0, notice);
+                totalCharacters += LineCost(notice);
+            }
+        }
+
+        private static string NormalizeLogText(string text)
+        {
+            return (text ?? "").Replace("\r\n", "\n").Replace('\r', '\n').TrimEnd('\n');
+        }
+
+        private static string EntrySignature(ConsoleEntry entry)
+        {
+            if (entry.IsNotice) return null;
+            string text = entry.ErrorReport != null
+                ? NormalizeLogText(entry.ErrorReport.Message) + "\0" + NormalizeLogText(entry.ErrorReport.Traceback)
+                : NormalizeLogText(entry.Text);
+            return ((int)entry.Kind).ToString() + "\0" + (entry.Source ?? "") + "\0" + text;
         }
 
         internal void ClearLog()
@@ -296,6 +388,10 @@ namespace Synapse_X
             rows.Clear();
             totalCharacters = 0;
             firstVisibleRow = 0;
+            nextBlockId = 1;
+            droppedBlockCount = 0;
+            lastEntrySignature = null;
+            lastEntryFirstLine = null;
             layoutDirty = true;
             ScrollMetricsChanged?.Invoke();
             Invalidate();
@@ -309,7 +405,9 @@ namespace Synapse_X
                 if (!string.IsNullOrEmpty(line.Timestamp))
                     builder.Append(line.Timestamp).Append(" -- ");
                 if (line.Trace) builder.Append("    ");
-                builder.AppendLine(line.Text ?? "");
+                builder.Append(line.Text ?? "");
+                if (line.RepeatCount > 1) builder.Append(" (x").Append(line.RepeatCount).Append(')');
+                builder.AppendLine();
             }
             return builder.ToString();
         }
@@ -348,6 +446,7 @@ namespace Synapse_X
                     ? 0 : (line.Timestamp.Length + 4) * characterWidth;
                 int firstChars = Math.Max(4, (lastLayoutWidth - TextLeft - RightPad - prefixWidth - line.Indent * characterWidth) / characterWidth);
                 string text = line.Text ?? "";
+                if (line.RepeatCount > 1) text += " (x" + line.RepeatCount + ")";
                 int position = 0;
                 bool first = true;
                 do

@@ -20,6 +20,10 @@ namespace Synapse_X
         private bool consoleOutputPollRunning;
         private readonly Dictionary<int, ulong> lastScriptErrorIds = new Dictionary<int, ulong>();
         private readonly Dictionary<int, ulong> lastConsoleOutputIds = new Dictionary<int, ulong>();
+        private readonly List<ConsoleEntry> pendingConsoleEntries = new List<ConsoleEntry>();
+        private const int MaxDrainRounds = 16;
+        private const int MaxPendingConsoleEntries = 1024;
+        private int pendingConsoleEntriesDropped;
         private ExecutionConsoleForm executionConsole;
         private bool closing;
         private readonly Dictionary<int, DateTime> observedRuntimeStarts = new Dictionary<int, DateTime>();
@@ -67,8 +71,10 @@ namespace Synapse_X
             scriptErrorTimer = new System.Windows.Forms.Timer { Interval = 750 };
             scriptErrorTimer.Tick += async (_, _) =>
             {
-                await PollScriptErrorsAsync();
+                // Console first: a session reset marker clears the error cursor before
+                // the error ring is read, so a reset is not mistaken for dropped errors.
                 await PollConsoleOutputAsync();
+                await PollScriptErrorsAsync();
             };
             scriptErrorTimer.Start();
             RefreshAttachedClients();
@@ -255,13 +261,20 @@ namespace Synapse_X
                     {
                         lastScriptErrorIds.TryGetValue(pid, out lastId);
                     }
-                    var batch = await Backend.PollScriptErrorsAsync(pid, lastId);
-                    if (batch.Count == 0) continue;
                     ulong newest = lastId;
-                    foreach (var report in batch)
+                    // Keep pulling full batches until the ring is drained for this tick.
+                    for (int round = 0; round < MaxDrainRounds; round++)
                     {
-                        reports.Add(report);
-                        if (report.Id > newest) newest = report.Id;
+                        var batch = await Backend.PollScriptErrorsAsync(pid, newest);
+                        if (batch.Count == 0) break;
+                        AppendDroppedNotice(newest, batch[0].Id);
+                        ulong previous = newest;
+                        foreach (var report in batch)
+                        {
+                            reports.Add(report);
+                            if (report.Id > newest) newest = report.Id;
+                        }
+                        if (newest == previous) break;
                     }
                     lock (lastScriptErrorIds) lastScriptErrorIds[pid] = newest;
                 }
@@ -288,24 +301,50 @@ namespace Synapse_X
                     {
                         lastConsoleOutputIds.TryGetValue(pid, out lastId);
                     }
-                    var batch = await Backend.PollConsoleOutputAsync(pid, lastId);
-                    if (batch.Count == 0) continue;
                     ulong newest = lastId;
-                    foreach (var message in batch)
+                    for (int round = 0; round < MaxDrainRounds; round++)
                     {
-                        if (message.Id > newest) newest = message.Id;
-                        if (string.Equals(message.Text, "__synx_session_reset__", StringComparison.Ordinal))
+                        var batch = await Backend.PollConsoleOutputAsync(pid, newest);
+                        if (batch.Count == 0) break;
+                        AppendDroppedNotice(newest, batch[0].Id);
+                        ulong previous = newest;
+                        foreach (var message in batch)
                         {
-                            ClearExecutionConsoleLog();
-                            continue;
+                            if (message.Id > newest) newest = message.Id;
+                            if (string.Equals(message.Text, "__synx_session_reset__", StringComparison.Ordinal))
+                            {
+                                ClearExecutionConsoleLog();
+                                // The native error ring is cleared on the same reset, so its
+                                // cursor must start over too or the id jump looks like loss.
+                                lock (lastScriptErrorIds) lastScriptErrorIds.Remove(pid);
+                                continue;
+                            }
+                            AppendConsoleEntry(ConsoleEntry.Stream(pid, message.Level, message.Text));
                         }
-                        AppendConsoleEntry(ConsoleEntry.Stream(pid, message.Level, message.Text));
+                        if (newest == previous) break;
                     }
                     lock (lastConsoleOutputIds) lastConsoleOutputIds[pid] = newest;
                 }
             }
             catch (Exception) { }
             finally { consoleOutputPollRunning = false; }
+        }
+
+        private void AppendDroppedNotice(ulong previousId, ulong nextId)
+        {
+            int dropped = DroppedBetween(previousId, nextId);
+            if (dropped <= 0) return;
+            AppendConsoleEntry(ConsoleEntry.Notice(dropped == 1
+                ? "1 entry dropped"
+                : dropped + " entries dropped"));
+        }
+
+        private static int DroppedBetween(ulong previousId, ulong nextId)
+        {
+            // id 0 means nothing has been read yet; a jump from there is history, not loss.
+            if (previousId == 0 || nextId <= previousId) return 0;
+            ulong gap = nextId - previousId - 1;
+            return gap > int.MaxValue ? int.MaxValue : (int)gap;
         }
 
         private void ShowErrorReports(IEnumerable<ScriptErrorInfo> reports)
@@ -354,18 +393,52 @@ namespace Synapse_X
             if (IsDisposed || closing || !GlobalVariables.ConsoleEnabled) return;
             try
             {
-                var console = EnsureExecutionConsole();
-                console?.AppendEntry(entry);
+                var console = executionConsole;
+                if (console == null || console.IsDisposed)
+                {
+                    QueueConsoleEntry(entry);
+                    return;
+                }
+                console.AppendEntry(entry);
             }
-            catch (ObjectDisposedException) { }
-            catch (InvalidOperationException) { }
+            catch (ObjectDisposedException) { QueueConsoleEntry(entry); }
+            catch (InvalidOperationException) { QueueConsoleEntry(entry); }
+        }
+
+        private void QueueConsoleEntry(ConsoleEntry entry)
+        {
+            if (entry == null) return;
+            if (pendingConsoleEntries.Count >= MaxPendingConsoleEntries)
+            {
+                pendingConsoleEntries.RemoveAt(0);
+                pendingConsoleEntriesDropped++;
+            }
+            pendingConsoleEntries.Add(entry);
+        }
+
+        private void FlushPendingConsoleEntries(ExecutionConsoleForm console)
+        {
+            if (console == null) return;
+            if (pendingConsoleEntriesDropped > 0)
+            {
+                console.AppendEntry(ConsoleEntry.Notice(pendingConsoleEntriesDropped == 1
+                    ? "1 entry dropped"
+                    : pendingConsoleEntriesDropped + " entries dropped"));
+                pendingConsoleEntriesDropped = 0;
+            }
+            foreach (var pending in pendingConsoleEntries)
+                console.AppendEntry(pending);
+            pendingConsoleEntries.Clear();
         }
 
         private ExecutionConsoleForm EnsureExecutionConsole()
         {
             if (closing || IsDisposed) return null;
             if (executionConsole == null || executionConsole.IsDisposed)
+            {
                 executionConsole = new ExecutionConsoleForm();
+                FlushPendingConsoleEntries(executionConsole);
+            }
             return executionConsole;
         }
 
@@ -444,7 +517,12 @@ namespace Synapse_X
                 catch (InvalidOperationException) { }
                 return;
             }
-            try { executionConsole?.ClearLog(); }
+            try
+            {
+                pendingConsoleEntries.Clear();
+                pendingConsoleEntriesDropped = 0;
+                executionConsole?.ClearLog();
+            }
             catch (ObjectDisposedException) { }
             catch (InvalidOperationException) { }
         }

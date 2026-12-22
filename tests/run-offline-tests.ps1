@@ -67,6 +67,7 @@ function Extract-Between([string]$startMarker, [string]$endMarker) {
 
 $debugWrapper = Extract-Between "-- @wrapper debug.WRAPPER`n" "-- @wrapper drawing.WRAPPER"
 $cryptoWrapper = Extract-Between "-- @wrapper crypto.WRAPPER`n" "-- @wrapper debug.WRAPPER"
+$osWrapper = Extract-Between "-- @wrapper os.WRAPPER`n" "-- @wrapper origin.WRAPPER"
 $protoTrampolineStart = 'local raw_getthreadidentity = getthreadidentity'
 $protoTrampolineEnd = 'local native_runonthread = runonthread'
 $protoTrampoline = $protoTrampolineStart + "`n" + (Extract-Between $protoTrampolineStart $protoTrampolineEnd)
@@ -118,6 +119,9 @@ $trampolineCase = Expand-Case 'trampoline_api.lua' @{
     'INSERT_PROTO_TRAMPOLINE' = $protoTrampoline
     'INSERT_PROTO_SYN' = $protoSyn
 }
+$osCase = Expand-Case 'os_api.lua' @{
+    'INSERT_OS_WRAPPER' = $osWrapper
+}
 $debugCase = Normalize-Text ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'cases\debug_fidelity.lua'), [Text.Encoding]::UTF8))
 $debugCasePath = Join-Path $workDir 'debug_fidelity.lua'
 [IO.File]::WriteAllText($debugCasePath, $debugCase, $utf8)
@@ -156,6 +160,7 @@ function Run-ResultCase([string]$label, [string]$casePath) {
 Run-ResultCase 'syn_api' $synCase
 Run-ResultCase 'crypto_api' $cryptoCase
 Run-ResultCase 'trampoline_api' $trampolineCase
+Run-ResultCase 'os_api' $osCase
 if (-not $Filter -or 'debug_fidelity' -like "*$Filter*") {
     $stock = Invoke-Harness @($debugWrapperPath, $debugCasePath, 'stock')
     $wrapped = Invoke-Harness @($debugWrapperPath, $debugCasePath)

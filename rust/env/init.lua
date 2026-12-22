@@ -9916,6 +9916,316 @@ end
 key_press, key_release, key_click = keypress, keyrelease, keyclick
 keytap, key_tap = keyclick, keyclick
 
+-- @wrapper os.WRAPPER
+-- Executor scripts get their own os table: the game's library stays untouched,
+-- time functions read the host clock, and getenv is read-only over a fixed
+-- allowlist. Process and filesystem entries never make the copy, so os.exit,
+-- os.remove and os.rename stay exactly as sandboxed as Roblox leaves them.
+local function game_os_library()
+    local ok, renv = pcall(getrenv)
+    if ok and type(renv) == "table" and type(renv.os) == "table" then return renv.os end
+    return os
+end
+local stock_os = game_os_library()
+local stock_time = stock_os.time
+local stock_date = stock_os.date
+local stock_clock = stock_os.clock
+
+local function floor_div(numerator, denominator)
+    return math.floor(numerator / denominator)
+end
+
+-- C casts time_t arguments by truncation toward zero; whole seconds keep the
+-- calendar math identical to the VM's own os.date.
+local function whole_seconds(value)
+    if value >= 0 then return math.floor(value) end
+    return math.ceil(value)
+end
+
+-- Howard Hinnant's civil-date algorithms: exact for negative years, where the
+-- VM's Julian-day os.time table path gives up and returns nil.
+local function days_from_civil(year, month, day)
+    if month <= 2 then year -= 1 end
+    local era = floor_div(year, 400)
+    local year_of_era = year - era * 400
+    local shifted_month = (month + 9) % 12
+    local day_of_year = floor_div(153 * shifted_month + 2, 5) + day - 1
+    local day_of_era = year_of_era * 365 + floor_div(year_of_era, 4)
+        - floor_div(year_of_era, 100) + day_of_year
+    return era * 146097 + day_of_era - 719468
+end
+
+local function civil_from_days(days)
+    local shifted = days + 719468
+    local era = floor_div(shifted, 146097)
+    local day_of_era = shifted - era * 146097
+    local year_of_era = floor_div(day_of_era - floor_div(day_of_era, 1460)
+        + floor_div(day_of_era, 36524) - floor_div(day_of_era, 146096), 365)
+    local year = year_of_era + era * 400
+    local day_of_year = day_of_era - (365 * year_of_era + floor_div(year_of_era, 4)
+        - floor_div(year_of_era, 100))
+    local shifted_month = floor_div(5 * day_of_year + 2, 153)
+    local day = day_of_year - floor_div(153 * shifted_month + 2, 5) + 1
+    local month = shifted_month < 10 and shifted_month + 3 or shifted_month - 9
+    if month <= 2 then year += 1 end
+    return year, month, day
+end
+
+local function utc_parts(seconds)
+    local whole = whole_seconds(seconds)
+    local days = floor_div(whole, 86400)
+    local remainder = whole - days * 86400
+    local year, month, day = civil_from_days(days)
+    return {
+        year = year, month = month, day = day,
+        hour = floor_div(remainder, 3600),
+        min = floor_div(remainder % 3600, 60),
+        sec = remainder % 60,
+        wday = (days + 4) % 7 + 1,
+        yday = days - days_from_civil(year, 1, 1) + 1,
+        isdst = false,
+    }
+end
+
+-- Normalizes out-of-range fields (month 13, day 32) the way mktime does.
+local function epoch_from_parts(parts)
+    local total_months = parts.year * 12 + parts.month - 1
+    local year = floor_div(total_months, 12)
+    local month = total_months - year * 12 + 1
+    local days = days_from_civil(year, month, 1) + parts.day - 1
+    return whole_seconds(days * 86400 + parts.hour * 3600 + parts.min * 60 + parts.sec)
+end
+
+-- Seconds east of UTC at an instant, taken from the host's localtime so the
+-- platform timezone database, DST rules included, supplies the answer.
+local function local_offset(seconds)
+    if type(stock_date) ~= "function" then return nil end
+    local ok, parts = pcall(stock_date, "*t", seconds)
+    if not ok or type(parts) ~= "table" then return nil end
+    local offset = epoch_from_parts(parts) - epoch_from_parts(utc_parts(seconds))
+    if offset ~= offset then return nil end
+    return offset
+end
+
+local function local_parts(seconds)
+    if type(stock_date) == "function" then
+        local ok, parts = pcall(stock_date, "*t", seconds)
+        if ok and type(parts) == "table" then return parts end
+    end
+    -- Windows localtime refuses pre-epoch instants; borrow the offset from the
+    -- nearest representable one so the broken-down fields still exist.
+    local offset = local_offset(seconds) or local_offset(math.max(seconds, 0)) or 0
+    local parts = utc_parts(seconds + offset)
+    parts.isdst = false
+    return parts
+end
+
+local function wall_seconds()
+    if type(stock_time) == "function" then
+        local ok, value = pcall(stock_time)
+        if ok and type(value) == "number" and value == value then return value end
+    end
+    local ok, value = pcall(function() return DateTime.now().UnixTimestampMillis / 1000 end)
+    if ok and type(value) == "number" and value == value then return value end
+    return 0
+end
+
+local function date_field(value, name, default)
+    local field = value[name]
+    if field ~= nil then
+        local number = tonumber(field)
+        if number ~= nil then return number end
+    end
+    if default == nil then error("field '" .. name .. "' missing in date table", 3) end
+    return default
+end
+
+local FORMAT_SPECIFIERS = "aAbBcdHIjmMpSUwWxXyYzZ%"
+local function validate_time_format(format)
+    local index = 1
+    while index <= #format do
+        if string.sub(format, index, index) == "%" then
+            local specifier = string.sub(format, index + 1, index + 1)
+            if specifier ~= "" and not string.find(FORMAT_SPECIFIERS, specifier, 1, true) then
+                error("bad argument #1 to 'date' (invalid conversion specifier)", 2)
+            end
+            index += 2
+        else
+            index += 1
+        end
+    end
+end
+
+local WEEKDAY_SHORT = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" }
+local WEEKDAY_LONG = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" }
+local MONTH_SHORT = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
+local MONTH_LONG = { "January", "February", "March", "April", "May", "June", "July",
+    "August", "September", "October", "November", "December" }
+
+local function zero_pad(value, width)
+    local text = tostring(math.abs(whole_seconds(value)))
+    while #text < width do text = "0" .. text end
+    return (value < 0 and "-" or "") .. text
+end
+
+local function space_pad(value, width)
+    local text = tostring(whole_seconds(value))
+    while #text < width do text = " " .. text end
+    return text
+end
+
+-- C-locale strftime for the specifiers the VM accepts, used only when the host
+-- cannot format an instant itself (pre-epoch local times on Windows).
+local function format_time(format, parts, zone_name, zone_offset)
+    local output = {}
+    local function append(text) output[#output + 1] = text end
+    local index = 1
+    while index <= #format do
+        local char = string.sub(format, index, index)
+        if char ~= "%" then
+            append(char)
+            index += 1
+        else
+            local specifier = string.sub(format, index + 1, index + 1)
+            index += 2
+            if specifier == "a" then append(WEEKDAY_SHORT[parts.wday])
+            elseif specifier == "A" then append(WEEKDAY_LONG[parts.wday])
+            elseif specifier == "b" then append(MONTH_SHORT[parts.month])
+            elseif specifier == "B" then append(MONTH_LONG[parts.month])
+            elseif specifier == "c" then
+                append(format_time("%a %b %e %H:%M:%S %Y", parts, zone_name, zone_offset))
+            elseif specifier == "d" then append(zero_pad(parts.day, 2))
+            elseif specifier == "e" then append(space_pad(parts.day, 2))
+            elseif specifier == "H" then append(zero_pad(parts.hour, 2))
+            elseif specifier == "I" then
+                local hour = parts.hour % 12
+                append(zero_pad(hour == 0 and 12 or hour, 2))
+            elseif specifier == "j" then append(zero_pad(parts.yday, 3))
+            elseif specifier == "m" then append(zero_pad(parts.month, 2))
+            elseif specifier == "M" then append(zero_pad(parts.min, 2))
+            elseif specifier == "p" then append(parts.hour < 12 and "AM" or "PM")
+            elseif specifier == "S" then append(zero_pad(parts.sec, 2))
+            elseif specifier == "U" then
+                append(zero_pad(floor_div(parts.yday + 7 - parts.wday, 7), 2))
+            elseif specifier == "w" then append(tostring(parts.wday - 1))
+            elseif specifier == "W" then
+                append(zero_pad(floor_div(parts.yday + 7 - (parts.wday + 5) % 7, 7), 2))
+            elseif specifier == "x" then append(format_time("%m/%d/%y", parts, zone_name, zone_offset))
+            elseif specifier == "X" then append(format_time("%H:%M:%S", parts, zone_name, zone_offset))
+            elseif specifier == "y" then append(zero_pad(parts.year % 100, 2))
+            elseif specifier == "Y" then append(zero_pad(parts.year, 4))
+            elseif specifier == "z" then
+                local sign = zone_offset < 0 and "-" or "+"
+                local magnitude = math.abs(zone_offset)
+                append(sign .. zero_pad(floor_div(magnitude, 3600), 2)
+                    .. zero_pad(floor_div(magnitude % 3600, 60), 2))
+            elseif specifier == "Z" then append(zone_name)
+            elseif specifier == "%" then append("%")
+            elseif specifier == "" then append("%")
+            else append("%" .. specifier) end
+        end
+    end
+    return table.concat(output)
+end
+
+local executor_os = {}
+executor_os.time = function(value)
+    if value == nil then return wall_seconds() end
+    if type(value) ~= "table" then
+        error("bad argument #1 to 'time' (table expected, got " .. type(value) .. ")", 2)
+    end
+    -- Luau reads the table as UTC, so isdst carries no meaning here.
+    return epoch_from_parts({
+        year = date_field(value, "year"),
+        month = date_field(value, "month"),
+        day = date_field(value, "day"),
+        hour = date_field(value, "hour", 12),
+        min = date_field(value, "min", 0),
+        sec = date_field(value, "sec", 0),
+    })
+end
+executor_os.date = function(format, value)
+    if format == nil then format = "%c" end
+    if type(format) ~= "string" then
+        error("bad argument #1 to 'date' (string expected, got " .. type(format) .. ")", 2)
+    end
+    if value == nil then value = executor_os.time() end
+    if type(value) ~= "number" then
+        error("bad argument #2 to 'date' (number expected, got " .. type(value) .. ")", 2)
+    end
+    local utc = false
+    if string.sub(format, 1, 1) == "!" then
+        utc = true
+        format = string.sub(format, 2)
+    end
+    if format == "*t" then
+        return utc and utc_parts(value) or local_parts(value)
+    end
+    validate_time_format(format)
+    if type(stock_date) == "function" then
+        local ok, text = pcall(stock_date, utc and "!" .. format or format, value)
+        if ok and type(text) == "string" then return text end
+    end
+    local parts = utc and utc_parts(value) or local_parts(value)
+    local offset = utc and 0 or (local_offset(value) or 0)
+    return format_time(format, parts, utc and "UTC" or "", offset)
+end
+local last_clock = 0
+executor_os.clock = function()
+    local seconds
+    if type(stock_clock) == "function" then
+        local ok, value = pcall(stock_clock)
+        if ok and type(value) == "number" and value == value then seconds = value end
+    end
+    if seconds == nil then
+        local ok, value = pcall(function() return DateTime.now().UnixTimestampMillis / 1000 end)
+        if ok and type(value) == "number" and value == value then seconds = value end
+    end
+    if seconds == nil then seconds = last_clock end
+    if seconds < last_clock then seconds = last_clock end
+    last_clock = seconds
+    return seconds
+end
+local function number_argument(value, position, name)
+    if type(value) == "number" then return value end
+    if type(value) == "string" then
+        local number = tonumber(value)
+        if number ~= nil then return number end
+    end
+    error("bad argument #" .. position .. " to '" .. name .. "' (number expected, got "
+        .. type(value) .. ")", 3)
+end
+executor_os.difftime = function(t2, t1)
+    local first = number_argument(t2, 1, "difftime")
+    local second = t1 == nil and 0 or number_argument(t1, 2, "difftime")
+    return first - second
+end
+local ENVIRONMENT_NAMES = {
+    "USERNAME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "TEMP", "TMP",
+    "SystemRoot", "windir", "COMPUTERNAME", "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE", "OS", "LANG", "TZ",
+}
+local function allowed_environment_name(name)
+    local lowered = string.lower(name)
+    for _, allowed in ipairs(ENVIRONMENT_NAMES) do
+        if string.lower(allowed) == lowered then return allowed end
+    end
+    return nil
+end
+executor_os.getenv = function(name)
+    if type(name) ~= "string" then
+        error("bad argument #1 to 'getenv' (string expected, got " .. type(name) .. ")", 2)
+    end
+    local allowed = allowed_environment_name(name)
+    if allowed == nil then return nil end
+    local provider = rawget(getgenv(), "__synx_os_getenv_raw")
+    if type(provider) ~= "function" then return nil end
+    local ok, value = pcall(provider, allowed)
+    if ok and type(value) == "string" then return value end
+    return nil
+end
+rawset(getgenv(), "os", executor_os)
+
 -- @wrapper origin.WRAPPER
 local native_origin, raw_clone, wrap = isexecutorclosure, clonefunction, newcclosure
 local clones = setmetatable({}, { __mode = "k" })

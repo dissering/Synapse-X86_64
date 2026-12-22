@@ -267,7 +267,7 @@ mod tests {
             rest = &tail[end..];
             if rest.is_empty() { break; }
         }
-        assert_eq!(count, 28, "runtime wrapper count changed");
+        assert_eq!(count, 29, "runtime wrapper count changed");
     }
 }
 

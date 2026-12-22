@@ -3,7 +3,10 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::logging::trace;
 
-pub(crate) const MAX_ERROR_HISTORY: usize = 64;
+// The UI polls every 750 ms; a spammy script can emit far more than 64 errors in
+// that window. The ring is still bounded, but 256 keeps a full poll interval of
+// worst-case spam before the oldest record is overwritten.
+pub(crate) const MAX_ERROR_HISTORY: usize = 256;
 pub(crate) const MAX_ERROR_SOURCE: usize = 256;
 pub(crate) const MAX_ERROR_MESSAGE: usize = 8 * 1024;
 pub(crate) const MAX_ERROR_TRACEBACK: usize = 8 * 1024;

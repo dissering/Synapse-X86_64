@@ -60,6 +60,7 @@ const RUNTIME_WRAPPER_NAMES: &[&str] = &[
     "metamethod.WRAPPER",
     "misc.WRAPPER",
     "origin.WRAPPER",
+    "os.WRAPPER",
     "proto_hook.WRAPPER",
     "replication.WRAPPER",
     "regex.WRAPPER",
@@ -538,6 +539,7 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
         run_chunk(runtime_wrapper_bytecode("console.WRAPPER")?, "synx_console_wrappers")?;
         native::misc::register()?;
         run_chunk(runtime_wrapper_bytecode("misc.WRAPPER")?, "synx_misc_wrappers")?;
+        run_chunk(runtime_wrapper_bytecode("os.WRAPPER")?, "synx_os_wrappers")?;
         native::fpscap::register()?;
         run_chunk(runtime_wrapper_bytecode("fpscap.WRAPPER")?, "synx_fpscap_wrappers")?;
         }

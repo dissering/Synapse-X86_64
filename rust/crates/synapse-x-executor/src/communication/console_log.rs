@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub(crate) const SESSION_RESET_TEXT: &str = "__synx_session_reset__";
-pub(crate) const MAX_OUTPUT_HISTORY: usize = 256;
+// Same 750 ms poll as errors; 512 records keeps a poll interval of normal
+// print/warn traffic before the ring starts overwriting.
+pub(crate) const MAX_OUTPUT_HISTORY: usize = 512;
 pub(crate) const MAX_OUTPUT_TEXT: usize = 8 * 1024;
 pub(crate) const MAX_OUTPUT_BATCH: usize = 64;
 

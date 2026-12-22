@@ -33,6 +33,19 @@ const SM_YVIRTUALSCREEN: i32 = 77;
 const SM_CXVIRTUALSCREEN: i32 = 78;
 const SM_CYVIRTUALSCREEN: i32 = 79;
 const MAX_ACTIVE_DIALOGS: usize = 16;
+/// Environment names executor scripts may read. The Lua wrapper filters too,
+/// but this list is authoritative: a script that calls the raw native directly
+/// still cannot reach tokens, keys or unrelated process state.
+const EXPOSED_ENVIRONMENT: &[&str] = &[
+    "USERNAME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "TEMP", "TMP",
+    "SystemRoot", "windir", "COMPUTERNAME", "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE", "OS", "LANG", "TZ",
+];
+
+fn exposed_environment_name(name: &str) -> Option<&'static str> {
+    // Windows environment lookup is case-insensitive, so the allowlist is too.
+    EXPOSED_ENVIRONMENT.iter().copied().find(|allowed| allowed.eq_ignore_ascii_case(name))
+}
 static NEXT_DIALOG: AtomicU64 = AtomicU64::new(1);
 type DialogResult = Option<Result<i32, String>>;
 static DIALOGS: OnceLock<Mutex<HashMap<u64, DialogResult>>> = OnceLock::new();
@@ -352,6 +365,20 @@ unsafe extern "sysv64" fn getpid_raw(lua_state: usize) -> i32 {
     let _fs = FsRestore::new();
     push_cell(lua_state, (GetCurrentProcessId() as f64).to_bits(), TAG_NUMBER)
 }
+unsafe extern "sysv64" fn os_getenv_raw(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let Some(name) = string_arg(lua_state, 1) else {
+        return push_error(lua_state, "getenv expects a variable name");
+    };
+    // Denied and unset names both return nil so scripts cannot probe for keys.
+    let Some(canonical) = exposed_environment_name(&name) else {
+        return push_cell(lua_state, 0, 0);
+    };
+    match std::env::var(canonical) {
+        Ok(value) => if fs::push_bytes(lua_state, value.as_bytes()) == 1 { 1 } else { 0 },
+        Err(_) => push_cell(lua_state, 0, 0),
+    }
+}
 
 pub fn register() -> Result<(), String> {
     let snapshot = guest::exec::ready_snapshot()?;
@@ -367,12 +394,30 @@ pub fn register() -> Result<(), String> {
             (c"__synx_message_box_poll", message_box_poll_raw),
             (c"__synx_mouse_input", mouse_input_raw),
             (c"__synx_getpid_raw", getpid_raw),
+            (c"__synx_os_getenv_raw", os_getenv_raw),
         ] {
             push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exposed_environment_name;
+
+    #[test]
+    fn environment_allowlist_is_case_insensitive_and_closed() {
+        assert_eq!(exposed_environment_name("USERNAME"), Some("USERNAME"));
+        assert_eq!(exposed_environment_name("username"), Some("USERNAME"));
+        assert_eq!(exposed_environment_name("SystemRoot"), Some("SystemRoot"));
+        assert_eq!(exposed_environment_name("SYSTEMROOT"), Some("SystemRoot"));
+        for denied in ["PATH", "APPDATA", "SYNAPSE_TOKEN", "OPENAI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY", "", "USERNAME "] {
+            assert_eq!(exposed_environment_name(denied), None, "{denied}");
+        }
+    }
 }
 
             
