@@ -128,31 +128,23 @@ pub(crate) fn httpget_guard_source() -> Result<&'static str, String> {
 }
 
 // Runtime wrappers and the prelude define their closures with this environment
-// as their upvalue environment. Conflicting standard names stay on the
-// per-script environment, print/warn patch the game environment in place (so
-// getrenv().print == print), and the shared executor table keeps only
-// executor-specific names. Game script threads fall through that table to the
-// untouched game environment instead of seeing executor overrides.
+// as their upvalue environment. The script view stays stock-shaped: Luraph v15
+// hashes every own key of getfenv() into its stage key, and Roblox hands out a
+// nearly empty view whose metatable falls through to the globals. Executor
+// names therefore live on the shared executor table and resolve through
+// __index, print/warn patch the game environment in place (so
+// getrenv().print == print), and game script threads still fall through to the
+// untouched game environment.
 const ENVIRONMENT_FINALIZE_SOURCE: &str = r#"
 local senv = getfenv(0)
 local genv = getgenv()
 local renv = getrenv()
 assert(type(senv) == "table" and type(genv) == "table" and type(renv) == "table",
     "environment finalize requires script, executor and game tables")
-local conflicts = {
-    ["_G"] = true, shared = true, coroutine = true, debug = true, error = true,
-    getfenv = true, loadstring = true, require = true, typeof = true, print = true, warn = true,
-}
-local mirror = {}
 for key, value in next, senv do
-    if type(key) == "string" and not conflicts[key] then mirror[key] = value end
-end
-for key, value in next, mirror do rawset(genv, key, value) end
-for _, name in ipairs({"_G", "shared", "coroutine", "debug", "error", "getfenv", "loadstring", "require", "typeof"}) do
-    local value = rawget(genv, name)
-    if value ~= nil then
-        if rawget(senv, name) == nil then rawset(senv, name, value) end
-        rawset(genv, name, nil)
+    if key ~= "script" then
+        rawset(genv, key, value)
+        rawset(senv, key, nil)
     end
 end
 -- Console print/warn keep the original Roblox C closures as their public
@@ -255,7 +247,7 @@ if type(raw_task) == "table" and type(raw_task.spawn) == "function" then
             if type(fn) ~= "function" then return raw_task.delay(duration, fn, ...) end
             return raw_task.delay(duration, __synx_task_guard(fn), ...)
         end, "delay")
-        rawset(senv, "task", task_proxy)
+        rawset(genv, "task", task_proxy)
     end
 end
 "#;

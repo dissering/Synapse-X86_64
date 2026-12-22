@@ -236,13 +236,22 @@ namespace Synapse_X
                 BackColor = Color.FromArgb(51, 51, 51)
             };
 
-            PictureBox pictureBox1 = new PictureBox
+            PictureBox headshotBox = new PictureBox
+            {
+                BackColor = Color.FromArgb(61, 61, 61),
+                Location = new Point(3, 3),
+                Name = "HeadshotBox",
+                Size = new Size(32, 32),
+                SizeMode = PictureBoxSizeMode.Zoom
+            };
+
+            PictureBox screenshotBox = new PictureBox
             {
                 BackColor = Color.Transparent,
-                Location = new Point(panel.Width - 170, 3),                                          
-                Name = "pictureBox1",
-                Size = new Size(160, 94),                             
-                SizeMode = PictureBoxSizeMode.Zoom                    
+                Location = new Point(panel.Width - 170, 3),
+                Name = "ScreenshotBox",
+                Size = new Size(160, 94),
+                SizeMode = PictureBoxSizeMode.Zoom
             };
 
             Button killProcess = new Button
@@ -269,7 +278,7 @@ namespace Synapse_X
             {
                 AutoSize = true,
                 ForeColor = Color.White,
-                Location = new Point(3, 3),
+                Location = new Point(41, 8),
                 Name = "label2",
                 Size = new Size(44, 15),
                 Text = "Synapse X game"
@@ -279,7 +288,7 @@ namespace Synapse_X
             {
                 AutoSize = true,
                 ForeColor = Color.White,
-                Location = new Point(3, 21),
+                Location = new Point(41, 25),
                 Name = "PIDlabel",
                 Size = new Size(64, 15),
                 Text = $"PID: {pid}"
@@ -313,20 +322,21 @@ namespace Synapse_X
                 GlobalVariables.ExecutionPIDS[pid] = enabledCheck.Checked;
             };
 
-            panel.Controls.Add(pictureBox1);
+            panel.Controls.Add(headshotBox);
+            panel.Controls.Add(screenshotBox);
             panel.Controls.Add(killProcess);
             panel.Controls.Add(label2);
             panel.Controls.Add(pidLabel);
             panel.Controls.Add(enabledCheck);
 
-            LoadPlayerIdentity(pid, label2, pidLabel, pictureBox1);
+            LoadPlayerIdentity(pid, label2, pidLabel, headshotBox);
 
             return panel;
         }
 
         // Asks the executor for the attached player's name and id, then shows
-        // the username with the Roblox headshot instead of the generic label.
-        private async void LoadPlayerIdentity(string pid, Label nameLabel, Label pidLabel, PictureBox picture)
+        // the username with the Roblox headshot next to it.
+        private async void LoadPlayerIdentity(string pid, Label nameLabel, Label pidLabel, PictureBox headshot)
         {
             try
             {
@@ -343,14 +353,14 @@ namespace Synapse_X
                 if (pidLabel != null && !pidLabel.IsDisposed) pidLabel.Visible = false;
 
                 string imageUrl = await FetchHeadshotUrlAsync(userId).ConfigureAwait(true);
-                if (string.IsNullOrEmpty(imageUrl) || picture.IsDisposed) return;
+                if (string.IsNullOrEmpty(imageUrl) || headshot.IsDisposed) return;
                 using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
                 byte[] bytes = await client.GetByteArrayAsync(imageUrl).ConfigureAwait(true);
                 using var stream = new MemoryStream(bytes);
                 using var source = new Bitmap(stream);
-                if (picture.IsDisposed) return;
-                Image previous = picture.Image;
-                picture.Image = new Bitmap(source);
+                if (headshot.IsDisposed) return;
+                Image previous = headshot.Image;
+                headshot.Image = new Bitmap(source);
                 previous?.Dispose();
             }
             catch (Exception)
@@ -400,7 +410,8 @@ namespace Synapse_X
         private void StartStreaming(string pid, Panel panel)
         {
             int processId = int.Parse(pid);
-            PictureBox pictureBox = panel.Controls.OfType<PictureBox>().FirstOrDefault();
+            PictureBox pictureBox = panel.Controls.OfType<PictureBox>()
+                .FirstOrDefault(candidate => candidate.Name == "ScreenshotBox");
 
             if (pictureBox == null)
                 return;
@@ -413,24 +424,32 @@ namespace Synapse_X
 
         private async Task StreamWindow(int processId, PictureBox pictureBox, CancellationToken token)
         {
-            IntPtr hWnd = GetWindowHandleByPID(processId);
-            if (hWnd == IntPtr.Zero)
-            {
-                return;
-            }
-
-            while (!token.IsCancellationRequested && IsWindow(hWnd))
+            while (!token.IsCancellationRequested)
             {
                 Bitmap screenshot = null;
                 try
                 {
+                    IntPtr hWnd = GetWindowHandleByPID(processId);
+                    if (hWnd == IntPtr.Zero || !IsWindow(hWnd))
+                    {
+                        // No game window: skip the frame instead of capturing the desktop.
+                        await Task.Delay(500, token);
+                        continue;
+                    }
+
                     screenshot = CaptureWindow(hWnd);
+                    if (screenshot == null)
+                    {
+                        await Task.Delay(250, token);
+                        continue;
+                    }
                     pictureBox.Invoke((Action)(() =>
                     {
                         var previous = pictureBox.Image;
-                        pictureBox.Image = screenshot;
-                        ResizePictureBoxToFit(pictureBox, screenshot);
+                        var current = screenshot;
                         screenshot = null;
+                        pictureBox.Image = current;
+                        ResizePictureBoxToFit(pictureBox, current);
                         previous?.Dispose();
                     }));
                     await Task.Delay(250, token);
@@ -466,20 +485,62 @@ namespace Synapse_X
 
         public static Bitmap CaptureWindow(IntPtr hwnd)
         {
-            RECT rc;
-            GetWindowRect(hwnd, out rc);
+            if (hwnd == IntPtr.Zero || IsIconic(hwnd)) return null;
 
-            Bitmap bmp = new Bitmap(rc.Width, rc.Height, PixelFormat.Format32bppArgb);
-            Graphics gfxBmp = Graphics.FromImage(bmp);
-            IntPtr hdcBitmap = gfxBmp.GetHdc();
+            RECT windowRect;
+            if (!GetWindowRect(hwnd, out windowRect) || windowRect.Width <= 0 || windowRect.Height <= 0)
+                return null;
 
-            IntPtr hdcWindow = GetWindowDC(hwnd);
-            BitBlt(hdcBitmap, 0, 0, rc.Width, rc.Height, hdcWindow, 0, 0, SRCCOPY);
+            RECT clientRect;
+            bool useClientArea = GetClientRect(hwnd, out clientRect) &&
+                clientRect.Width > 0 && clientRect.Height > 0;
+            int width = useClientArea ? clientRect.Width : windowRect.Width;
+            int height = useClientArea ? clientRect.Height : windowRect.Height;
 
-            ReleaseDC(hwnd, hdcWindow);
-            gfxBmp.ReleaseHdc(hdcBitmap);
-            gfxBmp.Dispose();
+            Bitmap bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+            bool captured = false;
+            Graphics gfxBmp = null;
+            IntPtr hdcBitmap = IntPtr.Zero;
+            try
+            {
+                gfxBmp = Graphics.FromImage(bmp);
+                hdcBitmap = gfxBmp.GetHdc();
 
+                uint flags = useClientArea ? PW_CLIENTONLY | PW_RENDERFULLCONTENT : PW_RENDERFULLCONTENT;
+                captured = PrintWindow(hwnd, hdcBitmap, flags);
+
+                if (!captured)
+                {
+                    IntPtr hdcWindow = GetWindowDC(hwnd);
+                    if (hdcWindow != IntPtr.Zero)
+                    {
+                        int sourceX = 0;
+                        int sourceY = 0;
+                        if (useClientArea)
+                        {
+                            POINT clientOrigin = new POINT { X = 0, Y = 0 };
+                            if (ClientToScreen(hwnd, ref clientOrigin))
+                            {
+                                sourceX = clientOrigin.X - windowRect.Left;
+                                sourceY = clientOrigin.Y - windowRect.Top;
+                            }
+                        }
+                        captured = BitBlt(hdcBitmap, 0, 0, width, height, hdcWindow, sourceX, sourceY, SRCCOPY);
+                        ReleaseDC(hwnd, hdcWindow);
+                    }
+                }
+            }
+            finally
+            {
+                if (hdcBitmap != IntPtr.Zero) gfxBmp?.ReleaseHdc(hdcBitmap);
+                gfxBmp?.Dispose();
+            }
+
+            if (!captured)
+            {
+                bmp.Dispose();
+                return null;
+            }
             return bmp;
         }
 
@@ -492,7 +553,31 @@ namespace Synapse_X
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
         [DllImport("user32.dll")]
+        private static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
+
+        [DllImport("user32.dll")]
         private static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsCallback callback, IntPtr parameter);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr window, StringBuilder className, int maxCount);
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetWindowDC(IntPtr hWnd);
@@ -503,17 +588,42 @@ namespace Synapse_X
         [DllImport("gdi32.dll")]
         public static extern bool BitBlt(IntPtr hdcDest, int nXDest, int nYDest, int nWidth, int nHeight, IntPtr hdcSrc, int nXSrc, int nYSrc, uint dwRop);
 
+        private delegate bool EnumWindowsCallback(IntPtr window, IntPtr parameter);
+
+        private const string GameWindowClass = "ElixirGameWindow";
         private const uint SRCCOPY = 0x00CC0020;
+        private const uint PW_CLIENTONLY = 0x00000001;
+        private const uint PW_RENDERFULLCONTENT = 0x00000002;
 
         private IntPtr GetWindowHandleByPID(int pid)
         {
             try
             {
                 using var process = Process.GetProcessById(pid);
-                return process.HasExited ? IntPtr.Zero : process.MainWindowHandle;
+                if (process.HasExited) return IntPtr.Zero;
+                IntPtr gameWindow = FindGameWindow(pid);
+                return gameWindow != IntPtr.Zero ? gameWindow : process.MainWindowHandle;
             }
             catch (ArgumentException) { return IntPtr.Zero; }
             catch (InvalidOperationException) { return IntPtr.Zero; }
+        }
+
+        // The game runtime can own more than one top-level window; the rendered
+        // game is the visible one with the ElixirGameWindow class.
+        private static IntPtr FindGameWindow(int pid)
+        {
+            IntPtr found = IntPtr.Zero;
+            EnumWindows((window, _) =>
+            {
+                GetWindowThreadProcessId(window, out uint windowPid);
+                if (windowPid != (uint)pid || !IsWindowVisible(window)) return true;
+                var className = new StringBuilder(256);
+                if (GetClassName(window, className, className.Capacity) <= 0) return true;
+                if (!string.Equals(className.ToString(), GameWindowClass, StringComparison.Ordinal)) return true;
+                found = window;
+                return false;
+            }, IntPtr.Zero);
+            return found;
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)
@@ -541,6 +651,12 @@ namespace Synapse_X
 
             public int Width => Right - Left;
             public int Height => Bottom - Top;
+        }
+
+        private struct POINT
+        {
+            public int X;
+            public int Y;
         }
     }
 }

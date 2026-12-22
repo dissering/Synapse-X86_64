@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use guest::layout::{LS_BASE, LS_TOP, TAG_NUMBER, TAG_STRING, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
 use guest::memory::{read_ptr, read_u32, read_window, write_ptr, write_raw};
 
+use crate::logging::trace;
+
 const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
 const SET_FIELD_RVA: usize = 0x236_4694;
 const PUSH_LSTRING_RVA: usize = 0x236_4f3d;
@@ -29,6 +31,7 @@ const HTTP_QUERY_STATUS_CODE: u32 = 19;
 const HTTP_QUERY_RAW_HEADERS_CRLF: u32 = 22;
 const HTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 const HTTP_QUERY_STATUS_TEXT: u32 = 20;
+const HTTP_QUERY_CONTENT_LENGTH: u32 = 5;
 const OPTION_DECOMPRESSION: u32 = 118;
 const MODULE_PIN_FLAGS: u32 = 0x0000_0004 | 0x0000_0001;                      
 
@@ -282,6 +285,22 @@ fn query_header(request: usize, level: u32) -> Result<String, String> {
     check(unsafe { WinHttpQueryHeaders(request, level, null(), buffer.as_mut_ptr().cast(), &mut length, null_mut()) })?;
     Ok(String::from_utf16_lossy(&buffer[..length as usize / 2]).trim_end_matches('\0').to_owned())
 }
+fn declared_content_length(request: usize) -> Option<u64> {
+    query_header(request, HTTP_QUERY_CONTENT_LENGTH).ok()?
+        .trim().parse::<u64>().ok()
+}
+
+/// A body shorter than its declared Content-Length is a refused order: the
+/// loader that receives it trusts its own length fields and decodes past the
+/// end of the truncated blob.
+fn check_body_length(declared: Option<u64>, received: usize) -> Result<(), String> {
+    match declared {
+        Some(declared) if declared != received as u64 => Err(format!(
+            "HTTP response body is short: received {received} of {declared} declared bytes")),
+        _ => Ok(()),
+    }
+}
+
 fn send_request(url: &str, method: &str, body: &[u8], headers: &str) -> Result<Response, String> {
     let url = parse_url(url)?;
     if body.len() > MAX_BODY || headers.len() > MAX_HEADERS || !is_token(method) {
@@ -318,6 +337,19 @@ fn send_request(url: &str, method: &str, body: &[u8], headers: &str) -> Result<R
         if read == 0 { break; }
         if output.len() + read as usize > MAX_BODY { return Err("HTTP response is too large".into()); }
         output.extend_from_slice(&chunk[..read as usize]);
+    }
+    // WinHTTP decompresses the body when Content-Encoding is present, so the
+    // declared length only describes the bytes it hands us for identity
+    // responses; chunked responses declare no length at all. HEAD/204/304
+    // legitimately declare a length without a body.
+    let lowered = raw_headers.to_ascii_lowercase();
+    let framed = lowered.contains("\r\ncontent-encoding:") || lowered.contains("\r\ntransfer-encoding:");
+    if !framed && !method.eq_ignore_ascii_case("HEAD") && status != 204 && status != 304 {
+        let declared = declared_content_length(request.0);
+        if let Err(reason) = check_body_length(declared, output.len()) {
+            trace::warn(&format!("HTTP body length mismatch: declared={:?} received={}", declared, output.len()));
+            return Err(reason);
+        }
     }
     Ok(Response { status, status_message, body: output, headers: raw_headers })
 }
@@ -484,6 +516,19 @@ pub fn register() -> Result<(), String> {
 
 pub fn stop() {
     jobs().lock().unwrap_or_else(|poison| poison.into_inner()).begin_shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_body_length;
+
+    #[test]
+    fn body_length_check_refuses_short_bodies() {
+        assert_eq!(check_body_length(None, 10), Ok(()));
+        assert_eq!(check_body_length(Some(10), 10), Ok(()));
+        let error = check_body_length(Some(11), 10).unwrap_err();
+        assert!(error.contains("10") && error.contains("11"), "{error}");
+    }
 }
 
             

@@ -912,7 +912,7 @@ namespace Synapse_X
         private async void AddNewTab(string tabName = null, string tabContent = null, string fileName = null)
         {
             await Task.Delay(1);                      
-            int scriptNumber = tabControl1.Tabs.Count - 1;
+            int scriptNumber = Math.Max(0, tabControl1.Tabs.Count - 1);
             string baseTabText = tabName ?? $"Script {scriptNumber + 1}";
             string tabText = baseTabText;
             int count = 1;
@@ -948,7 +948,7 @@ namespace Synapse_X
             };
             newTab.Controls.Add(webView);
 
-            tabControl1.Tabs.Insert(tabControl1.Tabs.Count - 1, newTab);
+            tabControl1.Tabs.Insert(Math.Max(0, tabControl1.Tabs.Count - 1), newTab);
             tabControl1.SelectedTab = newTab;
 
             PositionAddTabButton();
@@ -1151,17 +1151,25 @@ namespace Synapse_X
         private void LoadSavedTabs()
         {
             var tabFiles = Directory.GetFiles(tabsFolderPath, "*.json");
-            if (tabFiles.Length == 0)
+            int loaded = 0;
+            foreach (var tabFile in tabFiles)
             {
-                AddNewTab("Script 1");
-            }
-            else
-            {
-                foreach (var tabFile in tabFiles)
+                try
                 {
                     var tabData = JsonConvert.DeserializeObject<TabData>(File.ReadAllText(tabFile));
+                    if (tabData == null) continue;
                     AddNewTab(tabData.Name, tabData.Content);
+                    loaded++;
                 }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
+                                           ex is Newtonsoft.Json.JsonException || ex is ArgumentException)
+                {
+                    // One damaged saved tab must not leave the editor with no tab.
+                }
+            }
+            if (loaded == 0)
+            {
+                AddNewTab("Script 1");
             }
         }
 
