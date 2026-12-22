@@ -1,0 +1,11 @@
+[package]
+name = "roblox-bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "CLVM-hosted Roblox environment: virtual instance tree, signals, scheduler, Drawing hooks and reflection variants."
+
+[dependencies]
+clvm-core = { path = "../clvm-core" }
+clvm-vm = { path = "../clvm-vm" }
+clvm-stdlib = { path = "../clvm-stdlib" }

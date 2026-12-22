@@ -43,6 +43,13 @@ impl Drop for FsRestore {
     }
 }
 
+/// Decompress one zstd frame, reading at most `expected + 1` bytes so a
+/// hostile frame cannot balloon memory past the container's declared size.
+fn zstd_decompress(input: &[u8], expected: usize) -> Result<Vec<u8>, &'static str> {
+    crate::native::zstd_codec::decompress_bounded(input, expected)
+        .map_err(|_| "bytecode container decompression failed")
+}
+
 fn decode_rsb1(encoded: &[u8]) -> Result<Vec<u8>, &'static str> {
     if encoded.len() <= 8 || encoded.len() > MAX_BYTECODE {
         return Err("bytecode container size is invalid");
@@ -72,8 +79,7 @@ fn decode_rsb1(encoded: &[u8]) -> Result<Vec<u8>, &'static str> {
             || u32::from_le_bytes(data[8..12].try_into().unwrap()) != ZSTD_FRAME_MAGIC {
             return Err("bytecode container frame is invalid");
         }
-        let decoded = zstd::bulk::decompress(&data[8..], decoded_size)
-            .map_err(|_| "bytecode container decompression failed")?;
+        let decoded = zstd_decompress(&data[8..], decoded_size)?;
         if decoded.len() != decoded_size { return Err("bytecode size mismatch"); }
         decoded
     };

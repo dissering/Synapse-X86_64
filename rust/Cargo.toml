@@ -5,6 +5,11 @@ members = [
     "crates/clvm-parser",
     "crates/clvm-core",
     "crates/clvm-bytecode",
+    "crates/clvm-compiler",
+    "crates/clvm-vm",
+    "crates/clvm-stdlib",
+    "crates/clvm-cli",
+    "crates/roblox-bridge",
     "crates/elixir-win",
     "crates/elixir-guest",
     "crates/synapse-x-native-core",
@@ -16,7 +21,6 @@ members = [
     "vendor/synapse-decompiler/decompiler",
     "vendor/synapse-decompiler/petgraph",
 ]
-exclude = ["vendor/libmimalloc-sys"]
 
 [workspace.package]
 version = "1.0.0"
@@ -24,11 +28,9 @@ edition = "2021"
 rust-version = "1.85"
 
 [profile.release]
-opt-level = 3
+opt-level = "z"
 debug = 0
 strip = "symbols"
 lto = true
 codegen-units = 1
 
-[patch.crates-io]
-libmimalloc-sys = { path = "vendor/libmimalloc-sys" }

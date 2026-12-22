@@ -481,10 +481,10 @@ namespace Synapse_X
         private static JsonObject ExecuteFile(JsonObject arguments)
         {
             string requested = RequireString(arguments, "path", MaxPathChars);
-            int pid = ResolvePid(arguments);
             string path = ResolveUnderRoot(UserDataPaths.Workspace, requested, ExecutableExtensions, mustExist: true);
             string source = ReadScriptText(path, out int length);
             if (source.Length == 0) throw new InvalidOperationException("Script file is empty: " + requested);
+            int pid = ResolvePid(arguments);
             BackendExecutionResult result = Backend.ExecuteAsync(pid, source).GetAwaiter().GetResult();
             string label = "Ran " + RelativeTo(UserDataPaths.Workspace, path) + " (" + length +
                 " bytes) on pid " + pid + ".";
@@ -504,9 +504,10 @@ namespace Synapse_X
 
         private static JsonObject GetConsoleOutput(JsonObject arguments)
         {
+            ulong afterId = ResolveAfterId(arguments);
             int pid = ResolvePid(arguments);
             IReadOnlyList<BackendConsoleMessage> messages =
-                Backend.PollConsoleOutputAsync(pid, ResolveAfterId(arguments)).GetAwaiter().GetResult();
+                Backend.PollConsoleOutputAsync(pid, afterId).GetAwaiter().GetResult();
             if (messages.Count == 0) return TextResult("(no console output)");
             return TextResult(string.Join("\n", messages.Select(message =>
                 $"[{message.Id}] {LevelName(message.Level)} {message.Text}")));
@@ -514,9 +515,10 @@ namespace Synapse_X
 
         private static JsonObject GetScriptErrors(JsonObject arguments)
         {
+            ulong afterId = ResolveAfterId(arguments);
             int pid = ResolvePid(arguments);
             IReadOnlyList<ScriptErrorInfo> errors =
-                Backend.PollScriptErrorsAsync(pid, ResolveAfterId(arguments)).GetAwaiter().GetResult();
+                Backend.PollScriptErrorsAsync(pid, afterId).GetAwaiter().GetResult();
             if (errors.Count == 0) return TextResult("(no script errors)");
             return TextResult(string.Join("\n\n", errors.Select(error =>
                 $"[{error.Id}] {ScriptErrorInfo.KindLabel(error.Kind)} ({error.Source})\n{error.Message}" +

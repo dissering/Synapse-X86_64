@@ -1,0 +1,17 @@
+[package]
+name = "clvm-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "clvm_cli"
+path = "src/main.rs"
+
+[dependencies]
+clvm-core = { path = "../clvm-core" }
+clvm-vm = { path = "../clvm-vm" }
+clvm-stdlib = { path = "../clvm-stdlib" }
+clvm-compiler = { path = "../clvm-compiler" }
+clvm-parser = { path = "../clvm-parser" }
+clvm-lexer = { path = "../clvm-lexer" }

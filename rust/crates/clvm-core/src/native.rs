@@ -3,7 +3,7 @@
 use std::mem::size_of;
 use std::rc::Rc;
 
-use crate::error::RuntimeErrorSignal;
+use crate::error::VmSignal;
 use crate::gc::GcRef;
 use crate::state::VMState;
 use crate::value::Value;
@@ -14,10 +14,10 @@ use crate::value::Value;
 /// pushed at the coroutine top and the returned count reports how many. The
 /// C++ signature is `int(VMState*, GCCoroutine*, int nargs, Value* base)`; the
 /// coroutine is passed as a handle and the raw base pointer becomes an index.
-pub type NativeFn = fn(&mut VMState, GcRef, i32, usize) -> Result<i32, RuntimeErrorSignal>;
+pub type NativeFn = fn(&mut VMState, GcRef, i32, usize) -> Result<i32, VmSignal>;
 
 /// Capturing host callback with the same calling convention as [`NativeFn`].
-pub type NativeDyn = Rc<dyn Fn(&mut VMState, GcRef, i32, usize) -> Result<i32, RuntimeErrorSignal>>;
+pub type NativeDyn = Rc<dyn Fn(&mut VMState, GcRef, i32, usize) -> Result<i32, VmSignal>>;
 
 /// Stored implementation of a native function.
 #[derive(Clone)]

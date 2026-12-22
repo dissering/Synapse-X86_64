@@ -7714,58 +7714,19 @@ rconsoleerror = rconsoleerr
 -- @wrapper crypto.WRAPPER
 crypt = crypt or {}
 local encode, decode = crypt.base64encode, crypt.base64decode
-local function hex_bytes(value)
-    return (value:gsub("%x%x", function(pair) return string.char(tonumber(pair, 16)) end))
-end
-local function hex_encode_bytes(value)
-    return (value:gsub(".", function(character)
-        return string.format("%02x", string.byte(character))
-    end))
-end
-local function raw_sha256(value)
-    return hex_bytes(assert(__synx_hash(value, "sha256")))
-end
+local function hex_encode_bytes(value) return __synx_hex_encode(value) end
 local function raw_random(size)
     return assert(__synx_random_bytes(size))
 end
-local function constant_time_equal(left, right)
-    if type(left) ~= "string" or type(right) ~= "string" or #left ~= #right then return false end
-    local difference = 0
-    for index = 1, #left do
-        difference = bit32.bor(difference,
-            bit32.bxor(string.byte(left, index), string.byte(right, index)))
-    end
-    return difference == 0
-end
-local HMAC_BLOCKS = {
-    sha1 = 64, md5 = 64, sha224 = 64, sha256 = 64, sha384 = 128, sha512 = 128,
-    ["sha3-224"] = 144, ["sha3-256"] = 136, ["sha3-384"] = 104, ["sha3-512"] = 72,
-}
 local function hmac_raw_algorithm(key, text, algorithm)
     assert(type(key) == "string" and type(text) == "string", "hmac expects strings")
     local name = string.lower(string.gsub(tostring(algorithm or "sha256"), "_", "-"))
-    local block = HMAC_BLOCKS[name] or 64
-    if #key > block then key = hex_bytes(assert(__synx_hash(key, name))) end
-    if #key < block then key = key .. string.rep("\0", block - #key) end
-    local inner_key, outer_key = {}, {}
-    for index = 1, block do
-        local byte = string.byte(key, index)
-        inner_key[index] = string.char(bit32.bxor(byte, 0x36))
-        outer_key[index] = string.char(bit32.bxor(byte, 0x5c))
-    end
-    local inner = hex_bytes(assert(__synx_hash(table.concat(inner_key) .. text, name)))
-    return hex_bytes(assert(__synx_hash(table.concat(outer_key) .. inner, name)))
+    local digest, reason = __synx_hmac(key, text, name)
+    if digest == nil then error(reason or "hmac failed", 2) end
+    return digest
 end
 local function hmac_raw_sha256(key, text)
     return hmac_raw_algorithm(key, text, "sha256")
-end
-local function key32(value)
-    if #value == 32 then return value end
-    return raw_sha256(value)
-end
-local function iv16(value)
-    if #value >= 16 then return string.sub(value, 1, 16) end
-    return value .. string.rep("\0", 16 - #value)
 end
 local function u64_bytes(value)
     local bytes = {}
@@ -7775,12 +7736,6 @@ local function u64_bytes(value)
         value = math.floor(value / 256)
     end
     return table.concat(bytes)
-end
-local function encode_length(value)
-    return string.char(value % 256, math.floor(value / 256) % 256)
-end
-local function decode_length(value)
-    return string.byte(value, 1) + string.byte(value, 2) * 256
 end
 
 function crypt.generatebytes(size) return encode(raw_random(size)) end
@@ -7833,7 +7788,9 @@ local custom = {}
 function custom.hash(algorithm, data)
     assert(type(algorithm) == "string" and type(data) == "string",
         "custom.hash expects an algorithm and data")
-    return assert(__synx_hash(data, string.lower(string.gsub(algorithm, "_", "-"))))
+    local digest, reason = __synx_custom_hash_raw(algorithm, data)
+    if digest == nil then error(reason or "custom.hash failed", 2) end
+    return digest
 end
 function custom.hmac(algorithm, data, key)
     assert(type(algorithm) == "string" and type(data) == "string" and type(key) == "string",
@@ -7844,33 +7801,17 @@ function custom.encrypt(cipher, data, key, iv)
     local normalized = custom_cipher(cipher)
     assert(type(data) == "string" and type(key) == "string" and type(iv) == "string",
         "custom.encrypt expects data, key and IV strings")
-    local raw_key, raw_iv = key32(key), iv16(iv)
-    local ciphertext
-    if normalized == "aes-cbc" then
-        ciphertext = assert(__synx_aes_encrypt(data, raw_key, raw_iv))
-    else
-        ciphertext = assert(__synx_aes_ctr(data, raw_key, raw_iv))
-    end
-    local tag = hmac_raw_sha256(raw_key, normalized .. "\0" .. raw_iv .. ciphertext)
-    return encode(ciphertext .. tag)
+    local payload, reason = __synx_custom_encrypt_raw(normalized, data, key, iv)
+    if payload == nil then error(reason or "custom.encrypt failed", 2) end
+    return encode(payload)
 end
 function custom.decrypt(cipher, data, key, iv)
     local normalized = custom_cipher(cipher)
     assert(type(data) == "string" and type(key) == "string" and type(iv) == "string",
         "custom.decrypt expects data, key and IV strings")
-    local raw_key, raw_iv = key32(key), iv16(iv)
-    local payload = decode(data)
-    if #payload < 32 then error("custom.decrypt failed: ciphertext is invalid", 2) end
-    local ciphertext = string.sub(payload, 1, #payload - 32)
-    local tag = string.sub(payload, #payload - 31)
-    local expected = hmac_raw_sha256(raw_key, normalized .. "\0" .. raw_iv .. ciphertext)
-    if not constant_time_equal(expected, tag) then
-        error("custom.decrypt failed: authentication failed", 2)
-    end
-    if normalized == "aes-cbc" then
-        return assert(__synx_aes_decrypt(ciphertext, raw_key, raw_iv))
-    end
-    return assert(__synx_aes_ctr(ciphertext, raw_key, raw_iv))
+    local plaintext, reason = __synx_custom_decrypt_raw(normalized, decode(data), key, iv)
+    if plaintext == nil then error(reason or "custom.decrypt failed", 2) end
+    return plaintext
 end
 crypt.custom = custom
 
@@ -7882,23 +7823,18 @@ function hex_namespace.encode(data)
 end
 function hex_namespace.decode(data)
     assert(type(data) == "string", "hex.decode expects a string")
-    if #data % 2 ~= 0 or string.find(data, "[^%x]") then error("invalid hexadecimal input", 2) end
-    return hex_bytes(data)
+    local decoded, reason = __synx_hex_decode(data)
+    if decoded == nil then error(reason or "invalid hexadecimal input", 2) end
+    return decoded
 end
 local url_namespace = {}
 function url_namespace.encode(data)
     assert(type(data) == "string", "url.encode expects a string")
-    return (data:gsub("[^%w%-_%.~]", function(character)
-        return string.format("%%%02X", string.byte(character))
-    end))
+    return __synx_url_encode(data)
 end
 function url_namespace.decode(data)
     assert(type(data) == "string", "url.decode expects a string")
-    local ok, decoded = pcall(function()
-        return (data:gsub("%%(%x%x)", function(pair) return string.char(tonumber(pair, 16)) end))
-    end)
-    assert(ok, "invalid URL encoding")
-    return decoded
+    return __synx_url_decode(data)
 end
 local lz4_namespace = {
     compress = function(data)
@@ -7940,31 +7876,18 @@ function v3crypt.encrypt(data, key, additional_data)
         "syn.crypt.encrypt expects data and key strings")
     assert(additional_data == nil or type(additional_data) == "string",
         "syn.crypt.encrypt additional data must be a string")
-    local raw_key = key32(key)
-    local nonce = raw_random(16)
-    local ciphertext = assert(__synx_aes_ctr(data, raw_key, nonce))
-    local associated = additional_data or ""
-    local tag = hmac_raw_sha256(raw_key,
-        nonce .. ciphertext .. tostring(#associated) .. ":" .. associated)
-    return nonce .. tag .. ciphertext
+    local result, reason = __synx_v3crypt_encrypt_raw(data, key, additional_data)
+    if result == nil then error(reason or "syn.crypt.encrypt failed", 2) end
+    return result
 end
 function v3crypt.decrypt(ciphertext, key, additional_data)
     assert(type(ciphertext) == "string" and type(key) == "string",
         "syn.crypt.decrypt expects ciphertext and key strings")
     assert(additional_data == nil or type(additional_data) == "string",
         "syn.crypt.decrypt additional data must be a string")
-    if #ciphertext < 48 then error("syn.crypt.decrypt failed: ciphertext is invalid or modified", 2) end
-    local raw_key = key32(key)
-    local nonce = string.sub(ciphertext, 1, 16)
-    local tag = string.sub(ciphertext, 17, 48)
-    local data = string.sub(ciphertext, 49)
-    local associated = additional_data or ""
-    local expected = hmac_raw_sha256(raw_key,
-        nonce .. data .. tostring(#associated) .. ":" .. associated)
-    if not constant_time_equal(expected, tag) then
-        error("syn.crypt.decrypt failed: authentication failed", 2)
-    end
-    return assert(__synx_aes_ctr(data, raw_key, nonce))
+    local result, reason = __synx_v3crypt_decrypt_raw(ciphertext, key, additional_data)
+    if result == nil then error(reason or "syn.crypt.decrypt failed", 2) end
+    return result
 end
 function v3crypt.hash(data, key)
     assert(type(data) == "string", "syn.crypt.hash expects data")
@@ -7978,17 +7901,9 @@ end
 
 local derive_expand, derive_key, derive_password
 derive_expand = function(master, message, length)
-    local output, counter = {}, 0
-    local remaining = length
-    local raw_master = raw_sha256(master)
-    while remaining > 0 do
-        local size = math.min(64, remaining)
-        local input = u64_bytes(counter) .. message
-        output[#output + 1] = assert(__synx_blake2b_raw(input, raw_master, size))
-        remaining -= size
-        counter += 1
-    end
-    return table.concat(output)
+    local output, reason = __synx_derive_expand_raw(master, message, length)
+    if output == nil then error(reason or "derive failed", 2) end
+    return output
 end
 derive_key = function(length, key, third, fourth)
     assert(type(length) == "number" and length == math.floor(length) and length >= 1 and length <= 1024,
@@ -8070,23 +7985,20 @@ local function user_mode(value)
     end
     error("invalid UserEncryptionMode", 3)
 end
-local function user_key(mode, extra)
-    local hwid = ""
-    if mode == 2 then
-        local ok, value = pcall(gethwid)
-        if ok and type(value) == "string" then hwid = value end
-    end
-    local base = "synapse-x-user-v3:" .. tostring(mode) .. ":" .. hwid
-    if extra ~= nil then base = base .. "\0" .. extra end
-    return assert(__synx_blake2b_raw(base, "", 32))
-end
 local user = {}
+local function user_hwid(mode_code)
+    if mode_code ~= 2 then return "" end
+    local ok, value = pcall(gethwid)
+    if ok and type(value) == "string" then return value end
+    return ""
+end
 function user.encrypt(data, mode, key)
     assert(type(data) == "string", "syn.crypt.user.encrypt expects data")
     assert(key == nil or type(key) == "string", "syn.crypt.user.encrypt key must be a string")
     local mode_code = user_mode(mode)
-    local envelope = v3crypt.encrypt(data, user_key(mode_code, key), "user:" .. tostring(mode_code))
-    return string.char(mode_code) .. envelope
+    local envelope, reason = __synx_user_encrypt_raw(data, mode_code, key, user_hwid(mode_code))
+    if envelope == nil then error(reason or "syn.crypt.user.encrypt failed", 2) end
+    return envelope
 end
 function user.decrypt(ciphertext, key)
     assert(type(ciphertext) == "string" and #ciphertext >= 2,
@@ -8094,21 +8006,19 @@ function user.decrypt(ciphertext, key)
     assert(key == nil or type(key) == "string", "syn.crypt.user.decrypt key must be a string")
     local mode_code = string.byte(ciphertext, 1)
     if mode_code > 2 then error("syn.crypt.user.decrypt failed: ciphertext is invalid", 2) end
-    local ok, plaintext = pcall(v3crypt.decrypt, string.sub(ciphertext, 2),
-        user_key(mode_code, key), "user:" .. tostring(mode_code))
-    if not ok then error("syn.crypt.user.decrypt failed: authentication failed", 2) end
+    local plaintext, reason = __synx_user_decrypt_raw(ciphertext, key, user_hwid(mode_code))
+    if plaintext == nil then error(reason or "syn.crypt.user.decrypt failed: authentication failed", 2) end
     return plaintext
-end
-local function user_signature_key()
-    return assert(__synx_blake2b_raw("synapse-x-user-sign-v3", "", 32))
 end
 function user.sign(data)
     assert(type(data) == "string", "syn.crypt.user.sign expects data")
-    return hmac_raw_sha256(user_signature_key(), data)
+    local signature, reason = __synx_user_sign_raw(data)
+    if signature == nil then error(reason or "syn.crypt.user.sign failed", 2) end
+    return signature
 end
 function user.verify(data, signature)
     if type(data) ~= "string" or type(signature) ~= "string" then return false end
-    return constant_time_equal(hmac_raw_sha256(user_signature_key(), data), signature)
+    return __synx_user_verify_raw(data, signature) == true
 end
 local user_prompt = {}
 local function prompt_yield()
@@ -8127,38 +8037,6 @@ local SEAL_PUBLIC_PREFIX = "SYNSL-PUB1:"
 local SEAL_SECRET_PREFIX = "SYNSL-SEC1:"
 local SIGN_PUBLIC_PREFIX = "SYNSG-PUB1:"
 local SIGN_SECRET_PREFIX = "SYNSG-SEC1:"
-local function starts_with(value, prefix) return string.sub(value, 1, #prefix) == prefix end
-local function rsa_seal_encrypt(data, public_key)
-    assert(starts_with(public_key, SEAL_PUBLIC_PREFIX), "invalid seal public key")
-    local blob = string.sub(public_key, #SEAL_PUBLIC_PREFIX + 1)
-    local data_key = raw_random(32)
-    local encrypted_key = assert(__synx_crypto_seal_encrypt_raw(blob, data_key))
-    local nonce = raw_random(16)
-    local ciphertext = assert(__synx_aes_ctr(data, data_key, nonce))
-    local tag = hmac_raw_sha256(data_key, nonce .. ciphertext)
-    return encode_length(#encrypted_key) .. encrypted_key .. nonce .. tag .. ciphertext
-end
-local function rsa_seal_decrypt(data, public_key, secret_key)
-    assert(starts_with(secret_key, SEAL_SECRET_PREFIX), "invalid seal secret key")
-    assert(starts_with(public_key, SEAL_PUBLIC_PREFIX), "invalid seal public key")
-    if #data < 54 then error("seal.decrypt failed: ciphertext is invalid", 2) end
-    local key_length = decode_length(data)
-    if key_length == 0 or #data < 2 + key_length + 48 then
-        error("seal.decrypt failed: ciphertext is invalid", 2)
-    end
-    local encrypted_key = string.sub(data, 3, 2 + key_length)
-    local offset = 3 + key_length
-    local nonce = string.sub(data, offset, offset + 15)
-    local tag = string.sub(data, offset + 16, offset + 47)
-    local ciphertext = string.sub(data, offset + 48)
-    local secret_blob = string.sub(secret_key, #SEAL_SECRET_PREFIX + 1)
-    local data_key = assert(__synx_crypto_seal_decrypt_raw(secret_blob, encrypted_key))
-    local expected = hmac_raw_sha256(data_key, nonce .. ciphertext)
-    if not constant_time_equal(expected, tag) then
-        error("seal.decrypt failed: authentication failed", 2)
-    end
-    return assert(__synx_aes_ctr(ciphertext, data_key, nonce))
-end
 local seal = {}
 function seal.keygen()
     local public_key, secret_key = __synx_crypto_seal_keygen_raw()
@@ -8171,18 +8049,15 @@ function seal.derive(key)
 end
 function seal.encrypt(data, public_key)
     assert(type(data) == "string" and type(public_key) == "string", "seal.encrypt expects data and a public key")
-    if starts_with(public_key, SEAL_PUBLIC_PREFIX) then return rsa_seal_encrypt(data, public_key) end
-    return v3crypt.encrypt(data, public_key, "seal")
+    local sealed, reason = __synx_seal_encrypt_raw(data, public_key)
+    if sealed == nil then error(reason or "seal.encrypt failed", 2) end
+    return sealed
 end
 function seal.decrypt(data, public_key, secret_key)
     assert(type(data) == "string" and type(public_key) == "string" and type(secret_key) == "string",
         "seal.decrypt expects ciphertext, a public key and a secret key")
-    if starts_with(secret_key, SEAL_SECRET_PREFIX) then
-        return rsa_seal_decrypt(data, public_key, secret_key)
-    end
-    if public_key ~= secret_key then error("seal.decrypt failed: invalid derived keypair", 2) end
-    local ok, plaintext = pcall(v3crypt.decrypt, data, secret_key, "seal")
-    if not ok then error("seal.decrypt failed: authentication failed", 2) end
+    local plaintext, reason = __synx_seal_decrypt_raw(data, public_key, secret_key)
+    if plaintext == nil then error(reason or "seal.decrypt failed", 2) end
     return plaintext
 end
 v3crypt.seal = seal
@@ -8201,41 +8076,28 @@ end
 function detached.create(data, secret_key)
     assert(type(data) == "string" and type(secret_key) == "string",
         "sign.detached.create expects data and a secret key")
-    if starts_with(secret_key, SIGN_SECRET_PREFIX) then
-        return assert(__synx_crypto_sign_create_raw(data, string.sub(secret_key, #SIGN_SECRET_PREFIX + 1)))
-    end
-    return hmac_raw_sha256(secret_key, data)
+    local signature, reason = __synx_sign_detached_create_raw(data, secret_key)
+    if signature == nil then error(reason or "sign.detached.create failed", 2) end
+    return signature
 end
 function detached.verify(data, signature, public_key)
     if type(data) ~= "string" or type(signature) ~= "string" or type(public_key) ~= "string" then
         return false
     end
-    if starts_with(public_key, SIGN_PUBLIC_PREFIX) then
-        local ok, result = pcall(__synx_crypto_sign_verify_raw, data, signature,
-            string.sub(public_key, #SIGN_PUBLIC_PREFIX + 1))
-        return ok and result == true
-    end
-    return constant_time_equal(hmac_raw_sha256(public_key, data), signature)
+    return __synx_sign_detached_verify_raw(data, signature, public_key) == true
 end
 function sign.create(data, secret_key)
     assert(type(data) == "string" and type(secret_key) == "string",
         "sign.create expects data and a secret key")
-    local signature = detached.create(data, secret_key)
-    return encode_length(#signature) .. signature .. data
+    local signed, reason = __synx_sign_create_raw(data, secret_key)
+    if signed == nil then error(reason or "sign.create failed", 2) end
+    return signed
 end
 function sign.open(data, public_key)
     assert(type(data) == "string" and type(public_key) == "string",
         "sign.open expects signed data and a public key")
-    if #data < 2 then error("sign.open failed: signed data is invalid", 2) end
-    local signature_length = decode_length(data)
-    if signature_length == 0 or #data < 2 + signature_length then
-        error("sign.open failed: signed data is invalid", 2)
-    end
-    local signature = string.sub(data, 3, 2 + signature_length)
-    local message = string.sub(data, 3 + signature_length)
-    if not detached.verify(message, signature, public_key) then
-        error("sign.open failed: signature verification failed", 2)
-    end
+    local message, reason = __synx_sign_open_raw(data, public_key)
+    if message == nil then error(reason or "sign.open failed", 2) end
     return message
 end
 sign.detached = detached

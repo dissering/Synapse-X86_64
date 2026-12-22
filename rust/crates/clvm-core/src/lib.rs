@@ -27,10 +27,10 @@ pub mod table;
 pub mod upval;
 pub mod value;
 
-pub use error::{CallResult, CompileError, RuntimeErrorSignal, RuntimeYieldSignal};
+pub use error::{CallResult, CompileError, RuntimeErrorSignal, RuntimeYieldSignal, VmSignal};
 pub use frame::{CallFrame, CoStatus, GCCoroutine, RelayKind};
 pub use gc::{GCColor, GcData, GcHeader, GcKind, GcRef};
-pub use native::{GCNative, NativeFn, NativeFunc};
+pub use native::{GCNative, NativeDyn, NativeFn, NativeFunc};
 pub use objects::{GCBuffer, GCString, UserdataPayload, USERDATA};
 pub use opcode::{opcode_name, Instruction, Op};
 pub use proto::{GCProto, LocalDebugInfo, UpvalDesc};

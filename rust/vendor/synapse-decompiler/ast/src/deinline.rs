@@ -397,6 +397,14 @@ struct Target {
     folds_truth: bool,
     captures: std::rc::Rc<crate::deinline_safety::CaptureSafety>,
     search: std::rc::Rc<crate::deinline_safety::SearchBudget>,
+    /// `canon(&self.pat)`, built on first use: every caller mutates its
+    /// copy (specialization, folds), so each one gets a clone.
+    canon_pat: std::cell::OnceCell<Vec<Statement>>,
+    /// [`try_site_constant`]'s `tested`: the truth parameters the pattern
+    /// tests by type, in parameter order. `None` (empty) for most helpers.
+    tested_params: std::cell::OnceCell<Vec<RcLocal>>,
+    /// [`try_site_constant`]'s `own`: every literal the pattern holds.
+    own_literals: std::cell::OnceCell<Vec<Literal>>,
 }
 
 /// What line info says of the inlined copies in one de-inline run (plan
@@ -546,6 +554,11 @@ impl Target {
             captures: Some(&self.captures),
             fold: self.fold.as_deref(),
         }
+    }
+
+    /// [`Target::canon_pat`]: the pattern's canonical copy, built once.
+    fn canon_pat(&self) -> Vec<Statement> {
+        self.canon_pat.get_or_init(|| canon(&self.pat)).clone()
     }
 
     /// [`Target::leading`]: the parameters whose arguments may run code
@@ -10072,7 +10085,7 @@ fn through_parameter_locals(t: &Target) -> Option<Vec<Statement>> {
     if locals.is_empty() {
         return None;
     }
-    let mut pattern = canon(&t.pat);
+    let mut pattern = t.canon_pat();
     drop_declarations(&mut pattern, &locals);
     specialize_block(&mut pattern, &locals);
     specialize_lvalue_keys(&mut pattern, &locals);
@@ -10250,7 +10263,7 @@ fn try_seeded_specialization(t: &Target, cwin: &[Statement], current_func: Optio
     if !complete_seed(&seed) && t.kind == TKind::Void && t.orphan.is_none()
         && specializable_leading_concat(&t.pat, &t.params, &t.captures)
     {
-        let mut seed_pattern = canon(&t.pat);
+        let mut seed_pattern = t.canon_pat();
         if expand_leading_scalar_snapshot(&mut seed_pattern) {
             seed = Bindings::default();
             seed_unify_block(t, &seed_pattern, cwin, &mut seed);
@@ -10298,7 +10311,7 @@ fn try_seeded_specialization(t: &Target, cwin: &[Statement], current_func: Optio
     // `kind` is "Stats"): passed `nil`, which nothing then reads.
     let missing: Vec<RcLocal> = t.param_order.iter().filter(|param| !seed.params.contains_key(*param) && !t.unread.contains(*param)).cloned().collect();
     if !missing.is_empty() {
-        let mut probe = canon(&t.pat);
+        let mut probe = t.canon_pat();
         specialize_block(&mut probe, &seed.params);
         if !fold_constant_locals(&mut probe, &t.pat) || missing.iter().any(|param| local_queries::reads(&probe, param)) {
             return None;
@@ -10324,7 +10337,7 @@ fn try_seeded_specialization(t: &Target, cwin: &[Statement], current_func: Optio
     if folds_builtin_of_written_literal(t, &seed.params) {
         return refused("folded_builtin_of_written_literal");
     }
-    let mut specialized = canon(&t.pat);
+    let mut specialized = t.canon_pat();
     specialize_block(&mut specialized, &seed.params);
     if !fold_constant_locals(&mut specialized, &t.pat) {
         return None;
@@ -10361,7 +10374,7 @@ fn try_seeded_specialization(t: &Target, cwin: &[Statement], current_func: Optio
     // (`math.pow(10, places)`) ran nothing before.
     let constants: FxHashMap<RcLocal, RValue> =
         seed.params.iter().filter(|(_, value)| matches!(value, RValue::Literal(_))).map(|(p, v)| (p.clone(), v.clone())).collect();
-    let mut reading = canon(&t.pat);
+    let mut reading = t.canon_pat();
     specialize_block(&mut reading, &constants);
     let leading = if fold_constant_locals(&mut reading, &t.pat) { t.leading_reads_of(&reading) } else { t.leading().clone() };
     let mut unified = finish_unified_reading(t, cwin, verified, current_func, &leading)?;
@@ -10481,23 +10494,31 @@ fn try_site_constant(t: &Target, cwin: &[Statement], current_func: Option<FnPtr>
             }
         }
     }
-    let tested: Vec<&RcLocal> = t
-        .truth_params
-        .iter()
-        .filter(|param| {
-            let mut found = false;
-            each_value(&t.pat, &mut |value| found |= type_tested_param(value) == Some(*param));
-            found
+    let tested = t
+        .tested_params
+        .get_or_init(|| {
+            t.truth_params
+                .iter()
+                .filter(|param| {
+                    let mut found = false;
+                    each_value(&t.pat, &mut |value| found |= type_tested_param(value) == Some(*param));
+                    found
+                })
+                .cloned()
+                .collect()
         })
-        .collect();
+        .clone();
     if tested.is_empty() {
         return None;
     }
-    let mut own: Vec<Literal> = Vec::new();
-    each_value(&t.pat, &mut |value| {
-        if let RValue::Literal(literal) = value {
-            own.push(literal.clone());
-        }
+    let own = t.own_literals.get_or_init(|| {
+        let mut own: Vec<Literal> = Vec::new();
+        each_value(&t.pat, &mut |value| {
+            if let RValue::Literal(literal) = value {
+                own.push(literal.clone());
+            }
+        });
+        own
     });
     let mut candidates: Vec<Literal> = Vec::new();
     each_value(cwin, &mut |value| {
@@ -10512,9 +10533,9 @@ fn try_site_constant(t: &Target, cwin: &[Statement], current_func: Option<FnPtr>
         return None;
     }
     let mut found = None;
-    for param in tested {
+    for param in &tested {
         for literal in &candidates {
-            let mut specialized = canon(&t.pat);
+            let mut specialized = t.canon_pat();
             specialize_block(&mut specialized, &FxHashMap::from_iter([(param.clone(), RValue::Literal(literal.clone()))]));
             let specialized = canon(&specialized);
             if specialized.len() != cwin.len() || !charge_unify(t, cwin) {
@@ -10600,7 +10621,7 @@ fn try_truth(
         .or_insert_with(|| {
             // `canon` deep-copies every block-bearing statement, avoiding
             // mutation of the recovered function body's shared Arcs.
-            let mut specialized = canon(&t.pat);
+            let mut specialized = t.canon_pat();
             let bindings = FxHashMap::from_iter([(param.clone(), RValue::Literal(truth.literal()))]);
             specialize_block(&mut specialized, &bindings);
             let specialized = canon(&specialized);
@@ -13353,7 +13374,7 @@ fn specialization_variants(t: &Target, common: &TargetCommon, raw: &[Statement])
         let specialize = |truth: InferredTruth| {
             // `canon` deep-copies every block-bearing statement, avoiding
             // mutation of the recovered function body's shared Arcs.
-            let mut specialized = canon(&t.pat);
+            let mut specialized = t.canon_pat();
             specialize_block(&mut specialized, &FxHashMap::from_iter([(param.clone(), RValue::Literal(truth.literal()))]));
             canon(&specialized)
         };
@@ -13503,6 +13524,9 @@ impl TargetCommon<'_> {
             folds_truth: false,
             captures: self.captures.clone(),
             search: Default::default(),
+            canon_pat: Default::default(),
+            tested_params: Default::default(),
+            own_literals: Default::default(),
         }
     }
 }

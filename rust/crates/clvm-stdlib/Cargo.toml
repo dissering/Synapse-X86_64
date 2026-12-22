@@ -1,0 +1,15 @@
+[package]
+name = "clvm-stdlib"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "clvm_stdlib"
+path = "src/lib.rs"
+
+[dependencies]
+clvm-core = { path = "../clvm-core" }
+clvm-vm = { path = "../clvm-vm" }
+clvm-compiler = { path = "../clvm-compiler" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

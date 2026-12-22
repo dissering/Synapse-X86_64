@@ -7,7 +7,7 @@ use std::{arch::asm, ffi::{c_char, CString}, sync::{atomic::{AtomicUsize,
 use guest::{layout::{LS_BASE, LS_GLOBAL, LS_TOP, TAG_STRING, TSTRING_DATA,
     TSTRING_LEN, TVALUE_STRIDE}, memory::{plausible_ptr, read_ptr, read_u32,
     read_window, write_ptr, write_raw}};
-use pcre2::bytes::{Regex, RegexBuilder};
+use regex::bytes::{Captures, Regex, RegexBuilder};
 
 const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
 const SET_FIELD_RVA: usize = 0x236_4694;
@@ -45,7 +45,8 @@ fn compile_pattern(pattern: &[u8]) -> Result<Regex, String> {
     if pattern.len() > MAX_PATTERN { return Err("regex pattern is too long".into()); }
     let pattern = std::str::from_utf8(pattern)
         .map_err(|_| "regex pattern must be UTF-8".to_string())?;
-    RegexBuilder::new().jit_if_available(true).build(pattern)
+    // The pure-Rust engine has no JIT; the size limits above bound the work.
+    RegexBuilder::new(pattern).build()
         .map_err(|e| e.to_string())
 }
 
@@ -54,7 +55,7 @@ fn search_regex(pattern: &[u8], text: &[u8]) -> Result<Option<Vec<Vec<u8>>>, Str
         return Err("regex input is too long".into());
     }
     let re = compile_pattern(pattern)?;
-    let Some(captures) = re.captures(text).map_err(|e| e.to_string())? else {
+    let Some(captures) = re.captures(text) else {
         return Ok(None);
     };
     if captures.len() > MAX_CAPTURES { return Err("regex has too many captures".into()); }
@@ -73,7 +74,7 @@ fn append(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
                                                                            
                                                                           
 fn expand_replacement(output: &mut Vec<u8>, replacement: &[u8], text: &[u8],
-    captures: &pcre2::bytes::Captures<'_>) -> Result<(), String> {
+    captures: &Captures<'_>) -> Result<(), String> {
     let whole = captures.get(0).expect("a regex capture has a whole match");
     let mut cursor = 0;
     while cursor < replacement.len() {
@@ -114,7 +115,6 @@ fn replace_regex(pattern: &[u8], text: &[u8], replacement: &[u8]) -> Result<Vec<
     let mut output = Vec::with_capacity(text.len());
     let mut previous = 0;
     for captures in re.captures_iter(text) {
-        let captures = captures.map_err(|e| e.to_string())?;
         let whole = captures.get(0).expect("a regex capture has a whole match");
         append(&mut output, &text[previous..whole.start()])?;
         expand_replacement(&mut output, replacement, text, &captures)?;

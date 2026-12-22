@@ -373,11 +373,11 @@ fn execute_on_vm_inner(source: &str, precompiled: Option<&[u8]>, persistent: boo
     }
 }
 
-fn execute(source: &str) -> (bool, String) {
+fn execute(source: String) -> (bool, String) {
                                                                             
                                                                                
                               
-    let bytecode = match compile_user_source(source, "Synapse X User Script") {
+    let bytecode = match compile_user_source(&source, "Synapse X User Script") {
         Ok(chunk) => chunk,
         Err(error) => return (false, error),
     };
@@ -389,8 +389,7 @@ fn execute(source: &str) -> (bool, String) {
             return (false, truncate(format!("environment prelude failed: {reason}")));
         }
     }
-    let owned = source.to_owned();
-    match crate::scheduler::submit(move || execute_on_vm_with_bytecode(&owned, Some(&bytecode))) {
+    match crate::scheduler::submit(move || execute_on_vm_with_bytecode(&source, Some(&bytecode))) {
         Ok(result) => result,
         Err(reason) => (false, reason),
     }
@@ -546,9 +545,7 @@ fn prepare_environment_on_vm() -> Result<(), String> {
      
  
 
-fn deferred_user_source(source: &str) -> String {
-    let mut wrapped = String::with_capacity(source.len() + 1700);
-    wrapped.push_str(r#"task.defer(function(...)
+const DEFERRED_PREFIX: &str = r#"task.defer(function(...)
         local __synx_initial_identity = getthreadidentity()
         local __synx_target_identity = __synx_initial_identity
         if __synx_initial_identity ~= 8 then
@@ -597,9 +594,9 @@ fn deferred_user_source(source: &str) -> String {
             return __synx_trace
         end
         local __synx_ok = xpcall(function(...)
-"#);
-    wrapped.push_str(source);
-    wrapped.push_str(r#"
+"#;
+
+const DEFERRED_SUFFIX: &str = r#"
 end, __synx_error_handler, ...)
         if getthreadidentity() ~= __synx_target_identity then
             local __synx_restored, __synx_restore_reason = pcall(setthreadidentity, __synx_target_identity)
@@ -613,12 +610,20 @@ end, __synx_error_handler, ...)
         end
         if not __synx_ok then return end
         end)
-return "queued""#);
+return "queued""#;
+
+fn deferred_user_source(source: &str) -> String {
+    let mut wrapped = String::with_capacity(
+        DEFERRED_PREFIX.len() + source.len() + DEFERRED_SUFFIX.len(),
+    );
+    wrapped.push_str(DEFERRED_PREFIX);
+    wrapped.push_str(source);
+    wrapped.push_str(DEFERRED_SUFFIX);
     wrapped
 }
 
 fn execute_deferred(source: &str) -> (bool, String) {
-    let (ok, result) = execute(&deferred_user_source(source));
+    let (ok, result) = execute(deferred_user_source(source));
     if !ok {
         return (false, result);
     }
@@ -672,7 +677,7 @@ fn serve(pipe: Handle) {
                     if command[0] == b'A' {
                         execute_deferred(&source)
                     } else {
-                        execute(&source)
+                        execute(source)
                     }
                 }
                 None => (false, "invalid source length, UTF-8 or incomplete request".to_string()),
@@ -813,6 +818,152 @@ mod tests {
         assert!(wrapped.contains("[Synapse X] Runtime Error"));
         let bytecode = crate::scripts::luau::compile(&wrapped);
         assert!(bytecode.is_ok(), "deferred wrapper failed to compile: {:?}", bytecode.err());
+    }
+
+    #[test]
+    #[ignore = "latency benchmark; run explicitly with --ignored --nocapture"]
+    fn latency_deferred_wrap_and_source_handling() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ITERATIONS: usize = 100;
+        for target in [5 * 1024usize, 250 * 1024usize] {
+            let source = crate::scripts::luau::latency_support::representative_script(target);
+            let _ = black_box(deferred_user_source(&source));
+            let mut wrap = Vec::with_capacity(ITERATIONS);
+            let mut wrap_clone = Vec::with_capacity(ITERATIONS);
+            let mut utf8 = Vec::with_capacity(ITERATIONS);
+            for _ in 0..ITERATIONS {
+                let started = Instant::now();
+                let wrapped = deferred_user_source(&source);
+                wrap.push(started.elapsed().as_nanos());
+                let wrapped_len = wrapped.len();
+                let wrapped_capacity = wrapped.capacity();
+                let started = Instant::now();
+                let owned = wrapped.to_owned();
+                wrap_clone.push(started.elapsed().as_nanos());
+                black_box(owned);
+
+                let raw = source.clone().into_bytes();
+                let started = Instant::now();
+                let text = String::from_utf8(raw).expect("source is UTF-8");
+                utf8.push(started.elapsed().as_nanos());
+                black_box(text);
+                if wrapped_len == 0 || wrapped_capacity == 0 { unreachable!(); }
+            }
+            println!(
+                "deferred_user_source source_bytes={} wrapped_bytes={} capacity={} wrap_median_us={:.2} wrap_min_us={:.2} clone_median_us={:.2} utf8_validate_median_us={:.2}",
+                source.len(),
+                deferred_user_source(&source).len(),
+                deferred_user_source(&source).capacity(),
+                crate::scripts::luau::latency_support::median_us(&mut wrap),
+                crate::scripts::luau::latency_support::min_us(&wrap),
+                crate::scripts::luau::latency_support::median_us(&mut wrap_clone),
+                crate::scripts::luau::latency_support::median_us(&mut utf8),
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "latency benchmark; run explicitly with --ignored --nocapture"]
+    fn latency_source_buffer_allocation() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ITERATIONS: usize = 100;
+        for size in [5 * 1024usize, 250 * 1024, 10 * 1024 * 1024] {
+            let mut samples = Vec::with_capacity(ITERATIONS);
+            for _ in 0..ITERATIONS {
+                let started = Instant::now();
+                let buffer = vec![0u8; size];
+                samples.push(started.elapsed().as_nanos());
+                black_box(&buffer);
+            }
+            samples.sort_unstable();
+            println!(
+                "source_buffer_zeroed bytes={} median_us={:.3} min_us={:.3}",
+                size,
+                samples[ITERATIONS / 2] as f64 / 1000.0,
+                samples[0] as f64 / 1000.0,
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "latency benchmark; run explicitly with --ignored --nocapture"]
+    fn latency_pipe_read_chunking() {
+        use std::time::Instant;
+
+        const PAYLOAD: usize = 250 * 1024;
+        const ROUNDS: usize = 20;
+        let mut counter = 0u32;
+        for buffer_size in [65536u32, 1024 * 1024] {
+            let mut samples = Vec::with_capacity(ROUNDS);
+            for _ in 0..ROUNDS {
+                counter += 1;
+                let name = string_to_wide(&format!(
+                    "\\\\.\\pipe\\synx_latency_{}_{counter}", std::process::id()));
+                let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                let server_name = name.clone();
+                let server = std::thread::spawn(move || {
+                    let pipe = unsafe {
+                        k32::CreateNamedPipeW(
+                            server_name.as_ptr(),
+                            PIPE_ACCESS_DUPLEX,
+                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                            1,
+                            buffer_size,
+                            buffer_size,
+                            0,
+                            core::ptr::null_mut(),
+                        )
+                    };
+                    assert!(!pipe.is_null() && pipe != INVALID_HANDLE_VALUE);
+                    let _ = ready_tx.send(());
+                    let connected = unsafe { k32::ConnectNamedPipe(pipe, core::ptr::null_mut()) } != 0
+                        || k32::last_error() == ERROR_PIPE_CONNECTED;
+                    assert!(connected);
+                    let mut payload = vec![0u8; PAYLOAD];
+                    let started = Instant::now();
+                    let ok = read_exact(pipe, &mut payload);
+                    let elapsed = started.elapsed();
+                    let _ = done_tx.send((ok, elapsed));
+                    unsafe {
+                        k32::DisconnectNamedPipe(pipe);
+                        k32::CloseHandle(pipe);
+                    }
+                });
+                ready_rx.recv().expect("server ready");
+                let client = unsafe {
+                    k32::CreateFileW(
+                        name.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        0,
+                        core::ptr::null_mut(),
+                        OPEN_EXISTING,
+                        0,
+                        core::ptr::null_mut(),
+                    )
+                };
+                assert!(!client.is_null() && client != INVALID_HANDLE_VALUE);
+                let payload = vec![7u8; PAYLOAD];
+                assert!(write_exact(client, &payload));
+                let (ok, elapsed) = done_rx.recv().expect("server result");
+                unsafe { k32::CloseHandle(client) };
+                server.join().expect("server thread");
+                assert!(ok);
+                samples.push(elapsed.as_nanos());
+            }
+            samples.sort_unstable();
+            println!(
+                "pipe_read_buffered buffer_bytes={} payload_bytes={} median_us={:.2} min_us={:.2}",
+                buffer_size,
+                PAYLOAD,
+                samples[ROUNDS / 2] as f64 / 1000.0,
+                samples[0] as f64 / 1000.0,
+            );
+        }
     }
 
     #[test]

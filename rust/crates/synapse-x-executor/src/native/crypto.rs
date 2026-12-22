@@ -2,7 +2,6 @@
 
 use std::arch::asm;
 use std::ffi::{c_char, c_void, CString};
-use std::io::Read;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use sha2::{Sha224, Sha256};
@@ -88,7 +87,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     output
 }
 
-pub(crate) fn hash_bytes(data: &[u8], name: &str) -> Result<String, String> {
+pub(crate) fn hash_raw(data: &[u8], name: &str) -> Result<Vec<u8>, String> {
     let normalized = name.to_ascii_lowercase().replace('_', "-");
     let rust_hash = match normalized.as_str() {
         "sha224" => Some(Sha224::digest(data).to_vec()),
@@ -102,7 +101,7 @@ pub(crate) fn hash_bytes(data: &[u8], name: &str) -> Result<String, String> {
         _ => None,
     };
     if let Some(bytes) = rust_hash {
-        return Ok(hex_encode(&bytes));
+        return Ok(bytes);
     }
     let canonical = match normalized.as_str() {
         "sha1" => "SHA1", "sha256" => "SHA256", "sha384" => "SHA384",
@@ -121,7 +120,406 @@ pub(crate) fn hash_bytes(data: &[u8], name: &str) -> Result<String, String> {
     })();
     unsafe { BCryptDestroyHash(handle); }
     result?;
-    Ok(output.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(output)
+}
+
+pub(crate) fn hash_bytes(data: &[u8], name: &str) -> Result<String, String> {
+    hash_raw(data, name).map(|digest| hex_encode(&digest))
+}
+
+// HMAC block sizes follow the underlying hash's internal block. Unknown
+// algorithms keep the historical 64-byte default so behaviour matches the
+// Lua implementation this replaced.
+const HMAC_BLOCK_SIZES: &[(&str, usize)] = &[
+    ("md5", 64), ("sha1", 64), ("sha224", 64), ("sha256", 64),
+    ("sha384", 128), ("sha512", 128),
+    ("sha3-224", 144), ("sha3-256", 136), ("sha3-384", 104), ("sha3-512", 72),
+];
+
+fn hmac_block_size(algorithm: &str) -> usize {
+    HMAC_BLOCK_SIZES.iter()
+        .find(|(name, _)| *name == algorithm)
+        .map_or(64, |(_, size)| *size)
+}
+
+pub(crate) fn hmac_raw(key: &[u8], data: &[u8], algorithm: &str) -> Result<Vec<u8>, String> {
+    if key.len() > MAX_INPUT || data.len() > MAX_INPUT {
+        return Err("hmac input is too large".into());
+    }
+    let name = algorithm.to_ascii_lowercase().replace('_', "-");
+    let block = hmac_block_size(&name);
+    let mut padded_key = vec![0u8; block];
+    if key.len() > block {
+        let digest = hash_raw(key, &name)?;
+        if digest.len() > block {
+            return Err("hmac key digest is longer than the block".into());
+        }
+        padded_key[..digest.len()].copy_from_slice(&digest);
+    } else {
+        padded_key[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(block + data.len());
+    inner.extend(padded_key.iter().map(|byte| byte ^ 0x36));
+    inner.extend_from_slice(data);
+    let inner = hash_raw(&inner, &name)?;
+    let mut outer = Vec::with_capacity(block + inner.len());
+    outer.extend(padded_key.iter().map(|byte| byte ^ 0x5c));
+    outer.extend_from_slice(&inner);
+    hash_raw(&outer, &name)
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub(crate) fn hex_decode(text: &[u8]) -> Result<Vec<u8>, String> {
+    if text.len() % 2 != 0 {
+        return Err("invalid hexadecimal input".into());
+    }
+    let mut output = Vec::with_capacity(text.len() / 2);
+    for pair in text.chunks_exact(2) {
+        let high = hex_digit(pair[0]).ok_or("invalid hexadecimal input")?;
+        let low = hex_digit(pair[1]).ok_or("invalid hexadecimal input")?;
+        output.push(high << 4 | low);
+    }
+    Ok(output)
+}
+
+pub(crate) fn url_encode(data: &[u8]) -> Vec<u8> {
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let mut output = Vec::with_capacity(data.len());
+    for &byte in data {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            output.push(byte);
+        } else {
+            output.push(b'%');
+            output.push(DIGITS[usize::from(byte >> 4)]);
+            output.push(DIGITS[usize::from(byte & 0x0f)]);
+        }
+    }
+    output
+}
+
+// Malformed escapes are left verbatim, matching string.gsub on "%%(%x%x)".
+pub(crate) fn url_decode(data: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(data.len());
+    let mut index = 0;
+    while index < data.len() {
+        if data[index] == b'%' && index + 2 < data.len() {
+            if let (Some(high), Some(low)) = (hex_digit(data[index + 1]), hex_digit(data[index + 2])) {
+                output.push(high << 4 | low);
+                index += 3;
+                continue;
+            }
+        }
+        output.push(data[index]);
+        index += 1;
+    }
+    output
+}
+
+pub(crate) fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (first, second) in left.iter().zip(right) {
+        difference |= first ^ second;
+    }
+    difference == 0
+}
+
+fn key32(value: &[u8]) -> Result<[u8; 32], String> {
+    if value.len() == 32 {
+        return value.try_into().map_err(|_| "invalid key length".to_string());
+    }
+    hash_raw(value, "sha256")?.try_into().map_err(|_| "invalid key digest".to_string())
+}
+
+fn v3_mac_input(nonce: &[u8], ciphertext: &[u8], additional: &[u8]) -> Vec<u8> {
+    let mut input = Vec::with_capacity(nonce.len() + ciphertext.len() + additional.len() + 24);
+    input.extend_from_slice(nonce);
+    input.extend_from_slice(ciphertext);
+    input.extend_from_slice(additional.len().to_string().as_bytes());
+    input.push(b':');
+    input.extend_from_slice(additional);
+    input
+}
+
+pub(crate) fn v3_encrypt(data: &[u8], key: &[u8], additional: &[u8]) -> Result<Vec<u8>, String> {
+    let raw_key = key32(key)?;
+    let nonce = random_bytes(16)?;
+    let ciphertext = aes_ctr(data, &raw_key, &nonce)?;
+    let tag = hmac_raw(&raw_key, &v3_mac_input(&nonce, &ciphertext, additional), "sha256")?;
+    let mut output = Vec::with_capacity(nonce.len() + tag.len() + ciphertext.len());
+    output.extend_from_slice(&nonce);
+    output.extend_from_slice(&tag);
+    output.extend_from_slice(&ciphertext);
+    Ok(output)
+}
+
+pub(crate) fn v3_decrypt(ciphertext: &[u8], key: &[u8], additional: &[u8]) -> Result<Vec<u8>, String> {
+    if ciphertext.len() < 48 {
+        return Err("syn.crypt.decrypt failed: ciphertext is invalid or modified".into());
+    }
+    let raw_key = key32(key)?;
+    let (nonce, rest) = ciphertext.split_at(16);
+    let (tag, data) = rest.split_at(32);
+    let expected = hmac_raw(&raw_key, &v3_mac_input(nonce, data, additional), "sha256")?;
+    if !constant_time_equal(&expected, tag) {
+        return Err("syn.crypt.decrypt failed: authentication failed".into());
+    }
+    aes_ctr(data, &raw_key, nonce)
+}
+
+fn user_signature_key() -> Result<Vec<u8>, String> {
+    blake2b(b"synapse-x-user-sign-v3", b"", 32)
+}
+
+pub(crate) fn user_sign(data: &[u8]) -> Result<Vec<u8>, String> {
+    hmac_raw(&user_signature_key()?, data, "sha256")
+}
+
+pub(crate) fn user_verify(data: &[u8], signature: &[u8]) -> Result<bool, String> {
+    Ok(constant_time_equal(&user_sign(data)?, signature))
+}
+
+const SEAL_PUBLIC_PREFIX: &[u8] = b"SYNSL-PUB1:";
+const SEAL_SECRET_PREFIX: &[u8] = b"SYNSL-SEC1:";
+const SIGN_PUBLIC_PREFIX: &[u8] = b"SYNSG-PUB1:";
+const SIGN_SECRET_PREFIX: &[u8] = b"SYNSG-SEC1:";
+const MAX_DERIVE_LENGTH: usize = 1024;
+
+fn encode_length(value: usize) -> [u8; 2] {
+    [(value % 256) as u8, ((value / 256) % 256) as u8]
+}
+
+fn decode_length(value: &[u8]) -> Option<usize> {
+    Some(u16::from_le_bytes([*value.first()?, *value.get(1)?]) as usize)
+}
+
+pub(crate) fn derive_expand(master: &[u8], message: &[u8], length: usize) -> Result<Vec<u8>, String> {
+    if !(1..=MAX_DERIVE_LENGTH).contains(&length) {
+        return Err("derive length must be an integer from 1 to 1024".into());
+    }
+    if master.len() > MAX_INPUT || message.len() > MAX_INPUT {
+        return Err("derive input is too large".into());
+    }
+    let raw_master = Sha256::digest(master);
+    let mut output = Vec::with_capacity(length);
+    let mut counter = 0u64;
+    while output.len() < length {
+        let size = 64.min(length - output.len());
+        let mut input = Vec::with_capacity(8 + message.len());
+        input.extend_from_slice(&counter.to_be_bytes());
+        input.extend_from_slice(message);
+        output.extend_from_slice(&blake2b(&input, &raw_master, size)?);
+        counter += 1;
+    }
+    Ok(output)
+}
+
+const CUSTOM_CIPHERS: &[&str] = &[
+    "aes-cbc", "aes-cfb", "aes-ctr", "aes-ofb", "aes-gcm", "aes-eax",
+    "bf-cbc", "blowfish-cbc", "bf-cfb", "blowfish-cfb", "bf-ofb", "blowfish-ofb",
+];
+
+fn custom_cipher(name: &str) -> Result<String, String> {
+    let normalized = name.to_ascii_lowercase().replace('_', "-");
+    if !CUSTOM_CIPHERS.contains(&normalized.as_str()) {
+        return Err(format!("unsupported encryption cipher: {normalized}"));
+    }
+    Ok(normalized)
+}
+
+fn iv16(value: &[u8]) -> Vec<u8> {
+    let mut iv = value[..value.len().min(16)].to_vec();
+    iv.resize(16, 0);
+    iv
+}
+
+fn custom_tag_input(normalized: &str, iv: &[u8], ciphertext: &[u8]) -> Vec<u8> {
+    let mut input = Vec::with_capacity(normalized.len() + 1 + iv.len() + ciphertext.len());
+    input.extend_from_slice(normalized.as_bytes());
+    input.push(0);
+    input.extend_from_slice(iv);
+    input.extend_from_slice(ciphertext);
+    input
+}
+
+pub(crate) fn custom_encrypt(cipher: &str, data: &[u8], key: &[u8], iv: &[u8]) -> Result<Vec<u8>, String> {
+    let normalized = custom_cipher(cipher)?;
+    let raw_key = key32(key)?;
+    let raw_iv = iv16(iv);
+    let ciphertext = if normalized == "aes-cbc" {
+        aes_cbc(data, &raw_key, &raw_iv, true)?
+    } else {
+        aes_ctr(data, &raw_key, &raw_iv)?
+    };
+    let tag = hmac_raw(&raw_key, &custom_tag_input(&normalized, &raw_iv, &ciphertext), "sha256")?;
+    let mut output = ciphertext;
+    output.extend_from_slice(&tag);
+    Ok(output)
+}
+
+pub(crate) fn custom_decrypt(cipher: &str, data: &[u8], key: &[u8], iv: &[u8]) -> Result<Vec<u8>, String> {
+    let normalized = custom_cipher(cipher)?;
+    let raw_key = key32(key)?;
+    let raw_iv = iv16(iv);
+    if data.len() < 32 {
+        return Err("custom.decrypt failed: ciphertext is invalid".into());
+    }
+    let (ciphertext, tag) = data.split_at(data.len() - 32);
+    let expected = hmac_raw(&raw_key, &custom_tag_input(&normalized, &raw_iv, ciphertext), "sha256")?;
+    if !constant_time_equal(&expected, tag) {
+        return Err("custom.decrypt failed: authentication failed".into());
+    }
+    if normalized == "aes-cbc" {
+        aes_cbc(ciphertext, &raw_key, &raw_iv, false)
+    } else {
+        aes_ctr(ciphertext, &raw_key, &raw_iv)
+    }
+}
+
+pub(crate) fn seal_encrypt(data: &[u8], public_key: &[u8]) -> Result<Vec<u8>, String> {
+    if !public_key.starts_with(SEAL_PUBLIC_PREFIX) {
+        return v3_encrypt(data, public_key, b"seal");
+    }
+    let blob = &public_key[SEAL_PUBLIC_PREFIX.len()..];
+    let data_key = random_bytes(32)?;
+    let encrypted_key = rsa_encrypt(blob, &data_key)?;
+    if encrypted_key.len() > u16::MAX as usize {
+        return Err("seal key is too large".into());
+    }
+    let nonce = random_bytes(16)?;
+    let ciphertext = aes_ctr(data, &data_key, &nonce)?;
+    let mut mac_input = nonce.clone();
+    mac_input.extend_from_slice(&ciphertext);
+    let tag = hmac_raw(&data_key, &mac_input, "sha256")?;
+    let mut output = Vec::with_capacity(2 + encrypted_key.len() + nonce.len() + tag.len() + ciphertext.len());
+    output.extend_from_slice(&encode_length(encrypted_key.len()));
+    output.extend_from_slice(&encrypted_key);
+    output.extend_from_slice(&nonce);
+    output.extend_from_slice(&tag);
+    output.extend_from_slice(&ciphertext);
+    Ok(output)
+}
+
+pub(crate) fn seal_decrypt(data: &[u8], public_key: &[u8], secret_key: &[u8]) -> Result<Vec<u8>, String> {
+    if secret_key.starts_with(SEAL_SECRET_PREFIX) {
+        if !public_key.starts_with(SEAL_PUBLIC_PREFIX) {
+            return Err("invalid seal public key".into());
+        }
+        if data.len() < 54 {
+            return Err("seal.decrypt failed: ciphertext is invalid".into());
+        }
+        let key_length = decode_length(data).ok_or("seal.decrypt failed: ciphertext is invalid")?;
+        if key_length == 0 || data.len() < 2 + key_length + 48 {
+            return Err("seal.decrypt failed: ciphertext is invalid".into());
+        }
+        let encrypted_key = &data[2..2 + key_length];
+        let offset = 2 + key_length;
+        let nonce = &data[offset..offset + 16];
+        let tag = &data[offset + 16..offset + 48];
+        let ciphertext = &data[offset + 48..];
+        let data_key = rsa_decrypt(&secret_key[SEAL_SECRET_PREFIX.len()..], encrypted_key)?;
+        let mut mac_input = nonce.to_vec();
+        mac_input.extend_from_slice(ciphertext);
+        let expected = hmac_raw(&data_key, &mac_input, "sha256")?;
+        if !constant_time_equal(&expected, tag) {
+            return Err("seal.decrypt failed: authentication failed".into());
+        }
+        return aes_ctr(ciphertext, &data_key, nonce);
+    }
+    if public_key != secret_key {
+        return Err("seal.decrypt failed: invalid derived keypair".into());
+    }
+    v3_decrypt(data, secret_key, b"seal")
+        .map_err(|_| "seal.decrypt failed: authentication failed".to_string())
+}
+
+pub(crate) fn sign_detached_create(data: &[u8], secret_key: &[u8]) -> Result<Vec<u8>, String> {
+    if secret_key.starts_with(SIGN_SECRET_PREFIX) {
+        return rsa_sign(&secret_key[SIGN_SECRET_PREFIX.len()..], data);
+    }
+    hmac_raw(secret_key, data, "sha256")
+}
+
+pub(crate) fn sign_detached_verify(data: &[u8], signature: &[u8], public_key: &[u8]) -> bool {
+    if public_key.starts_with(SIGN_PUBLIC_PREFIX) {
+        return rsa_verify(&public_key[SIGN_PUBLIC_PREFIX.len()..], data, signature)
+            .unwrap_or(false);
+    }
+    match hmac_raw(public_key, data, "sha256") {
+        Ok(expected) => constant_time_equal(&expected, signature),
+        Err(_) => false,
+    }
+}
+
+pub(crate) fn sign_create(data: &[u8], secret_key: &[u8]) -> Result<Vec<u8>, String> {
+    let signature = sign_detached_create(data, secret_key)?;
+    if signature.len() > u16::MAX as usize {
+        return Err("signature is too large".into());
+    }
+    let mut output = Vec::with_capacity(2 + signature.len() + data.len());
+    output.extend_from_slice(&encode_length(signature.len()));
+    output.extend_from_slice(&signature);
+    output.extend_from_slice(data);
+    Ok(output)
+}
+
+pub(crate) fn sign_open(data: &[u8], public_key: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() < 2 {
+        return Err("sign.open failed: signed data is invalid".into());
+    }
+    let signature_length = decode_length(data).unwrap_or(0);
+    if signature_length == 0 || data.len() < 2 + signature_length {
+        return Err("sign.open failed: signed data is invalid".into());
+    }
+    let signature = &data[2..2 + signature_length];
+    let message = &data[2 + signature_length..];
+    if !sign_detached_verify(message, signature, public_key) {
+        return Err("sign.open failed: signature verification failed".into());
+    }
+    Ok(message.to_vec())
+}
+
+fn user_key(mode: u8, extra: Option<&[u8]>, hwid: &[u8]) -> Result<Vec<u8>, String> {
+    let mut base = Vec::new();
+    base.extend_from_slice(b"synapse-x-user-v3:");
+    base.extend_from_slice(mode.to_string().as_bytes());
+    base.push(b':');
+    base.extend_from_slice(hwid);
+    if let Some(extra) = extra {
+        base.push(0);
+        base.extend_from_slice(extra);
+    }
+    blake2b(&base, b"", 32)
+}
+
+pub(crate) fn user_encrypt(data: &[u8], mode: u8, extra: Option<&[u8]>, hwid: &[u8]) -> Result<Vec<u8>, String> {
+    let envelope = v3_encrypt(data, &user_key(mode, extra, hwid)?, format!("user:{mode}").as_bytes())?;
+    let mut output = Vec::with_capacity(1 + envelope.len());
+    output.push(mode);
+    output.extend_from_slice(&envelope);
+    Ok(output)
+}
+
+pub(crate) fn user_decrypt(ciphertext: &[u8], extra: Option<&[u8]>, hwid: &[u8]) -> Result<Vec<u8>, String> {
+    if ciphertext.len() < 2 {
+        return Err("syn.crypt.user.decrypt expects ciphertext".into());
+    }
+    let mode = ciphertext[0];
+    if mode > 2 {
+        return Err("syn.crypt.user.decrypt failed: ciphertext is invalid".into());
+    }
+    v3_decrypt(&ciphertext[1..], &user_key(mode, extra, hwid)?, format!("user:{mode}").as_bytes())
+        .map_err(|_| "syn.crypt.user.decrypt failed: authentication failed".to_string())
 }
 
 fn aes_cbc(input: &[u8], key: &[u8], iv: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
@@ -739,6 +1137,252 @@ unsafe extern "sysv64" fn pbkdf2_callback(lua_state: usize) -> i32 {
     result_string(lua_state, result)
 }
 
+unsafe extern "sysv64" fn hmac_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| {
+        let key = string_arg(lua_state, 1).ok_or("hmac expects key and text")?;
+        let data = string_arg(lua_state, 2).ok_or("hmac expects key and text")?;
+        let algorithm = optional_string_arg(lua_state, 3)?
+            .unwrap_or_else(|| b"sha256".to_vec());
+        let algorithm = std::str::from_utf8(&algorithm).map_err(|_| "invalid hmac algorithm")?;
+        hmac_raw(&key, &data, algorithm)
+    })();
+    fs.restore();
+    result_string(lua_state, result)
+}
+
+unsafe extern "sysv64" fn hex_encode_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = string_arg(lua_state, 1).ok_or_else(|| "hex.encode expects a string".to_string())
+        .map(|data| hex_encode(&data).into_bytes());
+    fs.restore();
+    result_string(lua_state, result)
+}
+
+unsafe extern "sysv64" fn hex_decode_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = string_arg(lua_state, 1).ok_or_else(|| "hex.decode expects a string".to_string())
+        .and_then(|data| hex_decode(&data));
+    fs.restore();
+    result_string(lua_state, result)
+}
+
+unsafe extern "sysv64" fn url_encode_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = string_arg(lua_state, 1).ok_or_else(|| "url.encode expects a string".to_string())
+        .map(|data| url_encode(&data));
+    fs.restore();
+    result_string(lua_state, result)
+}
+
+unsafe extern "sysv64" fn url_decode_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = string_arg(lua_state, 1).ok_or_else(|| "url.decode expects a string".to_string())
+        .map(|data| url_decode(&data));
+    fs.restore();
+    result_string(lua_state, result)
+}
+
+unsafe extern "sysv64" fn constant_time_equal_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| {
+        let left = string_arg(lua_state, 1).ok_or("expected first string argument")?;
+        let right = string_arg(lua_state, 2).ok_or("expected second string argument")?;
+        Ok(constant_time_equal(&left, &right))
+    })();
+    fs.restore();
+    result_bool(lua_state, result)
+}
+
+unsafe extern "sysv64" fn v3_encrypt_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| {
+        let data = string_arg(lua_state, 1).ok_or("expected data string")?;
+        let key = string_arg(lua_state, 2).ok_or("expected key string")?;
+        let additional = optional_string_arg(lua_state, 3)?.unwrap_or_default();
+        v3_encrypt(&data, &key, &additional)
+    })();
+    fs.restore();
+    result_string(lua_state, result)
+}
+
+unsafe extern "sysv64" fn v3_decrypt_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| {
+        let data = string_arg(lua_state, 1).ok_or("expected ciphertext string")?;
+        let key = string_arg(lua_state, 2).ok_or("expected key string")?;
+        let additional = optional_string_arg(lua_state, 3)?.unwrap_or_default();
+        v3_decrypt(&data, &key, &additional)
+    })();
+    fs.restore();
+    result_string(lua_state, result)
+}
+
+unsafe extern "sysv64" fn user_sign_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = string_arg(lua_state, 1).ok_or_else(|| "expected data string".to_string())
+        .and_then(|data| user_sign(&data));
+    fs.restore();
+    result_string(lua_state, result)
+}
+
+unsafe extern "sysv64" fn user_verify_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| {
+        let data = string_arg(lua_state, 1).ok_or("expected data string")?;
+        let signature = string_arg(lua_state, 2).ok_or("expected signature string")?;
+        user_verify(&data, &signature)
+    })();
+    fs.restore();
+    result_bool(lua_state, result)
+}
+
+unsafe extern "sysv64" fn derive_expand_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| {
+        let master = string_arg(lua_state, 1).ok_or("expected master string")?;
+        let message = string_arg(lua_state, 2).ok_or("expected message string")?;
+        let length = number_arg(lua_state, 3).ok_or("expected output length")?;
+        derive_expand(&master, &message, length)
+    })();
+    fs.restore();
+    result_string(lua_state, result)
+}
+
+unsafe extern "sysv64" fn custom_hash_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| {
+        let algorithm = string_arg(lua_state, 1).ok_or("expected algorithm string")?;
+        let data = string_arg(lua_state, 2).ok_or("expected data string")?;
+        let algorithm = std::str::from_utf8(&algorithm).map_err(|_| "invalid algorithm")?;
+        hash_raw(&data, algorithm)
+    })();
+    fs.restore();
+    result_string(lua_state, result)
+}
+
+unsafe extern "sysv64" fn custom_encrypt_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| {
+        let cipher = string_arg(lua_state, 1).ok_or("expected cipher string")?;
+        let data = string_arg(lua_state, 2).ok_or("expected data string")?;
+        let key = string_arg(lua_state, 3).ok_or("expected key string")?;
+        let iv = string_arg(lua_state, 4).ok_or("expected IV string")?;
+        let cipher = std::str::from_utf8(&cipher).map_err(|_| "invalid cipher name")?;
+        custom_encrypt(cipher, &data, &key, &iv)
+    })();
+    fs.restore();
+    result_string(lua_state, result)
+}
+
+unsafe extern "sysv64" fn custom_decrypt_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| {
+        let cipher = string_arg(lua_state, 1).ok_or("expected cipher string")?;
+        let data = string_arg(lua_state, 2).ok_or("expected ciphertext string")?;
+        let key = string_arg(lua_state, 3).ok_or("expected key string")?;
+        let iv = string_arg(lua_state, 4).ok_or("expected IV string")?;
+        let cipher = std::str::from_utf8(&cipher).map_err(|_| "invalid cipher name")?;
+        custom_decrypt(cipher, &data, &key, &iv)
+    })();
+    fs.restore();
+    result_string(lua_state, result)
+}
+
+unsafe extern "sysv64" fn seal_encrypt_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| {
+        let data = string_arg(lua_state, 1).ok_or("expected data string")?;
+        let public = string_arg(lua_state, 2).ok_or("expected public key string")?;
+        seal_encrypt(&data, &public)
+    })();
+    fs.restore();
+    result_string(lua_state, result)
+}
+
+unsafe extern "sysv64" fn seal_decrypt_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| {
+        let data = string_arg(lua_state, 1).ok_or("expected ciphertext string")?;
+        let public = string_arg(lua_state, 2).ok_or("expected public key string")?;
+        let secret = string_arg(lua_state, 3).ok_or("expected secret key string")?;
+        seal_decrypt(&data, &public, &secret)
+    })();
+    fs.restore();
+    result_string(lua_state, result)
+}
+
+unsafe extern "sysv64" fn sign_detached_create_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| {
+        let data = string_arg(lua_state, 1).ok_or("expected data string")?;
+        let secret = string_arg(lua_state, 2).ok_or("expected secret key string")?;
+        sign_detached_create(&data, &secret)
+    })();
+    fs.restore();
+    result_string(lua_state, result)
+}
+
+unsafe extern "sysv64" fn sign_detached_verify_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| -> Result<bool, String> {
+        let data = string_arg(lua_state, 1).ok_or("expected data string")?;
+        let signature = string_arg(lua_state, 2).ok_or("expected signature string")?;
+        let public = string_arg(lua_state, 3).ok_or("expected public key string")?;
+        Ok(sign_detached_verify(&data, &signature, &public))
+    })();
+    fs.restore();
+    result_bool(lua_state, result)
+}
+
+unsafe extern "sysv64" fn sign_create_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| {
+        let data = string_arg(lua_state, 1).ok_or("expected data string")?;
+        let secret = string_arg(lua_state, 2).ok_or("expected secret key string")?;
+        sign_create(&data, &secret)
+    })();
+    fs.restore();
+    result_string(lua_state, result)
+}
+
+unsafe extern "sysv64" fn sign_open_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| {
+        let data = string_arg(lua_state, 1).ok_or("expected signed data string")?;
+        let public = string_arg(lua_state, 2).ok_or("expected public key string")?;
+        sign_open(&data, &public)
+    })();
+    fs.restore();
+    result_string(lua_state, result)
+}
+
+unsafe extern "sysv64" fn user_encrypt_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| {
+        let data = string_arg(lua_state, 1).ok_or("expected data string")?;
+        let mode = number_arg(lua_state, 2).ok_or("expected mode number")?;
+        let mode = u8::try_from(mode).map_err(|_| "invalid user encryption mode")?;
+        let extra = optional_string_arg(lua_state, 3)?;
+        let hwid = optional_string_arg(lua_state, 4)?.unwrap_or_default();
+        user_encrypt(&data, mode, extra.as_deref(), &hwid)
+    })();
+    fs.restore();
+    result_string(lua_state, result)
+}
+
+unsafe extern "sysv64" fn user_decrypt_callback(lua_state: usize) -> i32 {
+    let fs = FsRestore::new();
+    let result = (|| {
+        let data = string_arg(lua_state, 1).ok_or("expected ciphertext string")?;
+        let extra = optional_string_arg(lua_state, 2)?;
+        let hwid = optional_string_arg(lua_state, 3)?.unwrap_or_default();
+        user_decrypt(&data, extra.as_deref(), &hwid)
+    })();
+    fs.restore();
+    result_string(lua_state, result)
+}
+
 unsafe extern "sysv64" fn rsa_keygen_callback(lua_state: usize) -> i32 {
     let fs = FsRestore::new();
     let result = rsa_keygen();
@@ -793,8 +1437,10 @@ unsafe extern "sysv64" fn zstd_compress_callback(lua_state: usize) -> i32 {
     let fs = FsRestore::new();
     let result: Result<Vec<u8>, String> = (|| {
         let data = string_arg(lua_state, 1).ok_or("zstdcompress expects a string".to_string())?;
-        let level = level_arg(lua_state)?;
-        zstd::bulk::compress(&data, level).map_err(|error| format!("zstdcompress failed: {error}"))
+        let _level = level_arg(lua_state)?;
+        // Pure-Rust framing; the level is accepted but has no effect because
+        // the encoder emits uncompressed raw/RLE blocks.
+        Ok(crate::native::zstd_codec::compress(&data))
     })();
     fs.restore();
     result_string(lua_state, result)
@@ -804,19 +1450,7 @@ unsafe extern "sysv64" fn zstd_decompress_callback(lua_state: usize) -> i32 {
     let result: Result<Vec<u8>, String> = (|| {
         const MAX_DECOMPRESSED: usize = 256 * 1024 * 1024;
         let data = string_arg(lua_state, 1).ok_or("zstddecompress expects a string".to_string())?;
-        let mut decoder = zstd::stream::read::Decoder::new(&data[..])
-            .map_err(|_| "invalid zstd data".to_string())?;
-        let mut output = Vec::new();
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            let read = decoder.read(&mut buffer).map_err(|_| "invalid zstd data".to_string())?;
-            if read == 0 { break; }
-            if output.len().saturating_add(read) > MAX_DECOMPRESSED {
-                return Err("zstd payload too large".to_string());
-            }
-            output.extend_from_slice(&buffer[..read]);
-        }
-        Ok(output)
+        crate::native::zstd_codec::decompress_bounded(&data, MAX_DECOMPRESSED)
     })();
     fs.restore();
     result_string(lua_state, result)
@@ -835,6 +1469,28 @@ pub fn register() -> Result<(), String> {
         ("__synx_zstd_decompress_raw", zstd_decompress_callback),
         ("__synx_blake2b_raw", blake2b_callback),
         ("__synx_blake2s_raw", blake2s_callback),
+        ("__synx_hmac", hmac_callback),
+        ("__synx_hex_encode", hex_encode_callback),
+        ("__synx_hex_decode", hex_decode_callback),
+        ("__synx_url_encode", url_encode_callback),
+        ("__synx_url_decode", url_decode_callback),
+        ("__synx_constant_time_equal", constant_time_equal_callback),
+        ("__synx_v3crypt_encrypt_raw", v3_encrypt_callback),
+        ("__synx_v3crypt_decrypt_raw", v3_decrypt_callback),
+        ("__synx_user_sign_raw", user_sign_callback),
+        ("__synx_user_verify_raw", user_verify_callback),
+        ("__synx_derive_expand_raw", derive_expand_callback),
+        ("__synx_custom_hash_raw", custom_hash_callback),
+        ("__synx_custom_encrypt_raw", custom_encrypt_callback),
+        ("__synx_custom_decrypt_raw", custom_decrypt_callback),
+        ("__synx_seal_encrypt_raw", seal_encrypt_callback),
+        ("__synx_seal_decrypt_raw", seal_decrypt_callback),
+        ("__synx_sign_detached_create_raw", sign_detached_create_callback),
+        ("__synx_sign_detached_verify_raw", sign_detached_verify_callback),
+        ("__synx_sign_create_raw", sign_create_callback),
+        ("__synx_sign_open_raw", sign_open_callback),
+        ("__synx_user_encrypt_raw", user_encrypt_callback),
+        ("__synx_user_decrypt_raw", user_decrypt_callback),
         ("__synx_crypto_pbkdf2_raw", pbkdf2_callback),
         ("__synx_crypto_seal_keygen_raw", rsa_keygen_callback),
         ("__synx_crypto_seal_encrypt_raw", rsa_encrypt_callback),
@@ -969,6 +1625,192 @@ mod tests {
             "632c2812e46d4604102ba7618e9d6d7d2f8128f6266b4a03264d2a0460b7dcb3");
         assert_eq!(hex_encode(&pbkdf2_hmac_sha256(b"password", b"salt", 1000, 64).unwrap()),
             "632c2812e46d4604102ba7618e9d6d7d2f8128f6266b4a03264d2a0460b7dcb388b3b1131f741bcbeb02541c8c2e97bd8bed62ab6425542e45512b7312f440eb");
+    }
+
+    fn reference_hmac(key: &[u8], data: &[u8], block: usize,
+        digest: impl Fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
+        let key = if key.len() > block { digest(key) } else { key.to_vec() };
+        let mut padded = vec![0u8; block];
+        padded[..key.len()].copy_from_slice(&key);
+        let mut inner = padded.iter().map(|byte| byte ^ 0x36).collect::<Vec<_>>();
+        inner.extend_from_slice(data);
+        let inner = digest(&inner);
+        let mut outer = padded.iter().map(|byte| byte ^ 0x5c).collect::<Vec<_>>();
+        outer.extend_from_slice(&inner);
+        digest(&outer)
+    }
+
+    #[test]
+    fn hmac_known_vectors() {
+        // RFC 4231 test case 1: 20-byte 0x0b key.
+        let key = [0x0bu8; 20];
+        assert_eq!(hex_encode(&hmac_raw(&key, b"Hi There", "sha256").unwrap()),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+        assert_eq!(hex_encode(&hmac_raw(&key, b"Hi There", "sha384").unwrap()),
+            "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6");
+        assert_eq!(hex_encode(&hmac_raw(&key, b"Hi There", "sha512").unwrap()),
+            "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854");
+        // RFC 4231 test case 2.
+        assert_eq!(hex_encode(&hmac_raw(b"Jefe", b"what do ya want for nothing?", "sha256").unwrap()),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+        // RFC 2202 vectors for the CNG-backed hashes.
+        assert_eq!(hex_encode(&hmac_raw(b"Jefe", b"what do ya want for nothing?", "md5").unwrap()),
+            "750c783e6ab0b503eaa86e310a5db738");
+        assert_eq!(hex_encode(&hmac_raw(b"Jefe", b"what do ya want for nothing?", "sha1").unwrap()),
+            "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79");
+        // RFC 4231 test case 6: a key longer than the block is hashed first.
+        let long_key = [0xaau8; 131];
+        assert_eq!(hex_encode(&hmac_raw(&long_key,
+            b"Test Using Larger Than Block-Size Key - Hash Key First", "sha256").unwrap()),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+        assert_eq!(hex_encode(&hmac_raw(&[0xaau8; 80],
+            b"Test Using Larger Than Block-Size Key - Hash Key First", "sha1").unwrap()),
+            "aa4ae5e15272d00e95705637ce8a3b55ed402112");
+    }
+
+    #[test]
+    fn hmac_sponge_block_sizes() {
+        let key = b"key";
+        let data = b"data";
+        for (name, block, digest_size) in [
+            ("sha3-224", 144usize, 28usize),
+            ("sha3-256", 136, 32),
+            ("sha3-384", 104, 48),
+            ("sha3-512", 72, 64),
+        ] {
+            let expected = reference_hmac(key, data, block, |input| hash_raw(input, name).unwrap());
+            let actual = hmac_raw(key, data, name).unwrap();
+            assert_eq!(actual, expected, "{name}");
+            assert_eq!(actual.len(), digest_size, "{name}");
+        }
+        let expected = reference_hmac(key, data, 64, |input| hash_raw(input, "blake2b").unwrap());
+        assert_eq!(hmac_raw(key, data, "blake2b").unwrap(), expected);
+    }
+
+    #[test]
+    fn hex_and_url_codecs() {
+        let sample = b"\x00\x01\xfe\xffabc";
+        assert_eq!(hex_encode(sample), "0001feff616263");
+        assert_eq!(hex_decode(hex_encode(sample).as_bytes()).unwrap(), sample);
+        assert!(hex_decode(b"0g").is_err());
+        assert!(hex_decode(b"abc").is_err());
+        assert_eq!(url_encode(b"a b/c?d=1&x"), b"a%20b%2Fc%3Fd%3D1%26x");
+        assert_eq!(url_decode(b"a%20b%2Fc%3Fd%3D1%26x"), b"a b/c?d=1&x");
+        assert_eq!(url_decode(b"%zz%2%"), b"%zz%2%");
+        assert_eq!(url_decode(b"%41%42"), b"AB");
+        assert_eq!(url_encode(b"-_.~"), b"-_.~");
+    }
+
+    #[test]
+    fn v3crypt_envelope_roundtrip() {
+        let key = b"a short key";
+        let message = b"secret message";
+        let sealed = v3_encrypt(message, key, b"").unwrap();
+        assert_eq!(sealed.len(), 16 + 32 + message.len());
+        assert_eq!(v3_decrypt(&sealed, key, b"").unwrap(), message);
+        assert_ne!(v3_encrypt(message, key, b"").unwrap(), sealed);
+        let mut tampered = sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(v3_decrypt(&tampered, key, b"").is_err());
+        assert!(v3_decrypt(&sealed, key, b"other").is_err());
+        assert!(v3_decrypt(&sealed[..47], key, b"").is_err());
+        let with_additional = v3_encrypt(message, key, b"associated").unwrap();
+        assert_eq!(v3_decrypt(&with_additional, key, b"associated").unwrap(), message);
+        assert!(v3_decrypt(&with_additional, key, b"").is_err());
+        assert_eq!(v3_decrypt(&v3_encrypt(b"x", b"short", b"").unwrap(), b"short", b"").unwrap(), b"x");
+    }
+
+    #[test]
+    fn user_signatures_verify() {
+        let signature = user_sign(b"payload").unwrap();
+        assert_eq!(signature.len(), 32);
+        assert!(user_verify(b"payload", &signature).unwrap());
+        assert!(!user_verify(b"payload2", &signature).unwrap());
+        assert_eq!(user_sign(b"payload").unwrap(), signature);
+    }
+
+    #[test]
+    fn derive_expand_counter_layout() {
+        let master = b"master";
+        let message = b"message";
+        let derived = derive_expand(master, message, 48).unwrap();
+        assert_eq!(derived.len(), 48);
+        assert_eq!(derive_expand(master, message, 48).unwrap(), derived);
+        assert_ne!(derive_expand(master, b"other", 48).unwrap(), derived);
+        assert_ne!(derive_expand(b"other", message, 48).unwrap(), derived);
+        let key = Sha256::digest(master);
+        assert_eq!(&derived[..48], &blake2b(&[&0u64.to_be_bytes()[..], message].concat(), &key, 48).unwrap()[..]);
+        let long = derive_expand(master, message, 80).unwrap();
+        assert_eq!(&long[..64], &blake2b(&[&0u64.to_be_bytes()[..], message].concat(), &key, 64).unwrap()[..]);
+        assert_eq!(&long[64..], &blake2b(&[&1u64.to_be_bytes()[..], message].concat(), &key, 16).unwrap()[..]);
+        assert!(derive_expand(master, message, 0).is_err());
+        assert!(derive_expand(master, message, 1025).is_err());
+    }
+
+    #[test]
+    fn custom_cipher_roundtrip_and_tamper() {
+        let key = b"0123456789ABCDEF0123456789ABCDEF";
+        let iv = b"Agd13KuKIL2$";
+        for cipher in ["aes-gcm", "aes_cbc", "blowfish_cfb"] {
+            let sealed = custom_encrypt(cipher, b"hi gamers!", key, iv).unwrap();
+            assert_eq!(custom_decrypt(cipher, &sealed, key, iv).unwrap(), b"hi gamers!");
+            let mut tampered = sealed.clone();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 1;
+            assert!(custom_decrypt(cipher, &tampered, key, iv).is_err());
+        }
+        assert!(custom_encrypt("rot13", b"x", key, iv).is_err());
+        assert!(custom_decrypt("aes-gcm", b"short", key, iv).is_err());
+    }
+
+    #[test]
+    fn seal_and_sign_roundtrip() {
+        let (public, private) = rsa_keygen().unwrap();
+        let public = [b"SYNSL-PUB1:".as_slice(), public.as_slice()].concat();
+        let private = [b"SYNSL-SEC1:".as_slice(), private.as_slice()].concat();
+        let sealed = seal_encrypt(b"sealed data", &public).unwrap();
+        assert_eq!(seal_decrypt(&sealed, &public, &private).unwrap(), b"sealed data");
+        let mut tampered = sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(seal_decrypt(&tampered, &public, &private).is_err());
+        let derived = seal_encrypt(b"derived", b"my-seal-key").unwrap();
+        assert_eq!(seal_decrypt(&derived, b"my-seal-key", b"my-seal-key").unwrap(), b"derived");
+        assert!(seal_decrypt(&derived, b"other", b"other").is_err());
+
+        let (sign_public, sign_private) = rsa_keygen().unwrap();
+        let sign_public = [b"SYNSG-PUB1:".as_slice(), sign_public.as_slice()].concat();
+        let sign_private = [b"SYNSG-SEC1:".as_slice(), sign_private.as_slice()].concat();
+        let detached = sign_detached_create(b"message", &sign_private).unwrap();
+        assert!(sign_detached_verify(b"message", &detached, &sign_public));
+        assert!(!sign_detached_verify(b"other", &detached, &sign_public));
+        let combined = sign_create(b"message", &sign_private).unwrap();
+        assert_eq!(sign_open(&combined, &sign_public).unwrap(), b"message");
+        assert!(sign_open(&[&combined[..combined.len() - 1], b"!".as_slice()].concat(), &sign_public).is_err());
+        let hmac_signature = sign_detached_create(b"dm", b"seed").unwrap();
+        assert!(sign_detached_verify(b"dm", &hmac_signature, b"seed"));
+        assert_eq!(sign_open(&sign_create(b"dm", b"seed").unwrap(), b"seed").unwrap(), b"dm");
+    }
+
+    #[test]
+    fn user_envelope_roundtrip() {
+        let sealed = user_encrypt(b"user secret", 2, Some(b"extra"), b"HWID").unwrap();
+        assert_eq!(sealed[0], 2);
+        assert_eq!(user_decrypt(&sealed, Some(b"extra"), b"HWID").unwrap(), b"user secret");
+        assert!(user_decrypt(&sealed, Some(b"wrong"), b"HWID").is_err());
+        assert!(user_decrypt(&sealed, Some(b"extra"), b"OTHER").is_err());
+        let plain = user_encrypt(b"n", 0, None, b"").unwrap();
+        assert_eq!(user_decrypt(&plain, None, b"").unwrap(), b"n");
+        assert!(user_decrypt(b"\x03", None, b"").is_err());
+    }
+
+    #[test]
+    fn constant_time_comparison() {
+        assert!(constant_time_equal(b"same", b"same"));
+        assert!(!constant_time_equal(b"same", b"diff"));
+        assert!(!constant_time_equal(b"short", b"longer"));
+        assert!(constant_time_equal(b"", b""));
     }
 
     #[test]

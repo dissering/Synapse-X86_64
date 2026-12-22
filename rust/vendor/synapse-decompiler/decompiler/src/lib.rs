@@ -2901,5 +2901,21 @@ mod perf_bench {
             "bench {path}: best {best:?} over {iterations} runs, {} bytes source",
             source.len()
         );
+        let source_path = std::env::var("SYNAPSE_DECOMPILE_BENCH_OUT")
+            .unwrap_or_else(|_| format!("{path}.src"));
+        std::fs::write(&source_path, &source).expect("write benchmark source");
+        eprintln!("bench source: {source_path}");
+        if std::env::var_os("MEDAL_PROF").is_some() {
+            let mut phases = ast::prof::snapshot();
+            phases.sort_by_key(|&(_, nanos)| std::cmp::Reverse(nanos));
+            for (phase, nanos) in phases {
+                if nanos != 0 {
+                    eprintln!("  {phase:<28} {:>10.3} ms", nanos as f64 / 1e6);
+                }
+            }
+        }
+        if std::env::var_os("MEDAL_PROFILE_JSON").is_some() {
+            crate::profile::write_json().expect("write profile json");
+        }
     }
 }

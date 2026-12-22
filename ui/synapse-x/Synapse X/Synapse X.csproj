@@ -68,18 +68,19 @@
        runs only once per build: one before R2R, one right before bundling (R2R
        re-adds runtime pack files). -->
   <PropertyGroup>
-    <UnusedWpfFilePattern>^(Microsoft\.Web\.WebView2\.Wpf|PresentationFramework(-[^.]+)?(\.[^.]+)?|PresentationCore|PresentationUI|PresentationNative_cor3|ReachFramework|System\.Printing|System\.Xaml|System\.Windows\.Input\.Manipulations|System\.Windows\.Presentation|UIAutomation.*|WindowsBase|WindowsFormsIntegration|System\.IO\.Packaging|DirectWriteForwarder|wpfgfx_cor3|D3DCompiler_47_cor3|PenImc_cor3)$</UnusedWpfFilePattern>
+    <UnusedWpfFilePattern>^(Microsoft\.Web\.WebView2\.Wpf|PresentationFramework(-[^.]+)?(\.[^.]+)?|PresentationCore|PresentationUI|PresentationNative_cor3|ReachFramework|System\.Printing|System\.Xaml|System\.Windows|System\.Windows\.Controls\.Ribbon|System\.Windows\.Input\.Manipulations|System\.Windows\.Presentation|UIAutomation.*|WindowsBase|WindowsFormsIntegration|System\.IO\.Packaging|DirectWriteForwarder|wpfgfx_cor3|D3DCompiler_47_cor3|PenImc_cor3)$</UnusedWpfFilePattern>
   </PropertyGroup>
   <Target Name="DropUnusedWpfFilesEarly" AfterTargets="ComputeResolvedFilesToPublishList">
     <ItemGroup>
       <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)"
-                             Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)', '$(UnusedWpfFilePattern)'))" />
+                             Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(ResolvedFileToPublish.Filename)', '$(UnusedWpfFilePattern)'))" />
     </ItemGroup>
   </Target>
-  <Target Name="DropUnusedWpfFilesBeforeBundle" BeforeTargets="_ComputeFilesToBundle">
+  <Target Name="DropUnusedWpfFilesBeforeBundle" BeforeTargets="PrepareForBundle">
     <ItemGroup>
-      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)"
-                             Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)', '$(UnusedWpfFilePattern)'))" />
+      <_WpfInBundle Include="@(_FilesToBundle)"
+                    Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(_FilesToBundle.Filename)', '$(UnusedWpfFilePattern)'))" />
+      <_FilesToBundle Remove="@(_WpfInBundle)" />
     </ItemGroup>
   </Target>
 </Project>

@@ -1,0 +1,14 @@
+[package]
+name = "clvm-compiler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "clvm_compiler"
+path = "src/lib.rs"
+
+[dependencies]
+clvm-core = { path = "../clvm-core" }
+clvm-parser = { path = "../clvm-parser" }
+clvm-bytecode = { path = "../clvm-bytecode" }

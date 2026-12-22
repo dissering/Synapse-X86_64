@@ -72,6 +72,39 @@ impl fmt::Display for RuntimeErrorSignal {
     }
 }
 
+/// Unified non-local exit of the VM: a runtime error or a coroutine yield.
+///
+/// The C++ runtime uses two exception types for these; a Rust port carries
+/// them as `Result` error values instead.
+#[derive(Clone, Debug, PartialEq)]
+pub enum VmSignal {
+    /// A runtime error.
+    Error(RuntimeErrorSignal),
+    /// A coroutine yield in flight.
+    Yield(RuntimeYieldSignal),
+}
+
+impl From<RuntimeErrorSignal> for VmSignal {
+    fn from(value: RuntimeErrorSignal) -> Self {
+        VmSignal::Error(value)
+    }
+}
+
+impl From<RuntimeYieldSignal> for VmSignal {
+    fn from(value: RuntimeYieldSignal) -> Self {
+        VmSignal::Yield(value)
+    }
+}
+
+impl fmt::Display for VmSignal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VmSignal::Error(e) => write!(f, "{e}"),
+            VmSignal::Yield(_) => f.write_str("yield"),
+        }
+    }
+}
+
 /// Outcome of running a chunk or calling a function, mirroring `clvm::CallResult`.
 #[derive(Clone, Debug)]
 pub struct CallResult {

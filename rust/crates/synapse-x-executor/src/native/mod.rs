@@ -42,3 +42,4 @@ pub(crate) mod signal;
 pub(crate) mod teleport;
 pub(crate) mod websocket;
 pub(crate) mod window;
+pub(crate) mod zstd_codec;

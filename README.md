@@ -25,7 +25,7 @@ Windows x86-64 Synapse X release packaged as a single `Synapse.X.exe`, with the 
 
 | Requirement | Notes |
 | --- | --- |
-| Windows 10/11 x64 | Administrator rights required; the EXE requests elevation through UAC |
+| Windows 10/11 x64 | Runs as the invoking user; no elevation is requested |
 | [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) | Runs the UI |
 | [Rust](https://www.rust-lang.org/tools/install) 1.85+ | With Cargo and the `clippy` component |
 | [Visual Studio 2022 C++ Build Tools](https://visualstudio.microsoft.com/vs/community/) | x64 C++ tools |
@@ -75,6 +75,24 @@ Run from the repository root in PowerShell:
    ```powershell
    .\build-ui.ps1 -SkipNativeBuild -RuntimeDll .\rust\target\release\synapse_x_executor.dll
    ```
+
+### CLVM (Rust)
+
+The Luau compiler and register VM (CLVM) is the Rust mirror in `rust/crates/clvm-*`; the C++ tree is retired. From `rust/`:
+
+```powershell
+cargo test -p clvm-lexer -p clvm-parser -p clvm-core -p clvm-bytecode -p clvm-compiler -p clvm-vm -p clvm-stdlib
+cargo run --release -p clvm-cli -- --tests
+```
+
+The conformance suite prints `CLVM conformance: 386/386 passed, 0 failed`.
+
+The Roblox bridge that hosted the C++ environment is the Rust mirror in
+`rust/crates/roblox-bridge`; the C++ copy is retired. From `rust/`:
+
+```powershell
+cargo test -p roblox-bridge
+```
 
 ### Build output
 

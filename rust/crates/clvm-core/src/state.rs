@@ -7,7 +7,7 @@ use std::mem::size_of;
 use crate::error::RuntimeErrorSignal;
 use crate::frame::{CoStatus, GCCoroutine};
 use crate::gc::{GCColor, GcData, GcHeader, GcKind, GcRef};
-use crate::native::{GCNative, NativeDyn, NativeFunc};
+use crate::native::{GCNative, NativeFunc};
 use crate::objects::{GCBuffer, GCString, UserdataPayload, USERDATA};
 use crate::proto::GCProto;
 use crate::table::GCTable;
@@ -690,6 +690,7 @@ impl VMState {
     pub fn co_push(&mut self, co: GcRef, v: Value) -> usize {
         let top = self.co_top(co);
         self.co_set(co, top, v);
+        self.co_set_top(co, top + 1);
         top
     }
 

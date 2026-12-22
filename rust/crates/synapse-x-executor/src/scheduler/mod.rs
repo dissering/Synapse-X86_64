@@ -157,6 +157,10 @@ fn install() -> Result<(), String> {
 
 pub fn submit(run: impl FnOnce() -> ResultPair + Send + 'static) -> Result<ResultPair, String> {
     install()?;
+    dispatch(run)
+}
+
+fn dispatch(run: impl FnOnce() -> ResultPair + Send + 'static) -> Result<ResultPair, String> {
     let (tx, rx) = mpsc::sync_channel(1);
     {
         let mut slot = PENDING.lock().unwrap_or_else(|p| p.into_inner());
@@ -167,8 +171,10 @@ pub fn submit(run: impl FnOnce() -> ResultPair + Send + 'static) -> Result<Resul
         *slot = Some(Pending { run: Box::new(run), reply: tx });
     }
     let result = rx.recv().map_err(|_| "VM scheduler reply channel closed".to_string());
-    crate::logging::trace::info(&format!("job FS before={:#x} after={:#x}",
-        HOOK_FS_BEFORE.load(Ordering::Acquire), HOOK_FS_AFTER.load(Ordering::Acquire)));
+    let (before, after) = (HOOK_FS_BEFORE.load(Ordering::Acquire), HOOK_FS_AFTER.load(Ordering::Acquire));
+    if before != after {
+        crate::logging::trace::info(&format!("job FS before={before:#x} after={after:#x}"));
+    }
     result
 }
 
@@ -187,4 +193,58 @@ pub fn uninstall() -> bool {
         std::thread::sleep(Duration::from_millis(10));
     }
     false
+}
+
+#[cfg(test)]
+mod latency {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    /// Stand-in for a live script job: the benchmark exercises the real
+    /// dispatch handoff and step_hook bookkeeping without a guest process.
+    const FAKE_JOB: usize = 0x1000_2000;
+    const ITERATIONS: usize = 100;
+
+    #[test]
+    #[ignore = "latency benchmark; requires no guest; run with --ignored --nocapture"]
+    fn latency_dispatch_handoff() {
+        let log = std::env::temp_dir().join("synx-latency-dispatch.log");
+        std::env::set_var("ELIXIR_EXEC_LOG", &log);
+        crate::logging::trace::init("latency benchmark");
+        HOOKED_JOB.store(FAKE_JOB, Ordering::Release);
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let helper = std::thread::spawn(move || {
+            while go_rx.recv().is_ok() {
+                loop {
+                    if PENDING.lock().unwrap_or_else(|p| p.into_inner()).is_some() { break; }
+                    std::hint::spin_loop();
+                }
+                unsafe { step_hook(FAKE_JOB, 0) };
+            }
+        });
+        for _ in 0..10 {
+            go_tx.send(()).unwrap();
+            dispatch(|| (true, String::new())).expect("warm dispatch");
+        }
+        let mut samples = Vec::with_capacity(ITERATIONS);
+        for _ in 0..ITERATIONS {
+            go_tx.send(()).unwrap();
+            let started = Instant::now();
+            let result = dispatch(|| (true, String::new()));
+            samples.push(started.elapsed().as_nanos());
+            assert!(result.expect("dispatch").0);
+        }
+        drop(go_tx);
+        helper.join().expect("helper thread");
+        HOOKED_JOB.store(0, Ordering::Release);
+        samples.sort_unstable();
+        println!(
+            "dispatch_handoff median_us={:.2} min_us={:.2} p90_us={:.2}",
+            samples[ITERATIONS / 2] as f64 / 1000.0,
+            samples[0] as f64 / 1000.0,
+            samples[ITERATIONS * 9 / 10] as f64 / 1000.0,
+        );
+        black_box(samples.len());
+    }
 }

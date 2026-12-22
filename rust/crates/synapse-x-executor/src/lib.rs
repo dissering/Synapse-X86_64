@@ -6,9 +6,6 @@
 
 #![allow(non_snake_case)]
 
-#[global_allocator]
-static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 mod communication;
 mod logging;
 mod native;
@@ -300,19 +297,26 @@ pub(crate) fn runtime_wrapper_bytecode(name: &str) -> Result<&'static [u8], Stri
     }
 }
 
-                                                                                
+                                                                                 
 pub(crate) fn prewarm_environment_bytecode() -> Result<(), String> {
     let started = std::time::Instant::now();
+    let warm = matches!(RUNTIME_WRAPPER_BYTECODE.get(), Some(Ok(_)));
     bootstrap_bytecode()?;
     hardware_id_bytecode()?;
     prelude_bytecode()?;
     post_http_bytecode()?;
     httpget_guard_bytecode()?;
-    for &name in RUNTIME_WRAPPER_NAMES {
-        runtime_wrapper_bytecode(name)?;
+    if !warm {
+        for &name in RUNTIME_WRAPPER_NAMES {
+            runtime_wrapper_bytecode(name)?;
+        }
     }
-    logging::trace::info(&format!("environment bytecode prepared off VM thread in {} ms",
-        started.elapsed().as_millis()));
+    // Every execute request comes through here; once the bytecode is warm the
+    // only real work is the log write, so report preparation only when it ran.
+    if !warm {
+        logging::trace::info(&format!("environment bytecode prepared off VM thread in {} ms",
+            started.elapsed().as_millis()));
+    }
     Ok(())
 }
 
@@ -361,6 +365,132 @@ fn should_run_environment_stage(installed: Option<u64>, progress: Option<(u64, u
     Ok(true)
 }
 
+fn environment_stage_pending(generation: u64, stage: u8) -> Result<bool, String> {
+    let installed = *ENV_SESSION.lock().unwrap_or_else(|p| p.into_inner());
+    let progress = *ENV_PROGRESS.lock().unwrap_or_else(|p| p.into_inner());
+    should_run_environment_stage(installed, progress, generation, stage)
+}
+
+#[cfg(test)]
+mod latency {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const ITERATIONS: usize = 100;
+
+    #[test]
+    #[ignore = "latency benchmark; run with --ignored --nocapture --test-threads=1"]
+    fn latency_environment_stage_check() {
+        let generation = 7u64;
+        *ENV_SESSION.lock().unwrap_or_else(|p| p.into_inner()) = Some(generation);
+        *ENV_PROGRESS.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        for stage in 1..=ENVIRONMENT_STAGE_COUNT {
+            assert!(!environment_stage_pending(generation, stage).expect("installed stage"));
+        }
+        let mut samples = Vec::with_capacity(ITERATIONS);
+        for _ in 0..ITERATIONS {
+            let started = Instant::now();
+            for stage in 1..=ENVIRONMENT_STAGE_COUNT {
+                black_box(environment_stage_pending(generation, stage).expect("installed stage"));
+            }
+            samples.push(started.elapsed().as_nanos());
+        }
+        *ENV_SESSION.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        samples.sort_unstable();
+        println!(
+            "environment_stage_check stages={} median_us={:.3} min_us={:.3}",
+            ENVIRONMENT_STAGE_COUNT,
+            samples[ITERATIONS / 2] as f64 / 1000.0,
+            samples[0] as f64 / 1000.0,
+        );
+    }
+
+    #[test]
+    #[ignore = "latency benchmark; run with --ignored --nocapture --test-threads=1"]
+    fn latency_prewarm_steady_state() {
+        let log = std::env::temp_dir().join("synx-latency-prewarm.log");
+        std::env::set_var("ELIXIR_EXEC_LOG", &log);
+        logging::trace::init("latency benchmark");
+        prewarm_environment_bytecode().expect("initial prewarm");
+        let mut samples = Vec::with_capacity(ITERATIONS);
+        for _ in 0..ITERATIONS {
+            let started = Instant::now();
+            prewarm_environment_bytecode().expect("steady prewarm");
+            samples.push(started.elapsed().as_nanos());
+        }
+        samples.sort_unstable();
+        println!(
+            "prewarm_steady_state wrappers={} median_us={:.3} min_us={:.3}",
+            RUNTIME_WRAPPER_NAMES.len(),
+            samples[ITERATIONS / 2] as f64 / 1000.0,
+            samples[0] as f64 / 1000.0,
+        );
+    }
+
+    #[test]
+    #[ignore = "latency benchmark; run with --ignored --nocapture --test-threads=1"]
+    fn latency_trace_info_line() {
+        let log = std::env::temp_dir().join("synx-latency-trace.log");
+        std::env::set_var("ELIXIR_EXEC_LOG", &log);
+        logging::trace::init("latency benchmark");
+        let mut samples = Vec::with_capacity(ITERATIONS);
+        for _ in 0..ITERATIONS {
+            let started = Instant::now();
+            logging::trace::info(&format!(
+                "environment bytecode prepared off VM thread in {} ms",
+                started.elapsed().as_millis()
+            ));
+            samples.push(started.elapsed().as_nanos());
+        }
+        samples.sort_unstable();
+        println!(
+            "trace_info_formatted median_us={:.3} min_us={:.3}",
+            samples[ITERATIONS / 2] as f64 / 1000.0,
+            samples[0] as f64 / 1000.0,
+        );
+    }
+
+    #[test]
+    #[ignore = "latency benchmark; run with --ignored --nocapture --test-threads=1"]
+    fn latency_wrapper_lookup_loop() {
+        prewarm_environment_bytecode().expect("initial prewarm");
+        let mut samples = Vec::with_capacity(ITERATIONS);
+        for _ in 0..ITERATIONS {
+            let started = Instant::now();
+            for &name in RUNTIME_WRAPPER_NAMES {
+                black_box(runtime_wrapper_bytecode(name).expect("warm wrapper"));
+            }
+            samples.push(started.elapsed().as_nanos());
+        }
+        samples.sort_unstable();
+        println!(
+            "wrapper_lookup_loop wrappers={} median_us={:.3} min_us={:.3}",
+            RUNTIME_WRAPPER_NAMES.len(),
+            samples[ITERATIONS / 2] as f64 / 1000.0,
+            samples[0] as f64 / 1000.0,
+        );
+    }
+
+    #[test]
+    #[ignore = "latency benchmark; run with --ignored --nocapture --test-threads=1"]
+    fn latency_active_mode() {
+        guest::exec::set_mode(None);
+        let mut samples = Vec::with_capacity(ITERATIONS);
+        for _ in 0..ITERATIONS {
+            let started = Instant::now();
+            black_box(guest::exec::active_mode());
+            samples.push(started.elapsed().as_nanos());
+        }
+        samples.sort_unstable();
+        println!(
+            "active_mode median_us={:.3} min_us={:.3}",
+            samples[ITERATIONS / 2] as f64 / 1000.0,
+            samples[0] as f64 / 1000.0,
+        );
+    }
+}
+
                                                                              
 pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
     if SKIP_ENVIRONMENT.load(AtomicOrdering::SeqCst) {
@@ -370,9 +500,7 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
     if generation == 0 {
         return Err("guest session is not attached".to_string());
     }
-    let installed = *ENV_SESSION.lock().unwrap_or_else(|p| p.into_inner());
-    let progress = *ENV_PROGRESS.lock().unwrap_or_else(|p| p.into_inner());
-    if !should_run_environment_stage(installed, progress, generation, stage)? {
+    if !environment_stage_pending(generation, stage)? {
         return Ok(false);
     }
 

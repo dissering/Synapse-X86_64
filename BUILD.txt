@@ -26,6 +26,16 @@ d87dca357ec377579c12e68651356f7d08fbedfb.
   Pop-Location
   .\build-ui.ps1 -SkipNativeBuild -RuntimeDll .\rust\target\release\synapse_x_executor.dll
 
+The CLVM Luau compiler and register VM is the Rust mirror under
+rust/crates/clvm-*. From rust/:
+  cargo test -p clvm-lexer -p clvm-parser -p clvm-core -p clvm-bytecode -p clvm-compiler -p clvm-vm -p clvm-stdlib
+  cargo run --release -p clvm-cli -- --tests
+The conformance suite prints: CLVM conformance: 386/386 passed, 0 failed.
+
+The Roblox bridge that hosted the C++ environment is the Rust mirror in
+rust/crates/roblox-bridge; the C++ copy is retired. From rust/:
+  cargo test -p roblox-bridge
+
 The final artifact is a single compressed, ReadyToRun file:
 release/Synapse X.exe. The executor DLL and the built-in Synapse v2.7
 decompiler are embedded in the EXE; no sidecar Injector.dll or separate

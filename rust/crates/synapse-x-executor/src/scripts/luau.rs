@@ -123,7 +123,117 @@ fn compile_with_options(source: &str, optimization_level: i32, debug_level: i32)
 }
 
 #[cfg(test)]
+pub(crate) mod latency_support {
+    use std::fmt::Write as _;
+
+    /// A valid, varied Luau module of roughly `target_bytes` bytes.
+    pub(crate) fn representative_script(target_bytes: usize) -> String {
+        let mut out = String::with_capacity(target_bytes + 512);
+        out.push_str("local registry = {}\nlocal cache = {}\n\n");
+        let mut index = 0usize;
+        while out.len() < target_bytes {
+            index += 1;
+            let _ = write!(out, r#"
+local function handler_{index}(value, options)
+    local result = {{ id = {index}, value = value or 0, items = {{}} }}
+    for position = 1, #options do
+        local item = options[position]
+        if type(item) == "table" and item.enabled ~= false then
+            result.items[#result.items + 1] = {{
+                name = tostring(item.name or "item_{index}"),
+                weight = (item.weight or 1) * {index},
+            }}
+        end
+    end
+    registry[{index}] = result
+    cache[result.id] = result
+    return result
+end
+"#);
+        }
+        out.push_str("return registry\n");
+        out
+    }
+
+    pub(crate) fn median_us(samples: &mut [u128]) -> f64 {
+        samples.sort_unstable();
+        samples[samples.len() / 2] as f64 / 1000.0
+    }
+
+    pub(crate) fn min_us(samples: &[u128]) -> f64 {
+        samples.iter().copied().min().unwrap_or(0) as f64 / 1000.0
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "latency benchmark; run explicitly with --ignored --nocapture"]
+    fn latency_compile_user_source() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ITERATIONS: usize = 100;
+        for target in [5 * 1024usize, 250 * 1024usize] {
+            let source = super::latency_support::representative_script(target);
+            let _ = super::compile_user(&source);
+            let mut samples = Vec::with_capacity(ITERATIONS);
+            for _ in 0..ITERATIONS {
+                let started = Instant::now();
+                let bytecode = super::compile_user(&source).expect("benchmark source compiles");
+                samples.push(started.elapsed().as_nanos());
+                black_box(bytecode);
+            }
+            samples.sort_unstable();
+            println!(
+                "compile_user source_bytes={} bytecode_kind=user median_us={:.2} min_us={:.2} p90_us={:.2}",
+                source.len(),
+                samples[ITERATIONS / 2] as f64 / 1000.0,
+                samples[0] as f64 / 1000.0,
+                samples[ITERATIONS * 9 / 10] as f64 / 1000.0,
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "latency benchmark; run explicitly with --ignored --nocapture"]
+    fn latency_compile_split_raw_vs_copy() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ITERATIONS: usize = 100;
+        for target in [5 * 1024usize, 250 * 1024usize] {
+            let source = super::latency_support::representative_script(target);
+            let _ = super::compile_user(&source);
+            let mut options = super::CompileOptions::zeroed();
+            options.optimization_level = 1;
+            options.debug_level = 2;
+            let (mut raw, mut copy) = (Vec::with_capacity(ITERATIONS), Vec::with_capacity(ITERATIONS));
+            for _ in 0..ITERATIONS {
+                let mut size = 0usize;
+                let started = Instant::now();
+                let pointer = unsafe {
+                    super::luau_compile(source.as_ptr(), source.len(), &mut options, &mut size)
+                };
+                raw.push(started.elapsed().as_nanos());
+                assert!(!pointer.is_null() && size != 0);
+                let copy_started = Instant::now();
+                let bytes = unsafe { core::slice::from_raw_parts(pointer, size) }.to_vec();
+                copy.push(copy_started.elapsed().as_nanos());
+                unsafe { super::free(pointer as *mut core::ffi::c_void) };
+                black_box(bytes);
+            }
+            raw.sort_unstable();
+            copy.sort_unstable();
+            println!(
+                "compile split source_bytes={} raw_compile_median_us={:.2} output_copy_median_us={:.2}",
+                source.len(),
+                raw[ITERATIONS / 2] as f64 / 1000.0,
+                copy[ITERATIONS / 2] as f64 / 1000.0,
+            );
+        }
+    }
+
     #[test]
     fn init_lua_sections_and_wrappers_compile() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../env/init.lua");
