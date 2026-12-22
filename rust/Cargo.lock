@@ -148,8 +148,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "clvm-bytecode"
+version = "1.0.0"
+dependencies = [
+ "clvm-core",
+]
+
+[[package]]
+name = "clvm-core"
+version = "1.0.0"
+
+[[package]]
 name = "clvm-lexer"
 version = "1.0.0"
+
+[[package]]
+name = "clvm-parser"
+version = "1.0.0"
+dependencies = [
+ "clvm-lexer",
+]
 
 [[package]]
 name = "color_quant"

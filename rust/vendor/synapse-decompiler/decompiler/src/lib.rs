@@ -2865,3 +2865,41 @@ fn collect_linked_upvalue_bindings(
     }
 }
 
+
+
+#[cfg(test)]
+mod perf_bench {
+    //! Opt-in timing harness: `SYNAPSE_DECOMPILE_BENCH` names a Luau bytecode
+    //! file, `SYNAPSE_DECOMPILE_BENCH_ITERS` the repetition count (default 3).
+    //! Run with `cargo test --release -p synapse-decompiler -- --ignored
+    //! decompile_bench --nocapture`. Kept out of the default run: it needs an
+    //! external script and reports wall-clock numbers, not assertions.
+
+    #[test]
+    #[ignore = "benchmark: set SYNAPSE_DECOMPILE_BENCH to a bytecode file"]
+    fn decompile_bench() {
+        let Ok(path) = std::env::var("SYNAPSE_DECOMPILE_BENCH") else { return };
+        let bytecode = std::fs::read(&path).expect("read benchmark bytecode");
+        let iterations: usize = std::env::var("SYNAPSE_DECOMPILE_BENCH_ITERS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(3);
+        let mut best = std::time::Duration::MAX;
+        let mut source = String::new();
+        for _ in 0..iterations {
+            let start = std::time::Instant::now();
+            source = crate::try_decompile_bytecode_with_options(
+                &bytecode,
+                1,
+                Some("bench"),
+                crate::DecompileOptions::default(),
+            )
+            .expect("benchmark decompiles");
+            best = best.min(start.elapsed());
+        }
+        eprintln!(
+            "bench {path}: best {best:?} over {iterations} runs, {} bytes source",
+            source.len()
+        );
+    }
+}

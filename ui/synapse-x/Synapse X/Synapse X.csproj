@@ -28,6 +28,9 @@
     <Content Include="syn_GlE_icon.ico" />
   </ItemGroup>
   <ItemGroup>
+    <EmbeddedResource Include="Resources\syn2_JoE_icon.ico" LogicalName="Synapse_X.Resources.syn2_JoE_icon.ico" />
+  </ItemGroup>
+  <ItemGroup>
     <EmbeddedResource Include="Resources\ace.js" />
     <EmbeddedResource Include="Resources\editor.html">
       <CustomToolNamespace></CustomToolNamespace>
@@ -59,4 +62,24 @@
       <LastGenOutput>Resources.Designer.cs</LastGenOutput>
     </EmbeddedResource>
   </ItemGroup>
+  <!-- The WindowsDesktop runtime pack carries WPF next to WinForms. This app is
+       WinForms + WebView2 only, so WPF never loads; drop it from the publish set
+       instead of shipping ~46 MB of unused framework. Two targets because a target
+       runs only once per build: one before R2R, one right before bundling (R2R
+       re-adds runtime pack files). -->
+  <PropertyGroup>
+    <UnusedWpfFilePattern>^(Microsoft\.Web\.WebView2\.Wpf|PresentationFramework(-[^.]+)?(\.[^.]+)?|PresentationCore|PresentationUI|PresentationNative_cor3|ReachFramework|System\.Printing|System\.Xaml|System\.Windows\.Input\.Manipulations|System\.Windows\.Presentation|UIAutomation.*|WindowsBase|WindowsFormsIntegration|System\.IO\.Packaging|DirectWriteForwarder|wpfgfx_cor3|D3DCompiler_47_cor3|PenImc_cor3)$</UnusedWpfFilePattern>
+  </PropertyGroup>
+  <Target Name="DropUnusedWpfFilesEarly" AfterTargets="ComputeResolvedFilesToPublishList">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)"
+                             Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)', '$(UnusedWpfFilePattern)'))" />
+    </ItemGroup>
+  </Target>
+  <Target Name="DropUnusedWpfFilesBeforeBundle" BeforeTargets="_ComputeFilesToBundle">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)"
+                             Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)', '$(UnusedWpfFilePattern)'))" />
+    </ItemGroup>
+  </Target>
 </Project>

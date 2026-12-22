@@ -1,4 +1,4 @@
-﻿                                                                                
+                                                                                
                    
                                          
                                       
@@ -57,36 +57,6 @@ namespace Synapse_X.Properties {
             }
             set {
                 resourceCulture = value;
-            }
-        }
-        
-                     
-                                                                          
-                      
-        public static System.Drawing.Bitmap plus {
-            get {
-                object obj = ResourceManager.GetObject("plus", resourceCulture);
-                return ((System.Drawing.Bitmap)(obj));
-            }
-        }
-        
-                     
-                                                                          
-                      
-        public static System.Drawing.Bitmap syn {
-            get {
-                object obj = ResourceManager.GetObject("syn", resourceCulture);
-                return ((System.Drawing.Bitmap)(obj));
-            }
-        }
-        
-                     
-                                                                          
-                      
-        public static System.Drawing.Bitmap syn_GlE_icon {
-            get {
-                object obj = ResourceManager.GetObject("syn_GlE_icon", resourceCulture);
-                return ((System.Drawing.Bitmap)(obj));
             }
         }
         

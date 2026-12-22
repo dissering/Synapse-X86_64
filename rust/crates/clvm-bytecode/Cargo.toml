@@ -1,0 +1,12 @@
+[package]
+name = "clvm-bytecode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "clvm_bytecode"
+path = "src/lib.rs"
+
+[dependencies]
+clvm-core = { path = "../clvm-core" }

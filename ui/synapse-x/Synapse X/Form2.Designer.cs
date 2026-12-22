@@ -1,4 +1,4 @@
-﻿namespace Synapse_X
+namespace Synapse_X
 {
     partial class AccountKeyPrompt
     {
@@ -202,7 +202,7 @@
             this.Controls.Add(this.KeyBox);
             this.Controls.Add(this.TopBar);
             this.FormBorderStyle = System.Windows.Forms.FormBorderStyle.None;
-            this.Icon = ((System.Drawing.Icon)(resources.GetObject("$this.Icon")));
+            this.Icon = global::Synapse_X.AppIcons.Main;
             this.Name = "AccountKeyPrompt";
             this.StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen;
             this.Text = "Synapse X - Account Key";

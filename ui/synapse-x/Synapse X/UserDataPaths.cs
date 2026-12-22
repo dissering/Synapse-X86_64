@@ -13,6 +13,7 @@ namespace Synapse_X
         internal static string Root => RootPath;
         internal static string AutoExec => Path.Combine(RootPath, "autoexec");
         internal static string Scripts => Path.Combine(RootPath, "scripts");
+        internal static string Workspace => Path.Combine(RootPath, "workspace");
         internal static string Theme => Path.Combine(RootPath, "theme");
         internal static string Tabs => Path.Combine(RootPath, "lib", "tabs");
         internal static string ScriptHub => Path.Combine(RootPath, "lib", "scripthub");

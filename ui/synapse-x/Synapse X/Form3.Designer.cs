@@ -1,4 +1,4 @@
-﻿namespace Synapse_X
+namespace Synapse_X
 {
     partial class ScriptHub
     {
@@ -254,7 +254,7 @@
             this.Controls.Add(this.ScriptHubBox);
             this.Controls.Add(this.TopBar);
             this.FormBorderStyle = System.Windows.Forms.FormBorderStyle.None;
-            this.Icon = ((System.Drawing.Icon)(resources.GetObject("$this.Icon")));
+            this.Icon = global::Synapse_X.AppIcons.Main;
             this.Name = "ScriptHub";
             this.StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen;
             this.Text = "Synapse X - Script Hub";

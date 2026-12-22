@@ -1,0 +1,12 @@
+[package]
+name = "clvm-parser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "clvm_parser"
+path = "src/lib.rs"
+
+[dependencies]
+clvm-lexer = { path = "../clvm-lexer" }

@@ -257,12 +257,22 @@ jobs:
           $exe = Get-Item -LiteralPath $asset
           $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
           gh release view $tag -R $repository --json tagName *> $null
+          # Changelog section for this tag, read from the tagged commit.
+          $section = ""
+          $encoded = gh api "repos/$repository/contents/CHANGELOG.md?ref=$tag" --jq '.content' 2>$null
+          if ($LASTEXITCODE -eq 0 -and $encoded) {
+            $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($encoded -join '' -replace '\s', '')))
+            $match = [regex]::Match($text, "(?ms)^## $([regex]::Escape($tag))\b.*?(?=^## |\z)")
+            if ($match.Success) { $section = $match.Value.Trim() }
+          }
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag $asset -R $repository --clobber
             if ($LASTEXITCODE -ne 0) { throw 'Release asset upload failed.' }
           } else {
             $notes = @"
           Synapse X $tag
+
+          $section
 
           - Single release executable: Synapse.X.exe with the executor DLL, built-in Synapse v2.7 decompiler, and updated syn library embedded.
           - SHA-256: $hash

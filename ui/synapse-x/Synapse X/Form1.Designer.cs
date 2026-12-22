@@ -1,4 +1,4 @@
-﻿namespace Synapse_X
+namespace Synapse_X
 {
     partial class SynapseX
     {
@@ -388,7 +388,7 @@
             this.Controls.Add(this.Scriptbox);
             this.Controls.Add(this.TopBar);
             this.FormBorderStyle = System.Windows.Forms.FormBorderStyle.None;
-            this.Icon = ((System.Drawing.Icon)(resources.GetObject("$this.Icon")));
+            this.Icon = global::Synapse_X.AppIcons.Main;
             this.Name = "SynapseX";
             this.StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen;
             this.TopMost = true;
