@@ -44,7 +44,7 @@ Run from the repository root in PowerShell:
 1. Build the pinned Luau 0.750 library (fetches and verifies Luau 0.750 at commit `d87dca357ec377579c12e68651356f7d08fbedfb`).
 
    ```powershell
-   .\tools\build-luau-0750.ps1
+   .\scripts\build-luau-0750.ps1
    ```
 
 2. Run the offline test harness and completion sync.

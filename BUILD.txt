@@ -17,7 +17,7 @@ in ui-tauri/; the WinForms UI in ui/synapse-x stays as a fallback.
 The first command fetches and verifies Luau 0.750 at commit
 d87dca357ec377579c12e68651356f7d08fbedfb.
 
-  .\tools\build-luau-0750.ps1
+  .\scripts\build-luau-0750.ps1
   .\tests\run-offline-tests.ps1
   .\tests\check-luau-strict.ps1
   .\tests\check-theme-merge.ps1

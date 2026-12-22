@@ -12,7 +12,7 @@ $workDir = Join-Path $repo '.build\offline-tests'
 $buildDir = Join-Path $repo '.build\offline-tests-build'
 
 if (-not (Test-Path -LiteralPath $luauLib -PathType Leaf)) {
-    throw "Pinned Luau 0.750 library is missing: $luauLib. Run tools\build-luau-0750.ps1 first."
+    throw "Pinned Luau 0.750 library is missing: $luauLib. Run scripts\build-luau-0750.ps1 first."
 }
 if (-not (Test-Path -LiteralPath $initPath -PathType Leaf)) {
     throw "Executor environment source is missing: $initPath"
