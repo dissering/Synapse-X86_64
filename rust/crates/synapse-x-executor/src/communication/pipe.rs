@@ -579,17 +579,27 @@ const DEFERRED_PREFIX: &str = r#"task.defer(function(...)
                     __synx_trace = table.concat(__synx_kept, "\n")
                 end
             end
-            local __synx_report = rawget(getgenv(), "__synx_report_script_error_raw")
-            local __synx_console_on = true
-            local __synx_enabled = rawget(getgenv(), "__synx_console_enabled_raw")
-            if type(__synx_enabled) == "function" then
-                local __synx_ok_on, __synx_on = pcall(__synx_enabled)
-                if __synx_ok_on and __synx_on == false then __synx_console_on = false end
-            end
-            if __synx_console_on and type(__synx_report) == "function" then
+            -- Record the error even when the UI console is off: the UI still
+            -- persists the error ring to errors.log. The shared helper forwards
+            -- to Roblox's console exactly once when the UI console is off.
+            local __synx_report = rawget(getgenv(), "__synx_report_error_raw")
+            if type(__synx_report) == "function" then
                 pcall(__synx_report, "runtime", "Synapse X User Script", __synx_message, __synx_trace)
             else
-                pcall(warn, "[Synapse X] Runtime Error\n" .. __synx_trace)
+                local __synx_native = rawget(getgenv(), "__synx_report_script_error_raw")
+                local __synx_reported = false
+                if type(__synx_native) == "function" then
+                    __synx_reported = pcall(__synx_native, "runtime", "Synapse X User Script", __synx_message, __synx_trace)
+                end
+                local __synx_console_on = true
+                local __synx_enabled = rawget(getgenv(), "__synx_console_enabled_raw")
+                if type(__synx_enabled) == "function" then
+                    local __synx_ok_on, __synx_on = pcall(__synx_enabled)
+                    if __synx_ok_on and __synx_on == false then __synx_console_on = false end
+                end
+                if not __synx_reported or not __synx_console_on then
+                    pcall(warn, "[Synapse X] Runtime Error\n" .. __synx_trace)
+                end
             end
             return __synx_trace
         end
@@ -601,11 +611,22 @@ end, __synx_error_handler, ...)
         if getthreadidentity() ~= __synx_target_identity then
             local __synx_restored, __synx_restore_reason = pcall(setthreadidentity, __synx_target_identity)
             if not __synx_restored then
-                local __synx_report = rawget(getgenv(), "__synx_report_script_error_raw")
+                local __synx_reason = tostring(__synx_restore_reason)
+                local __synx_report = rawget(getgenv(), "__synx_report_error_raw")
                 if type(__synx_report) == "function" then
-                    pcall(__synx_report, "internal", "Synapse X User Script", "identity restore failed", tostring(__synx_restore_reason))
+                    pcall(__synx_report, "internal", "Synapse X Executor",
+                        "identity restore failed: " .. __synx_reason, __synx_reason)
+                else
+                    local __synx_native = rawget(getgenv(), "__synx_report_script_error_raw")
+                    local __synx_reported = false
+                    if type(__synx_native) == "function" then
+                        __synx_reported = pcall(__synx_native, "internal", "Synapse X Executor",
+                            "identity restore failed: " .. __synx_reason, __synx_reason)
+                    end
+                    if not __synx_reported then
+                        pcall(warn, "[Synapse X] Internal Executor Error\nidentity restore failed: " .. __synx_reason)
+                    end
                 end
-                pcall(warn, "[Synapse X] Internal Executor Error\nidentity restore failed: " .. tostring(__synx_restore_reason))
             end
         end
         if not __synx_ok then return end
@@ -703,8 +724,7 @@ fn serve(pipe: Handle) {
                 return;
             }
             let after_id = u64::from_le_bytes(request);
-            let batch: Vec<_> = error::errors_since(after_id)
-                .into_iter().take(MAX_ERROR_BATCH).collect();
+            let batch = error::batch_since(after_id, MAX_ERROR_BATCH);
             if !write_exact(pipe, &(batch.len() as u32).to_le_bytes()) {
                 return;
             }
@@ -813,6 +833,7 @@ mod tests {
     fn deferred_wrapper_reports_errors_with_traceback() {
         let wrapped = deferred_user_source("error('boom')");
         assert!(wrapped.contains("xpcall(function(...)"));
+        assert!(wrapped.contains("__synx_report_error_raw"));
         assert!(wrapped.contains("__synx_report_script_error_raw"));
         assert!(wrapped.contains("debug.traceback"));
         assert!(wrapped.contains("[Synapse X] Runtime Error"));
@@ -976,5 +997,88 @@ mod tests {
         assert!(report.contains("Kind: runtime"));
         assert!(report.contains("Source: Synapse X User Script"));
         assert!(report.contains("attempt to call a nil value"));
+    }
+
+    fn read_blob(pipe: Handle) -> String {
+        let mut length = [0u8; 4];
+        assert!(read_exact(pipe, &mut length));
+        let mut bytes = vec![0u8; u32::from_le_bytes(length) as usize];
+        assert!(read_exact(pipe, &mut bytes));
+        String::from_utf8(bytes).expect("error batch blob is UTF-8")
+    }
+
+    #[test]
+    fn error_poll_batch_round_trips_over_the_pipe() {
+        use std::sync::atomic::AtomicU32;
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+        let _guard = error::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        error::clear();
+        let first = error::record(
+            error::ScriptErrorKind::Runtime, "unit source", "first message", "first trace");
+        let second = error::record(
+            error::ScriptErrorKind::Syntax, "unit source", "second message", "");
+        let after_id = first.id.saturating_sub(1);
+
+        let name = string_to_wide(&format!(
+            "\\\\.\\pipe\\synx_error_batch_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let server_name = name.clone();
+        let server = std::thread::spawn(move || {
+            let pipe = unsafe {
+                k32::CreateNamedPipeW(
+                    server_name.as_ptr(),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    1, 65536, 65536, 0, core::ptr::null_mut(),
+                )
+            };
+            assert!(!pipe.is_null() && pipe != INVALID_HANDLE_VALUE);
+            let _ = ready_tx.send(());
+            let connected = unsafe { k32::ConnectNamedPipe(pipe, core::ptr::null_mut()) } != 0
+                || k32::last_error() == ERROR_PIPE_CONNECTED;
+            assert!(connected);
+            serve(pipe);
+            unsafe {
+                k32::DisconnectNamedPipe(pipe);
+                k32::CloseHandle(pipe);
+            }
+        });
+        ready_rx.recv().expect("server ready");
+        let client = unsafe {
+            k32::CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                core::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        assert!(!client.is_null() && client != INVALID_HANDLE_VALUE);
+        let mut request = [0u8; 9];
+        request[0] = b'R';
+        request[1..].copy_from_slice(&after_id.to_le_bytes());
+        assert!(write_exact(client, &request));
+        let mut count = [0u8; 4];
+        assert!(read_exact(client, &mut count));
+        assert_eq!(u32::from_le_bytes(count), 2);
+        for expected in [&first, &second] {
+            let mut id = [0u8; 8];
+            let mut kind = [0u8; 1];
+            assert!(read_exact(client, &mut id));
+            assert!(read_exact(client, &mut kind));
+            assert_eq!(u64::from_le_bytes(id), expected.id);
+            assert_eq!(kind[0], expected.kind.code());
+            assert_eq!(read_blob(client), expected.source);
+            assert_eq!(read_blob(client), expected.message);
+            assert_eq!(read_blob(client), expected.traceback);
+        }
+        unsafe { k32::CloseHandle(client) };
+        server.join().expect("server thread");
     }
 }

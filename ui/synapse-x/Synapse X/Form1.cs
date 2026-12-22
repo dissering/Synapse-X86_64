@@ -93,6 +93,7 @@ namespace Synapse_X
                                                                          
             AutoInjectManager.Initialize(this);
             InitializeComponent();
+            tabControl1.Renderer = new TabStripRenderer(tabControl1);
             InitializeScriptContextMenu();
             SetupWebView2Environment();
             InitializeTabContextMenu();                                   
@@ -160,10 +161,7 @@ namespace Synapse_X
                 Directory.CreateDirectory(tabsFolderPath);
             }
 
-                                         
-            LoadSavedTabs();
-
-                                          
+                                           
             LoadScriptsIntoScriptbox(scriptsPath);
 
                                                            
@@ -281,13 +279,13 @@ namespace Synapse_X
                 if (result == DialogResult.Yes)
                 {
                     ClearAllTabs();
-                    AddNewTab("Script 1");
+                    await AddNewTab("Script 1");
                 }
             }
             else
             {
                 ClearAllTabs();
-                AddNewTab("Script 1");
+                await AddNewTab("Script 1");
             }
         }
 
@@ -552,7 +550,7 @@ namespace Synapse_X
             {
                 string fileContent = File.ReadAllText(filePath);
                 string tabName = Path.GetFileNameWithoutExtension(filePath);
-                AddNewTab(tabName, fileContent);
+                _ = AddNewTab(tabName, fileContent);
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
             { ShowScriptFileError("Open", ex); }
@@ -666,7 +664,7 @@ namespace Synapse_X
                 Directory.CreateDirectory(UserDataPaths.Scripts);
                 using (new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
                 LoadScriptsIntoScriptbox(UserDataPaths.Scripts, name);
-                AddNewTab(Path.GetFileNameWithoutExtension(name), string.Empty);
+                _ = AddNewTab(Path.GetFileNameWithoutExtension(name), string.Empty);
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
             { ShowScriptFileError("Create", ex); }
@@ -821,6 +819,9 @@ namespace Synapse_X
         private async void SynapseX_Load(object sender, EventArgs e)
         {
             await GlobalVariables.LoadSettingsAsync();
+            // The setter only fires on a change, so a persisted "true" would
+            // otherwise never create the console window at startup.
+            ApplyConsoleEnabled(GlobalVariables.ConsoleEnabled);
 
                                                               
             if (GlobalVariables.AutoInject)
@@ -828,12 +829,13 @@ namespace Synapse_X
                 AutoInjectManager.StartAutoInjectTask();
             }
 
-                                               
+                                                
             tabControl1.Tabs.Clear();
 
 
-                                               
+                                                
             AddNewTabButton();
+            await LoadSavedTabs();
 
             StartClientRefresh();
             UpdateAttachButtonState();
@@ -909,7 +911,7 @@ namespace Synapse_X
             webView2FolderPath = UserDataPaths.WebView2;
         }
 
-        private async void AddNewTab(string tabName = null, string tabContent = null, string fileName = null)
+        private async Task AddNewTab(string tabName = null, string tabContent = null, string fileName = null)
         {
             await Task.Delay(1);                      
             int scriptNumber = Math.Max(0, tabControl1.Tabs.Count - 1);
@@ -948,7 +950,10 @@ namespace Synapse_X
             };
             newTab.Controls.Add(webView);
 
-            tabControl1.Tabs.Insert(Math.Max(0, tabControl1.Tabs.Count - 1), newTab);
+            int insertIndex = addTabButton != null && tabControl1.Tabs.Contains(addTabButton)
+                ? tabControl1.Tabs.IndexOf(addTabButton)
+                : tabControl1.Tabs.Count;
+            tabControl1.Tabs.Insert(insertIndex, newTab);
             tabControl1.SelectedTab = newTab;
 
             PositionAddTabButton();
@@ -1065,7 +1070,13 @@ namespace Synapse_X
 
         private void tabControl1_CloseTabButtonClick(object sender, CancelTabEventArgs e)
         {
-            if (e.Tab.Text != "+" && tabControl1.Tabs.Count > 2)                                            
+            if (e.Tab.Text == "+")
+            {
+                // The new-tab button has nothing to close; never surface a prompt for it.
+                e.Cancel = true;
+                return;
+            }
+            if (tabControl1.Tabs.Count > 2)
             {
                 if (GlobalVariables.TabClosingPrompt)
                 {
@@ -1117,7 +1128,7 @@ namespace Synapse_X
         {
             if (e.Tab.Text == "+")
             {
-                AddNewTab();
+                _ = AddNewTab();
             }
         }
 
@@ -1148,7 +1159,7 @@ namespace Synapse_X
             }
         }
 
-        private void LoadSavedTabs()
+        private async Task LoadSavedTabs()
         {
             var tabFiles = Directory.GetFiles(tabsFolderPath, "*.json");
             int loaded = 0;
@@ -1158,7 +1169,7 @@ namespace Synapse_X
                 {
                     var tabData = JsonConvert.DeserializeObject<TabData>(File.ReadAllText(tabFile));
                     if (tabData == null) continue;
-                    AddNewTab(tabData.Name, tabData.Content);
+                    await AddNewTab(tabData.Name, tabData.Content);
                     loaded++;
                 }
                 catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
@@ -1169,7 +1180,7 @@ namespace Synapse_X
             }
             if (loaded == 0)
             {
-                AddNewTab("Script 1");
+                await AddNewTab("Script 1");
             }
         }
 
@@ -1451,6 +1462,21 @@ namespace Synapse_X
             public string Name { get; set; }
             public string Content { get; set; }
             public string FileName { get; set; }
+        }
+
+        // The library paints a close glyph on every tab when ShowCloseTabButtons
+        // is on. "+" is the new-tab button, so it gets none.
+        private sealed class TabStripRenderer : Manina.Windows.Forms.TabControl.TabControlRenderer
+        {
+            internal TabStripRenderer(Manina.Windows.Forms.TabControl control) : base(control)
+            {
+            }
+
+            public override void DrawCloseButton(Graphics graphics, DrawTabParams param)
+            {
+                if (param.Tab != null && param.Tab.Text == "+") return;
+                base.DrawCloseButton(graphics, param);
+            }
         }
 
         private void Options_Click(object sender, EventArgs e)

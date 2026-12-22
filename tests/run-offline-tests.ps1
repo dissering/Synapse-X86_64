@@ -66,6 +66,7 @@ function Extract-Between([string]$startMarker, [string]$endMarker) {
 }
 
 $debugWrapper = Extract-Between "-- @wrapper debug.WRAPPER`n" "-- @wrapper drawing.WRAPPER"
+$errorReporting = Extract-Between "-- @error-reporting start`n" "-- @error-reporting end"
 $cryptoWrapper = Extract-Between "-- @wrapper crypto.WRAPPER`n" "-- @wrapper debug.WRAPPER"
 $osWrapper = Extract-Between "-- @wrapper os.WRAPPER`n" "-- @wrapper origin.WRAPPER"
 $protoTrampolineStart = 'local raw_getthreadidentity = getthreadidentity'
@@ -90,6 +91,10 @@ if ($protoSynEndIndex -lt 0) { throw 'Missing end of proto syn block.' }
 $protoSynEndIndex += $protoSynEnd.Length
 $protoSyn = $source.Substring($protoSynStartIndex, $protoSynEndIndex - $protoSynStartIndex)
 
+$bit32ShimStart = 'local private_bit32 = bit32'
+$bit32ShimEnd = '"saveinstance: bit32.byteswap unavailable")'
+$bit32Shim = $bit32ShimStart + "`n" + (Extract-Between $bit32ShimStart $bit32ShimEnd) + $bit32ShimEnd
+
 $debugWrapperPath = Join-Path $workDir 'debug_wrapper.lua'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 [IO.File]::WriteAllText($debugWrapperPath, ($debugWrapper + "`n"), $utf8)
@@ -112,6 +117,9 @@ $synCase = Expand-Case 'syn_api.lua' @{
     'INSERT_PRELUDE_SYN' = $preludeSyn
     'INSERT_PROTO_SYN' = $protoSyn
 }
+$errorCase = Expand-Case 'error_reporting.lua' @{
+    'INSERT_ERROR_REPORTING' = $errorReporting
+}
 $cryptoCase = Expand-Case 'crypto_api.lua' @{
     'INSERT_CRYPTO_WRAPPER' = $cryptoWrapper
 }
@@ -121,6 +129,9 @@ $trampolineCase = Expand-Case 'trampoline_api.lua' @{
 }
 $osCase = Expand-Case 'os_api.lua' @{
     'INSERT_OS_WRAPPER' = $osWrapper
+}
+$stockCase = Expand-Case 'stock_surface.lua' @{
+    'INSERT_BIT32_SHIM' = $bit32Shim
 }
 $debugCase = Normalize-Text ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'cases\debug_fidelity.lua'), [Text.Encoding]::UTF8))
 $debugCasePath = Join-Path $workDir 'debug_fidelity.lua'
@@ -158,9 +169,11 @@ function Run-ResultCase([string]$label, [string]$casePath) {
 }
 
 Run-ResultCase 'syn_api' $synCase
+Run-ResultCase 'error_reporting' $errorCase
 Run-ResultCase 'crypto_api' $cryptoCase
 Run-ResultCase 'trampoline_api' $trampolineCase
 Run-ResultCase 'os_api' $osCase
+Run-ResultCase 'stock_surface' $stockCase
 if (-not $Filter -or 'debug_fidelity' -like "*$Filter*") {
     $stock = Invoke-Harness @($debugWrapperPath, $debugCasePath, 'stock')
     $wrapped = Invoke-Harness @($debugWrapperPath, $debugCasePath)

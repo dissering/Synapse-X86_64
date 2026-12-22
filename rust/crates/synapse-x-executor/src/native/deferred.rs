@@ -15,6 +15,7 @@ use guest::exec::{DeferredCallbackScope, DeferredTagContext};
 use guest::layout::{LS_GLOBAL, LS_GLOBALS};
 use guest::memory::{plausible_ptr, read_ptr, read_u8, write_ptr};
 
+use crate::communication::error::{record, ScriptErrorKind};
 use crate::logging::trace;
 
                                                                          
@@ -149,6 +150,8 @@ unsafe extern "sysv64" fn post_resume(lua_state: usize) {
             if let Some(mut scope) = scope {
                 if let Err(reason) = scope.restore() {
                     trace::error(&format!("executor signal callback restoration failed: {reason}"));
+                    record(ScriptErrorKind::Internal, "Synapse X Executor",
+                        &format!("signal callback restoration failed: {reason}"), "");
                     FAULTED.store(true, Ordering::SeqCst);
                     ENABLED.store(false, Ordering::SeqCst);
                     QUARANTINED_SCOPES.with(|pending| pending.borrow_mut().push(scope));
@@ -161,14 +164,16 @@ unsafe extern "sysv64" fn post_resume(lua_state: usize) {
                                                                          
                                                                             
                                                                            
-                                                                  
+                                                                   
         let pending_other_state = RESUME_SCOPES.with(|stack| !stack.borrow().is_empty());
         if pending_other_state && ENABLED.load(Ordering::SeqCst)
             && current_state(lua_state).is_some_and(|state|
                 state.global == ACTIVE_GLOBAL.load(Ordering::SeqCst)) {
             FAULTED.store(true, Ordering::SeqCst);
             ENABLED.store(false, Ordering::SeqCst);
-            trace::error(&format!("executor signal callback post-resume pairing mismatch for {lua_state:#x}"));
+            let message = format!("executor signal callback post-resume pairing mismatch for {lua_state:#x}");
+            trace::error(&message);
+            record(ScriptErrorKind::Internal, "Synapse X Executor", &message, "");
         }
     }
     if let Some(state) = current_state(lua_state) {

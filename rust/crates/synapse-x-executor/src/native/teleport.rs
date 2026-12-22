@@ -120,7 +120,11 @@ fn watch_teleports() {
             Ok((ok, diagnostic)) => {
                 let mut queue = QUEUE.lock().unwrap_or_else(|p| p.into_inner());
                 if queue.front().is_some_and(|entry| entry.id == id) { queue.pop_front(); }
-                trace::info(&format!("teleport queued source: ok={ok} result={diagnostic}"));
+                if ok {
+                    trace::info(&format!("teleport queued source executed: {diagnostic}"));
+                } else {
+                    trace::error(&format!("teleport queued source failed: {diagnostic}"));
+                }
                 None
             }
         };

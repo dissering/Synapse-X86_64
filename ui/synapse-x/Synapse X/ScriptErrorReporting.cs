@@ -177,13 +177,18 @@ namespace Synapse_X
                     var builder = new StringBuilder();
                     foreach (var error in list)
                     {
-                        builder.AppendLine(error.FormatReport());
-                        Trace.TraceError("{0}", error.FormatReport());
+                        string report = error.FormatReport();
+                        builder.AppendLine(report);
+                        Trace.TraceError("{0}", report);
                     }
                     File.AppendAllText(path, builder.ToString(), new UTF8Encoding(false));
                 }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
+                catch (Exception ex)
+                {
+                    // The console append path must still run when the forensic
+                    // log cannot be written, so never let this escape.
+                    Trace.TraceWarning("Script error log could not be written: {0}", ex.Message);
+                }
             }
         }
     }
@@ -260,7 +265,7 @@ namespace Synapse_X
 
         private void AppendText(string text)
         {
-            if (string.IsNullOrEmpty(text)) return;
+            if (string.IsNullOrEmpty(text) || output == null || output.IsDisposed) return;
             if (output.TextLength + text.Length > MaxDisplayedCharacters)
             {
                 int keep = Math.Max(MaxDisplayedCharacters / 2, MaxDisplayedCharacters - text.Length);
@@ -287,7 +292,10 @@ namespace Synapse_X
         {
             if (string.IsNullOrEmpty(output.Text)) return;
             try { Clipboard.SetText(output.Text); }
-            catch (System.Runtime.InteropServices.ExternalException) { }
+            catch (System.Runtime.InteropServices.ExternalException ex)
+            {
+                Trace.TraceWarning("Script errors could not be copied: {0}", ex.Message);
+            }
         }
     }
 }

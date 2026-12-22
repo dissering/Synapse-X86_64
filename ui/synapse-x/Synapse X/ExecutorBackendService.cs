@@ -559,6 +559,8 @@ namespace Synapse_X
                                        ex is OperationCanceledException ||
                                        ex is System.ComponentModel.Win32Exception)
             {
+                if (!(ex is OperationCanceledException))
+                    Trace.TraceWarning("Script error poll for PID {0} failed: {1}", pid, ex.Message);
                 return Array.Empty<ScriptErrorInfo>();
             }
             finally
@@ -615,6 +617,8 @@ namespace Synapse_X
                                        ex is OperationCanceledException ||
                                        ex is System.ComponentModel.Win32Exception)
             {
+                if (!(ex is OperationCanceledException))
+                    Trace.TraceWarning("Console output poll for PID {0} failed: {1}", pid, ex.Message);
                 return Array.Empty<BackendConsoleMessage>();
             }
             finally
@@ -947,7 +951,10 @@ namespace Synapse_X
                     }
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
-                catch (Exception) {                                                                     }
+                catch (Exception ex)
+                {
+                    Trace.TraceWarning("Auto inject cycle failed: {0}", ex.Message);
+                }
                 try { await Task.Delay(AutoInjectInterval, token).ConfigureAwait(false); }
                 catch (OperationCanceledException) { break; }
             }
@@ -983,7 +990,10 @@ namespace Synapse_X
         private void PublishStatus(BackendStatus status)
         {
             try { StatusChanged?.Invoke(this, new BackendStatusEventArgs(status)); }
-            catch (Exception) {                                                   }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning("Backend status listener failed: {0}", ex.Message);
+            }
         }
 
         private static string Tail(string value)

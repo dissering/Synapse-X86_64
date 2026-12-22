@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -578,7 +579,10 @@ namespace Synapse_X
                 var icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
                 if (icon != null) this.Icon = icon;
             }
-            catch (Exception) { }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning("Console icon could not be loaded: {0}", ex.Message);
+            }
 
             var topBar = new Panel
             {
@@ -883,17 +887,21 @@ namespace Synapse_X
             base.WndProc(ref m);
         }
 
-        internal void AppendEntry(ConsoleEntry entry)
+        internal bool AppendEntry(ConsoleEntry entry)
         {
-            if (entry == null || IsDisposed) return;
+            if (entry == null || IsDisposed) return false;
             if (InvokeRequired)
             {
-                try { BeginInvoke(new Action(() => AppendEntry(entry))); }
-                catch (ObjectDisposedException) { }
-                catch (InvalidOperationException) { }
-                return;
+                try
+                {
+                    BeginInvoke(new Action(() => AppendEntry(entry)));
+                    return true;
+                }
+                catch (ObjectDisposedException) { return false; }
+                catch (InvalidOperationException) { return false; }
             }
             logOutput.AppendEntry(entry);
+            return true;
         }
 
         internal void ClearLog()
@@ -914,8 +922,14 @@ namespace Synapse_X
             string text = logOutput?.CopyAllText();
             if (string.IsNullOrEmpty(text)) return;
             try { Clipboard.SetText(text); }
-            catch (ExternalException) { }
-            catch (ThreadStateException) { }
+            catch (ExternalException ex)
+            {
+                Trace.TraceWarning("Console log could not be copied: {0}", ex.Message);
+            }
+            catch (ThreadStateException ex)
+            {
+                Trace.TraceWarning("Console log could not be copied: {0}", ex.Message);
+            }
         }
     }
 }

@@ -1272,7 +1272,7 @@ fn call_load_with_environment(
                                                                               
                                                                            
 pub fn load_into_state(snapshot: &Snapshot, lua_state: usize, bytecode: &[u8], chunk: &str) -> Result<(), String> {
-    load_into_state_format(snapshot, lua_state, bytecode, chunk, true)
+    load_into_state_format(snapshot, lua_state, bytecode, chunk, true, false)
 }
 
                                                                             
@@ -1454,7 +1454,7 @@ where F: FnOnce(usize) -> Result<(), String> {
                                                                             
                                                                        
 pub fn load_guest_bytecode_into_state(snapshot: &Snapshot, lua_state: usize, bytecode: &[u8], chunk: &str) -> Result<(), String> {
-    load_into_state_format(snapshot, lua_state, bytecode, chunk, false)
+    load_into_state_format(snapshot, lua_state, bytecode, chunk, false, true)
 }
 
                                                                               
@@ -1495,7 +1495,7 @@ fn restore_load_top(lua_state: usize, offset: usize) -> Result<(), &'static str>
                                                                   
  
 
-fn load_into_state_format(snapshot: &Snapshot, lua_state: usize, bytecode: &[u8], chunk: &str, remap_stock: bool) -> Result<(), String> {
+fn load_into_state_format(snapshot: &Snapshot, lua_state: usize, bytecode: &[u8], chunk: &str, remap_stock: bool, literal_name: bool) -> Result<(), String> {
     if bytecode.is_empty() || chunk.as_bytes().contains(&0) {
         return Err("invalid chunk".into());
     }
@@ -1505,8 +1505,12 @@ fn load_into_state_format(snapshot: &Snapshot, lua_state: usize, bytecode: &[u8]
         .ok_or("invalid guest stack bounds")?;
     let mut buffer = bytecode.to_vec();
     if remap_stock { bytecode::remap_opcodes(&mut buffer)?; }
+    // A literal name is an executor-internal label ("=synx_environment"); a
+    // verbatim name is exactly what stock loadstring would hand to luau_load,
+    // where only '=' and '@' prefixes are special and everything else is
+    // rendered as [string "..."].
     let mut name = Vec::with_capacity(chunk.len() + 2);
-    name.push(b'=');
+    if literal_name { name.push(b'='); }
     name.extend_from_slice(chunk.as_bytes());
     name.push(0);
 

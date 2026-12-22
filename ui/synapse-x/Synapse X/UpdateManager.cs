@@ -14,7 +14,7 @@ namespace Synapse_X
 {
     internal static class UpdateManager
     {
-        internal const string CurrentVersion = "v0.3.8";
+        internal const string CurrentVersion = "v0.3.9";
         private const string ReleasesApiUrl = "https://api.github.com/repos/dissering/Synapse-X86_64/releases/latest";
         private static int checking;
 

@@ -20,6 +20,9 @@ const PUSH_LSTRING_RVA: usize = 0x236_4f3d;
 const LUA_GLOBALSINDEX: i32 = -10002;
 const MAX_ARGUMENT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_CHUNK_NAME_BYTES: usize = 4096;
+// Luau's luaO_chunkid buffer size; compile errors must read exactly like the
+// guest VM's own short_src truncation.
+const LUA_IDSIZE: usize = 256;
 const MAX_COMPILE_JOBS: usize = 16;
 const LARGE_SOURCE_BYTES: usize = 16 * 1024;
 const SLOW_COMPILE_POLL: Duration = Duration::from_secs(2);
@@ -351,15 +354,29 @@ fn job_id_arg(lua_state: usize) -> Option<u64> {
         && value.fract() == 0.0).then_some(value as u64)
 }
 
-fn chunk_arg(lua_state: usize) -> String {
-    let Some(second) = slot(lua_state, 2) else { return "loadstring".into(); };
-    if read_u32(second + 12) == Some(TAG_NIL) { return "loadstring".into(); }
-                                                                             
-                                                                              
-    bytes_arg_with_limit(lua_state, 2, MAX_CHUNK_NAME_BYTES)
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .filter(|name| !name.contains('\0'))
-        .unwrap_or_else(|| "loadstring".into())
+// Chunk names become VM strings, so everything from the first NUL is
+// invisible to the guest, exactly as it is to Lua's C-string APIs.
+fn nul_terminated_text(bytes: &[u8]) -> Option<&str> {
+    let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..end]).ok()
+}
+
+fn select_chunk_name(explicit: Option<&str>, source: Option<&[u8]>) -> String {
+    // Stock loadstring is luaL_optstring(L, 2, s): an explicit name wins,
+    // otherwise the source text itself is the chunk name.
+    if let Some(explicit) = explicit { return explicit.to_string(); }
+    if let Some(source) = source.and_then(nul_terminated_text) { return source.to_string(); }
+    "loadstring".to_string()
+}
+
+fn chunk_arg(lua_state: usize, source: Option<&[u8]>) -> String {
+    let explicit = (|| {
+        let second = slot(lua_state, 2)?;
+        if read_u32(second + 12) == Some(TAG_NIL) { return None; }
+        let bytes = bytes_arg_with_limit(lua_state, 2, MAX_CHUNK_NAME_BYTES)?;
+        nul_terminated_text(&bytes).map(str::to_string)
+    })();
+    select_chunk_name(explicit.as_deref(), source)
 }
 
 fn push_nil(lua_state: usize) -> bool {
@@ -436,21 +453,45 @@ fn load_compiled(lua_state: usize, bytecode: &[u8], chunk: &str,
     outcome
 }
 
-fn display_chunk(chunk: &str) -> String {
-    // Luau's '=' chunk-name prefix marks a literal source name; the VM strips
-    // it when reporting debug.info and errors, matching Lua's loadstring.
-    if let Some(stripped) = chunk.strip_prefix('=') {
-        if !stripped.is_empty() { return stripped.to_string(); }
+// Mirror of Luau's luaO_chunkid with LUA_IDSIZE, so compile errors carry the
+// same short_src the guest VM would print for this chunk name.
+fn chunk_id(name: &str) -> String {
+    let bytes = name.as_bytes();
+    match bytes.first() {
+        Some(b'=') => {
+            let body = &bytes[1..];
+            if body.len() < LUA_IDSIZE { return String::from_utf8_lossy(body).into_owned(); }
+            String::from_utf8_lossy(&body[..LUA_IDSIZE - 1]).into_owned()
+        }
+        Some(b'@') => {
+            let body = &bytes[1..];
+            if body.len() < LUA_IDSIZE { return String::from_utf8_lossy(body).into_owned(); }
+            let keep = LUA_IDSIZE - 4;
+            let mut out = String::from("...");
+            out.push_str(&String::from_utf8_lossy(&body[body.len() - keep..]));
+            out
+        }
+        _ => {
+            let line_end = bytes.iter()
+                .position(|&byte| byte == b'\n' || byte == b'\r')
+                .unwrap_or(bytes.len());
+            let limit = LUA_IDSIZE - "[string \"...\"]".len() - 1;
+            let kept = line_end.min(limit);
+            let mut out = String::from("[string \"");
+            out.push_str(&String::from_utf8_lossy(&bytes[..kept]));
+            if kept < bytes.len() { out.push_str("..."); }
+            out.push_str("\"]");
+            out
+        }
     }
-    chunk.to_string()
 }
 
 fn format_compile_error(chunk: &str, error: String) -> String {
-    let chunk = display_chunk(chunk);
+    let id = chunk_id(chunk);
     let error = error.trim_start_matches('\0').to_string();
-    if error.contains(&chunk) { return error; }
-    if error.starts_with(':') { return format!("{chunk}{error}"); }
-    format!("{chunk}: {error}")
+    if !id.is_empty() && error.contains(&id) { return error; }
+    if error.starts_with(':') { return format!("{id}{error}"); }
+    format!("{id}: {error}")
 }
 
 fn load_source(lua_state: usize, source: &[u8], chunk: &str, route: &'static str) -> i32 {
@@ -728,7 +769,7 @@ unsafe extern "sysv64" fn compile_start(lua_state: usize) -> i32 {
         },
     };
     let source_len = source.len();
-    let chunk = display_chunk(&chunk_arg(lua_state));
+    let chunk = chunk_arg(lua_state, Some(&source));
     {
         let mut jobs = compile_jobs().lock().unwrap_or_else(|p| p.into_inner());
         let Some(job) = jobs.entries.get_mut(&id) else {
@@ -988,7 +1029,7 @@ unsafe extern "sysv64" fn compile_poll(lua_state: usize) -> i32 {
 unsafe extern "sysv64" fn loadstring(lua_state: usize) -> i32 {
     let fs_base = GuestFsRestore::new();
     let source = bytes_arg(lua_state, 1);
-    let chunk = display_chunk(&chunk_arg(lua_state));
+    let chunk = chunk_arg(lua_state, source.as_deref());
     fs_base.restore();
     match source {
         Some(source) => load_source(lua_state, &source, &chunk, "raw_loadstring"),
@@ -998,11 +1039,17 @@ unsafe extern "sysv64" fn loadstring(lua_state: usize) -> i32 {
 
 unsafe extern "sysv64" fn loadfile(lua_state: usize) -> i32 {
     let fs_base = GuestFsRestore::new();
+    let path_text = bytes_arg(lua_state, 1)
+        .and_then(|bytes| nul_terminated_text(&bytes).map(str::to_string));
     let source = checked_path_arg(lua_state, false)
         .and_then(|path| fs::read(path).map_err(|e| io_error("loadfile", e)));
     fs_base.restore();
     match source {
-        Ok(source) if source.len() <= MAX_ARGUMENT_BYTES => load_source(lua_state, &source, "loadfile", "raw_loadfile"),
+        // Lua's loadfile names the chunk after the path it was given.
+        Ok(source) if source.len() <= MAX_ARGUMENT_BYTES => {
+            let chunk = path_text.map_or_else(|| "loadfile".to_string(), |path| format!("@{path}"));
+            load_source(lua_state, &source, &chunk, "raw_loadfile")
+        }
         Ok(_) => push_load_error(lua_state, "file is too large"),
         Err(error) => push_load_error(lua_state, &error),
     }
@@ -1169,3 +1216,47 @@ pub fn register() -> Result<(), String> {
                                                                                                                                         
      
  
+
+#[cfg(test)]
+mod tests {
+    use super::{chunk_id, format_compile_error, select_chunk_name};
+
+    #[test]
+    fn chunk_id_matches_luau_short_src() {
+        assert_eq!(chunk_id("=short"), "short");
+        assert_eq!(chunk_id("@short"), "short");
+        assert_eq!(chunk_id("hello world"), "[string \"hello world\"]");
+        // Luau appends the ellipsis whenever anything follows the first line.
+        assert_eq!(chunk_id("first line\nsecond"), "[string \"first line...\"]");
+        assert_eq!(chunk_id(""), "[string \"\"]");
+        // '=' keeps the beginning, '@' keeps the end, a plain name stops at 241.
+        let long = "x".repeat(600);
+        let equals = chunk_id(&format!("={long}"));
+        assert_eq!(equals.len(), 255);
+        assert!(equals.starts_with("xxx"));
+        let at = chunk_id(&format!("@{long}"));
+        assert_eq!(at.len(), 255);
+        assert!(at.starts_with("...") && at.ends_with("xxx"));
+        let plain = chunk_id(&long);
+        assert_eq!(plain.len(), 255);
+        assert!(plain.starts_with("[string \"") && plain.ends_with("...\"]"));
+    }
+
+    #[test]
+    fn chunk_names_follow_stock_loadstring() {
+        assert_eq!(select_chunk_name(Some("CustomChunk"), Some(b"return 1")), "CustomChunk");
+        assert_eq!(select_chunk_name(None, Some(b"return 1")), "return 1");
+        assert_eq!(select_chunk_name(None, Some(b"first\0rest")), "first");
+        assert_eq!(select_chunk_name(None, Some(b"")), "");
+        assert_eq!(select_chunk_name(None, Some(&[0xff, 0xfe])), "loadstring");
+        assert_eq!(select_chunk_name(None, None), "loadstring");
+    }
+
+    #[test]
+    fn compile_errors_carry_the_stock_short_src() {
+        assert_eq!(format_compile_error("nope", ":1: boom".into()), "[string \"nope\"]:1: boom");
+        assert_eq!(format_compile_error("=Custom", ":1: boom".into()), "Custom:1: boom");
+        assert_eq!(format_compile_error("@dir/file.lua", ":1: boom".into()), "dir/file.lua:1: boom");
+        assert_eq!(format_compile_error("=Custom", "Custom:1: boom".into()), "Custom:1: boom");
+    }
+}

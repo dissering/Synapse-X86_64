@@ -2161,14 +2161,29 @@ function message_box_methods:Show()
     end
     self._showing = false
 end
+local function report_callback_error(failure)
+    local text_ok, text = pcall(tostring, failure)
+    local message = text_ok and text or "unknown error"
+    local trace = message
+    if type(debug) == "table" and type(debug.traceback) == "function" then
+        local trace_ok, traced = pcall(debug.traceback, message, 2)
+        if trace_ok and type(traced) == "string" and #traced > 0 then trace = traced end
+    end
+    local report = rawget(getgenv(), "__synx_report_error_raw")
+    if type(report) == "function" then
+        pcall(report, "runtime", "Synapse X User Script", message, trace)
+    else
+        pcall(warn, "[Synapse X] Runtime Error\n" .. trace)
+    end
+    return message
+end
 function message_box_methods:__deliver(choice)
     if self._done then return end
     self._done = true
     self._closed = true
     local callback = self._callback
     if type(callback) == "function" then
-        local ok, err = pcall(callback, choice)
-        if not ok then warn(err) end
+        xpcall(callback, report_callback_error, choice)
     end
 end
 function MessageBox.new(options)
@@ -2228,7 +2243,8 @@ function hooksignal(signal, hook)
             }
             local allow = hook(info, table.unpack(arguments, 1, arguments.n))
             if allow ~= false then
-                pcall(entry.callback, table.unpack(arguments, 1, arguments.n))
+                xpcall(entry.callback, report_callback_error,
+                    table.unpack(arguments, 1, arguments.n))
             end
         end
     end)
@@ -7196,10 +7212,15 @@ local function synsaveinstance(CustomOptions, CustomOptions2)
 					end
 				end
 				do
+					-- Keep the stock bit32 table identity: protected loaders
+					-- fingerprint both the table and its C closures against
+					-- getrenv(). The byteswap shim is only for old builds and
+					-- stays private to this scope.
+					local private_bit32 = bit32
 					if
-						not bit32.byteswap
+						not private_bit32.byteswap
 						or not (function()
-							local o, r = pcall(bit32.byteswap, 2712847316)
+							local o, r = pcall(private_bit32.byteswap, 2712847316)
 							if not o then
 								return -- It might be disabled on some builds
 							end
@@ -7207,9 +7228,9 @@ local function synsaveinstance(CustomOptions, CustomOptions2)
 						end)()
 					then -- Because Fluxus is missing byteswap
 						-- https://github.com/luau-lang/rfcs/blob/master/docs/function-bit32-byteswap.md
-						local b32 = table.clone(bit32)
+						private_bit32 = table.clone(bit32)
 
-						b32.byteswap = function(n)
+						private_bit32.byteswap = function(n)
 							return bit32.bor(
 								bit32.lshift(n, 24),
 								bit32.band(bit32.lshift(n, 8), 0xFF0000),
@@ -7218,10 +7239,11 @@ local function synsaveinstance(CustomOptions, CustomOptions2)
 							)
 						end
 						if table.isfrozen(bit32) then
-							b32 = table.freeze(b32)
+							private_bit32 = table.freeze(private_bit32)
 						end
-						GLOBAL_ENV.bit32 = b32
 					end
+					assert(type(private_bit32.byteswap) == "function",
+						"saveinstance: bit32.byteswap unavailable")
 
 					-- Use the installed encoder directly: no benchmark or optional
 					-- EncodingService dependency is needed by this integration.
@@ -7390,7 +7412,7 @@ function getrendersteppedlist()
     for _, entry in pairs(renderstep_bindings) do
         local bound_thread = entry.Thread
         if type(bound_thread) ~= "thread" then
-            bound_thread = coroutine.create(entry.Function)
+            bound_thread = coroutine.create(entry.Guarded or entry.Function)
         end
         result[#result + 1] = {Name = entry.Name, Priority = entry.Priority,
             Function = entry.Function, Thread = bound_thread}
@@ -7453,17 +7475,24 @@ local function namecall_guard(self, ...)
         if denied(self, method) then blocked(self, method) end
         if original_index(self, "ClassName") == "RunService" then
             local arguments = table.pack(...)
-            local returns = table.pack(original_namecall(self, ...))
             local name = arguments[1]
+            local callback = nil
+            if method == "BindToRenderStep" and type(arguments[2]) == "number"
+                and type(arguments[3]) == "function" then
+                callback = arguments[3]
+                arguments[3] = function(...)
+                    return xpcall(callback, report_callback_error, ...)
+                end
+            end
+            local returns = table.pack(original_namecall(self, table.unpack(arguments, 1, arguments.n)))
             if type(name) == "string" then
-                if method == "BindToRenderStep" and type(arguments[2]) == "number"
-                    and type(arguments[3]) == "function" then
+                if callback ~= nil then
                     local bound_thread = coroutine.running()
                     if type(bound_thread) ~= "thread" then
                         bound_thread = coroutine.create(arguments[3])
                     end
                     renderstep_bindings[name] = {Name = name, Priority = arguments[2],
-                        Function = arguments[3], Thread = bound_thread}
+                        Function = callback, Guarded = arguments[3], Thread = bound_thread}
                 elseif method == "UnbindFromRenderStep" then
                     renderstep_bindings[name] = nil
                 end
@@ -7643,6 +7672,53 @@ local function console_enabled()
     local ok, value = pcall(console_enabled_raw)
     return not ok or value ~= false
 end
+-- @error-reporting start
+-- One error path for executor callbacks. The native ring always gets the
+-- record so the UI can persist it to errors.log even with its console off;
+-- when the UI console is off the same error is forwarded to Roblox's console
+-- exactly once. A failed ring write falls back to the UI console stream.
+local error_titles = {
+    syntax = "Syntax Error", runtime = "Runtime Error", timeout = "Execution Timed Out",
+    environment = "Executor Environment Error", internal = "Internal Executor Error",
+}
+local function report_script_error(kind, source, message, trace)
+    kind = tostring(kind or "runtime")
+    source = tostring(source or "Synapse X User Script")
+    message = tostring(message or "unknown error")
+    trace = tostring(trace or message)
+    local env = getgenv()
+    local title = error_titles[string.lower(kind)] or "Runtime Error"
+    local banner = "[Synapse X] " .. title .. "\n" .. trace
+    local recorded = false
+    local reporter = rawget(env, "__synx_report_script_error_raw")
+    if type(reporter) == "function" then
+        local ok, accepted = pcall(reporter, kind, source, message, trace)
+        recorded = ok and accepted ~= nil and accepted ~= false
+    end
+    local enabled = rawget(env, "__synx_console_enabled_raw")
+    local console_on = true
+    if type(enabled) == "function" then
+        local ok_on, on = pcall(enabled)
+        if ok_on and on == false then console_on = false end
+    end
+    if not recorded and console_on then
+        local output = rawget(env, "__synx_console_output_raw")
+        if type(output) == "function" then
+            local ok, accepted = pcall(output, 1, banner)
+            recorded = ok and accepted ~= false
+        end
+    end
+    if not console_on or not recorded then
+        local originals = rawget(env, "__synx_console_originals")
+        local forward = type(originals) == "table" and originals.warn or nil
+        if type(forward) == "function" then
+            pcall(forward, banner)
+        end
+    end
+    return recorded
+end
+rawset(getgenv(), "__synx_report_error_raw", report_script_error)
+-- @error-reporting end
 local function report(level, text)
     if type(report_output) ~= "function" then return end
     if not from_executor_thread() or not console_enabled() then return end
@@ -7680,9 +7756,7 @@ function print(...)
 end
 function warn(...)
     local text = format_values(...)
-    if not string.find(text, "^%[Synapse X%] ", 1) then
-        report(1, text)
-    end
+    report(1, text)
     return forward_original("warn", ...)
 end
 function rconsoleinput()
@@ -10297,6 +10371,76 @@ getscriptfunction = getscriptclosure
 
 -- @wrapper signal.WRAPPER
 local raw_task_spawn = task.spawn
+-- Engine-invoked signal callbacks run outside the task proxy. Wrap only the
+-- callbacks executor code connects so their errors reach the error ring.
+local guarded_signal_callbacks = setmetatable({}, { __mode = "k" })
+local original_signal_callbacks = setmetatable({}, { __mode = "k" })
+local function report_signal_callback(failure)
+    local text_ok, text = pcall(tostring, failure)
+    local message = text_ok and text or "unknown error"
+    local trace = message
+    if type(debug) == "table" and type(debug.traceback) == "function" then
+        local ok, traced = pcall(debug.traceback, message, 2)
+        if ok and type(traced) == "string" and #traced > 0 then trace = traced end
+    end
+    local report = rawget(getgenv(), "__synx_report_error_raw")
+    if type(report) == "function" then
+        pcall(report, "runtime", "Synapse X User Script", message, trace)
+    else
+        pcall(warn, "[Synapse X] Runtime Error\n" .. trace)
+    end
+    return message
+end
+local function guard_signal_callback(callback)
+    if type(callback) ~= "function" then return callback end
+    local guarded = guarded_signal_callbacks[callback]
+    if guarded ~= nil then return guarded end
+    guarded = function(...)
+        return xpcall(callback, report_signal_callback, ...)
+    end
+    guarded_signal_callbacks[callback] = guarded
+    original_signal_callbacks[guarded] = callback
+    return guarded
+end
+local function executor_caller()
+    local caller = checkcaller
+    if type(caller) ~= "function" then return false end
+    local ok, value = pcall(caller)
+    return ok and value == true
+end
+do
+    local sample_ok, sample = pcall(function() return game:GetService("RunService").Heartbeat end)
+    local sample_metatable
+    if sample_ok then
+        pcall(function() sample_metatable = getrawmetatable(sample) end)
+    end
+    if type(sample_metatable) == "table"
+        and type(rawget(sample_metatable, "__namecall")) == "function"
+        and type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
+        local original
+        local hooked, previous = pcall(hookmetamethod, sample, "__namecall", function(self, ...)
+            local method = getnamecallmethod()
+            if (method == "Connect" or method == "Once" or method == "ConnectParallel")
+                and executor_caller() then
+                local arguments = table.pack(...)
+                if type(arguments[1]) == "function" then
+                    arguments[1] = guard_signal_callback(arguments[1])
+                end
+                return original(self, table.unpack(arguments, 1, arguments.n))
+            end
+            return original(self, ...)
+        end)
+        if hooked and type(previous) == "function" then
+            original = previous
+        else
+            local report = rawget(getgenv(), "__synx_report_error_raw")
+            if type(report) == "function" then
+                pcall(report, "internal", "Synapse X Executor",
+                    "signal callback guard unavailable: " .. tostring(previous), "")
+            end
+        end
+    end
+end
 local raw_getconnections = __synx_signal_connections_raw
 local raw_setconnectionenabled = __synx_signal_setenabled_raw
 local raw_setnodeenabled = __synx_signal_setenabled_node_raw
@@ -10345,7 +10489,8 @@ function getconnections(signal)
             Enabled = row[5] == true,
             ForeignState = foreign,
             LuaConnection = row[1] ~= 0 and row[2] ~= 0,
-            Function = typeof(callback) == "function" and callback or nil,
+            Function = typeof(callback) == "function"
+                and (original_signal_callbacks[callback] or callback) or nil,
             Thread = typeof(thread) == "thread" and thread or nil,
         }
         local disconnected = false
@@ -10476,7 +10621,7 @@ function firesignal(signal, ...)
     for _, connection in ipairs(connections) do
         if connection.Enabled == true and connection.ForeignState == false then
             if type(connection.Function) == "function" then
-                raw_task_spawn(connection.Function, table.unpack(arguments, 1, arguments.n))
+                task.spawn(connection.Function, table.unpack(arguments, 1, arguments.n))
             elseif type(connection.Thread) == "thread" then
                 pcall(function()
                     connection:Fire(table.unpack(arguments, 1, arguments.n))
@@ -11835,17 +11980,24 @@ local function __synx_actor_error_handler(reason)
             trace = table.concat(kept, "\n")
         end
     end
-    local report = rawget(getgenv(), "__synx_report_script_error_raw")
-    local console_on = true
-    local enabled = rawget(getgenv(), "__synx_console_enabled_raw")
-    if type(enabled) == "function" then
-        local ok_on, on = pcall(enabled)
-        if ok_on and on == false then console_on = false end
-    end
-    if console_on and type(report) == "function" then
+    local report = rawget(getgenv(), "__synx_report_error_raw")
+    if type(report) == "function" then
         pcall(report, "runtime", "Synapse X User Script", message, trace)
     else
-        pcall(warn, "[Synapse X] Runtime Error\n" .. trace)
+        local native = rawget(getgenv(), "__synx_report_script_error_raw")
+        local reported = false
+        if type(native) == "function" then
+            reported = pcall(native, "runtime", "Synapse X User Script", message, trace)
+        end
+        local console_on = true
+        local enabled = rawget(getgenv(), "__synx_console_enabled_raw")
+        if type(enabled) == "function" then
+            local ok_on, on = pcall(enabled)
+            if ok_on and on == false then console_on = false end
+        end
+        if not reported or not console_on then
+            pcall(warn, "[Synapse X] Runtime Error\n" .. trace)
+        end
     end
     return trace
 end
@@ -12973,8 +13125,22 @@ do
         local previous = paint_in_progress
         paint_in_progress = true
         for _, record in ipairs(ordered) do
-            local ok, reason = pcall(record.callback)
-            if not ok then warn(reason) end
+            xpcall(record.callback, function(failure)
+                local text_ok, text = pcall(tostring, failure)
+                local message = text_ok and text or "unknown error"
+                local trace = message
+                if type(debug) == "table" and type(debug.traceback) == "function" then
+                    local trace_ok, traced = pcall(debug.traceback, message, 2)
+                    if trace_ok and type(traced) == "string" and #traced > 0 then trace = traced end
+                end
+                local report = rawget(getgenv(), "__synx_report_error_raw")
+                if type(report) == "function" then
+                    pcall(report, "runtime", "Drawing callback", message, trace)
+                else
+                    pcall(warn, "[Synapse X] Runtime Error\n" .. trace)
+                end
+                return message
+            end)
         end
         paint_in_progress = previous
     end

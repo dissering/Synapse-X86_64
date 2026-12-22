@@ -78,7 +78,7 @@ if ($publishedUnexpected.Count -ne 0) {
 
 $releaseDir = Join-Path $repo 'release'
 New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
-foreach ($staleName in @('Injector.dll')) {
+foreach ($staleName in @('Injector.dll', 'synapse_x_executor.dll')) {
     $stale = Join-Path $releaseDir $staleName
     if (Test-Path -LiteralPath $stale) {
         Remove-Item -LiteralPath $stale -Recurse -Force

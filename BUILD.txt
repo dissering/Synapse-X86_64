@@ -11,7 +11,9 @@ Third-party JavaScript and the embedded SAVEINSTANCE_SOURCE string retain their
 original comments so source semantics and attribution are preserved.
 
 Build on Windows x64 with Rust/Cargo 1.85+, Git, CMake, Visual Studio 2022 C++
-x64 tools, PowerShell, .NET SDK, and Node.js for the editor completion check.
+x64 tools, PowerShell, .NET SDK, and Node.js 20+ (Svelte frontend in ui-tauri
+and the editor completion check). The shipped UI is the Svelte 5 + Tauri 2 app
+in ui-tauri/; the WinForms UI in ui/synapse-x stays as a fallback.
 The first command fetches and verifies Luau 0.750 at commit
 d87dca357ec377579c12e68651356f7d08fbedfb.
 
@@ -24,7 +26,18 @@ d87dca357ec377579c12e68651356f7d08fbedfb.
   cargo clippy --release -p synapse-x-executor --lib --no-deps -- -D warnings
   cargo build --release -p synapse-x-executor
   Pop-Location
+  # Shipped UI (Svelte 5 + Tauri 2); needs npm and the Tauri CLI:
+  .\build-tauri.ps1 -SkipNativeBuild -RuntimeDll .\rust\target\release\synapse_x_executor.dll
+  # Fallback UI (WinForms):
   .\build-ui.ps1 -SkipNativeBuild -RuntimeDll .\rust\target\release\synapse_x_executor.dll
+
+build-tauri.ps1 installs ui-tauri/node_modules with npm ci (npm install when
+node_modules is absent), runs npm run build, then the Tauri build (or
+cargo build --release in ui-tauri/src-tauri when the Tauri CLI is missing).
+The executor DLL is copied next to the built exe and into release/. If npm or
+the Tauri CLI cannot be reached offline it reports that and falls back to
+build-ui.ps1 unless -NoFallback is passed. The WinForms exe in release/ is only
+overwritten when it is not locked.
 
 The CLVM Luau compiler and register VM is the Rust mirror under
 rust/crates/clvm-*. From rust/:
@@ -36,11 +49,12 @@ The Roblox bridge that hosted the C++ environment is the Rust mirror in
 rust/crates/roblox-bridge; the C++ copy is retired. From rust/:
   cargo test -p roblox-bridge
 
-The final artifact is a single compressed, ReadyToRun file:
-release/Synapse X.exe. The executor DLL and the built-in Synapse v2.7
-decompiler are embedded in the EXE; no sidecar Injector.dll or separate
-decompiler files are required. The EXE bundles the .NET runtime; recipient
-systems still need Microsoft WebView2 Runtime. Cargo and NuGet restore
+The final artifact is release/Synapse X.exe. The Tauri build (shipped UI)
+places synapse_x_executor.dll next to it; the WinForms fallback is a single
+compressed, ReadyToRun file with the executor DLL and the built-in Synapse
+v2.7 decompiler embedded, so no sidecar Injector.dll or separate decompiler
+files are required. The WinForms EXE bundles the .NET runtime; both UIs need
+Microsoft WebView2 Runtime on the recipient system. Cargo and NuGet restore
 dependencies from the pinned project manifests.
 
 See NOTICE.txt and the bundled AGPL/MIT license texts before redistribution.

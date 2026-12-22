@@ -94,7 +94,9 @@ static int loadstring_native(lua_State* L) {
     }
     size_t length = 0;
     const char* source = lua_tolstring(L, 1, &length);
-    const char* chunk = "=loadstring";
+    // Stock loadstring is luaL_optstring(L, 2, s): the source names the chunk
+    // when no explicit name is given.
+    const char* chunk = source;
     if (lua_gettop(L) >= 2 && lua_type(L, 2) == LUA_TSTRING) chunk = lua_tostring(L, 2);
     std::string bytecode;
     try {

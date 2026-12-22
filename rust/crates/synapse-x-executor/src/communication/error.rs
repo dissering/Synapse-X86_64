@@ -236,6 +236,15 @@ pub(crate) fn errors_since(after_id: u64) -> Vec<ScriptErrorRecord> {
     log.records.iter().filter(|record| record.id > after_id).cloned().collect()
 }
 
+// One wire batch: the oldest records the caller has not seen yet. The pipe
+// writes exactly this, and the UI asks again with the last id it received.
+pub(crate) fn batch_since(after_id: u64, limit: usize) -> Vec<ScriptErrorRecord> {
+    errors_since(after_id).into_iter().take(limit).collect()
+}
+
+#[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,6 +295,7 @@ mod tests {
 
     #[test]
     fn error_ring_is_bounded_and_keeps_monotonic_ids() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         clear();
         let start_id = {
             let first = record(ScriptErrorKind::Runtime, "script", "one", "");
@@ -305,5 +315,24 @@ mod tests {
         let next = record(ScriptErrorKind::Runtime, "script", "after clear", "");
         assert!(next.id > newest);
         let _ = start_id;
+    }
+
+    #[test]
+    fn batch_since_returns_oldest_unseen_records_in_order() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        clear();
+        let base = errors_since(0).last().map(|record| record.id).unwrap_or(0);
+        let mut ids = Vec::new();
+        for index in 0..40 {
+            ids.push(record(ScriptErrorKind::Runtime, "batch", &format!("batch {index}"), "").id);
+        }
+        let batch = batch_since(base, 32);
+        assert_eq!(batch.len(), 32);
+        assert_eq!(batch.first().map(|record| record.id), ids.first().copied());
+        assert_eq!(batch.last().map(|record| record.id), Some(ids[31]));
+        assert!(batch.windows(2).all(|pair| pair[0].id < pair[1].id));
+        let rest = batch_since(batch.last().unwrap().id, 32);
+        assert_eq!(rest.len(), 8);
+        assert_eq!(rest.last().map(|record| record.id), ids.last().copied());
     }
 }

@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -43,23 +44,31 @@ namespace Synapse_X
         private void BackendStatusChanged(object sender, BackendStatusEventArgs e)
         {
             if (IsDisposed || closing || !IsHandleCreated) return;
-            BeginInvoke(new Action(() =>
+            try
             {
-                if (IsDisposed || closing) return;
-                var status = e.Status;
-                if (status.State == BackendState.Attached)
+                BeginInvoke(new Action(() =>
                 {
-                    AddToExecutionPIDS(status.Pid);
-                    ClearExecutionConsoleLog();
-                    ShowExecutionConsoleIfEnabled(false);
-                    _ = PushConsoleEnabledAsync(GlobalVariables.ConsoleEnabled);
-                }
-                else if (status.State == BackendState.Failed)
-                {
-                    RemoveFromExecutionPIDS(status.Pid);
-                }
-                UpdateAttachButtonState();
-            }));
+                    if (IsDisposed || closing) return;
+                    var status = e.Status;
+                    if (status.State == BackendState.Attached)
+                    {
+                        AddToExecutionPIDS(status.Pid);
+                        ClearExecutionConsoleLog();
+                        ShowExecutionConsoleIfEnabled(false);
+                        _ = PushConsoleEnabledAsync(GlobalVariables.ConsoleEnabled);
+                    }
+                    else if (status.State == BackendState.Failed)
+                    {
+                        RemoveFromExecutionPIDS(status.Pid);
+                    }
+                    UpdateAttachButtonState();
+                }));
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException ex)
+            {
+                Trace.TraceWarning("Backend status update could not be dispatched: {0}", ex.Message);
+            }
         }
 
         private void StartClientRefresh()
@@ -140,9 +149,9 @@ namespace Synapse_X
                 }
                 UpdateAttachButtonState();
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                                                                             
+                Trace.TraceWarning("Attached client refresh failed: {0}", ex.Message);
                 return;
             }
 
@@ -165,9 +174,9 @@ namespace Synapse_X
                 }
                 UpdateAttachButtonState();
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                                                                             
+                Trace.TraceWarning("Attached client probe failed: {0}", ex.Message);
             }
             finally { clientRefreshRunning = false; }
         }
@@ -249,38 +258,51 @@ namespace Synapse_X
             scriptErrorPollRunning = true;
             try
             {
-                var selected = GlobalVariables.ExecutionPIDS
-                    .Where(entry => entry.Value && int.TryParse(entry.Key, out _))
-                    .Select(entry => int.Parse(entry.Key)).ToArray();
-                if (selected.Length == 0) return;
-                var reports = new List<ScriptErrorInfo>();
-                foreach (var pid in selected)
+                // Errors are persisted and shown for every attached client, not
+                // only the selected one: a background Auto Exec failure must not
+                // vanish because the user selected another game window.
+                var attached = GlobalVariables.ExecutionPIDS.Keys
+                    .Where(key => int.TryParse(key, out _))
+                    .Select(int.Parse).ToArray();
+                if (attached.Length == 0) return;
+                foreach (var pid in attached)
                 {
-                    ulong lastId;
-                    lock (lastScriptErrorIds)
+                    try
                     {
-                        lastScriptErrorIds.TryGetValue(pid, out lastId);
-                    }
-                    ulong newest = lastId;
-                    // Keep pulling full batches until the ring is drained for this tick.
-                    for (int round = 0; round < MaxDrainRounds; round++)
-                    {
-                        var batch = await Backend.PollScriptErrorsAsync(pid, newest);
-                        if (batch.Count == 0) break;
-                        AppendDroppedNotice(newest, batch[0].Id);
-                        ulong previous = newest;
-                        foreach (var report in batch)
+                        ulong lastId;
+                        lock (lastScriptErrorIds)
                         {
-                            reports.Add(report);
-                            if (report.Id > newest) newest = report.Id;
+                            lastScriptErrorIds.TryGetValue(pid, out lastId);
                         }
-                        if (newest == previous) break;
+                        ulong newest = lastId;
+                        var reports = new List<ScriptErrorInfo>();
+                        // Keep pulling full batches until the ring is drained for this tick.
+                        for (int round = 0; round < MaxDrainRounds; round++)
+                        {
+                            var batch = await Backend.PollScriptErrorsAsync(pid, newest);
+                            if (batch.Count == 0) break;
+                            AppendDroppedNotice(newest, batch[0].Id);
+                            ulong previous = newest;
+                            foreach (var report in batch)
+                            {
+                                reports.Add(report);
+                                if (report.Id > newest) newest = report.Id;
+                            }
+                            if (newest == previous) break;
+                        }
+                        lock (lastScriptErrorIds) lastScriptErrorIds[pid] = newest;
+                        if (reports.Count > 0) ShowErrorReports(reports);
                     }
-                    lock (lastScriptErrorIds) lastScriptErrorIds[pid] = newest;
+                    catch (Exception ex)
+                    {
+                        Trace.TraceWarning("Script error polling failed for PID {0}: {1}", pid, ex.Message);
+                    }
                 }
-                if (reports.Count > 0) ShowErrorReports(reports);
             }
-            catch (Exception) { }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning("Script error polling failed: {0}", ex.Message);
+            }
             finally { scriptErrorPollRunning = false; }
         }
 
@@ -296,37 +318,47 @@ namespace Synapse_X
                 if (selected.Length == 0) return;
                 foreach (var pid in selected)
                 {
-                    ulong lastId;
-                    lock (lastConsoleOutputIds)
+                    try
                     {
-                        lastConsoleOutputIds.TryGetValue(pid, out lastId);
-                    }
-                    ulong newest = lastId;
-                    for (int round = 0; round < MaxDrainRounds; round++)
-                    {
-                        var batch = await Backend.PollConsoleOutputAsync(pid, newest);
-                        if (batch.Count == 0) break;
-                        AppendDroppedNotice(newest, batch[0].Id);
-                        ulong previous = newest;
-                        foreach (var message in batch)
+                        ulong lastId;
+                        lock (lastConsoleOutputIds)
                         {
-                            if (message.Id > newest) newest = message.Id;
-                            if (string.Equals(message.Text, "__synx_session_reset__", StringComparison.Ordinal))
-                            {
-                                ClearExecutionConsoleLog();
-                                // The native error ring is cleared on the same reset, so its
-                                // cursor must start over too or the id jump looks like loss.
-                                lock (lastScriptErrorIds) lastScriptErrorIds.Remove(pid);
-                                continue;
-                            }
-                            AppendConsoleEntry(ConsoleEntry.Stream(pid, message.Level, message.Text));
+                            lastConsoleOutputIds.TryGetValue(pid, out lastId);
                         }
-                        if (newest == previous) break;
+                        ulong newest = lastId;
+                        for (int round = 0; round < MaxDrainRounds; round++)
+                        {
+                            var batch = await Backend.PollConsoleOutputAsync(pid, newest);
+                            if (batch.Count == 0) break;
+                            AppendDroppedNotice(newest, batch[0].Id);
+                            ulong previous = newest;
+                            foreach (var message in batch)
+                            {
+                                if (message.Id > newest) newest = message.Id;
+                                if (string.Equals(message.Text, "__synx_session_reset__", StringComparison.Ordinal))
+                                {
+                                    ClearExecutionConsoleLog();
+                                    // The native error ring is cleared on the same reset, so its
+                                    // cursor must start over too or the id jump looks like loss.
+                                    lock (lastScriptErrorIds) lastScriptErrorIds.Remove(pid);
+                                    continue;
+                                }
+                                AppendConsoleEntry(ConsoleEntry.Stream(pid, message.Level, message.Text));
+                            }
+                            if (newest == previous) break;
+                        }
+                        lock (lastConsoleOutputIds) lastConsoleOutputIds[pid] = newest;
                     }
-                    lock (lastConsoleOutputIds) lastConsoleOutputIds[pid] = newest;
+                    catch (Exception ex)
+                    {
+                        Trace.TraceWarning("Console output polling failed for PID {0}: {1}", pid, ex.Message);
+                    }
                 }
             }
-            catch (Exception) { }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning("Console output polling failed: {0}", ex.Message);
+            }
             finally { consoleOutputPollRunning = false; }
         }
 
@@ -351,13 +383,21 @@ namespace Synapse_X
         {
             var list = reports?.Where(report => report != null).ToList();
             if (list == null || list.Count == 0) return;
+            // Persist first: errors.log must receive the report even when the UI
+            // console is disabled or the window is already gone.
+            ScriptErrorLog.Write(list);
             if (IsDisposed) return;
             if (InvokeRequired)
             {
-                BeginInvoke(new Action(() => ShowErrorReports(list)));
+                try { BeginInvoke(new Action(() => ShowErrorReports(list))); }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException ex)
+                {
+                    Trace.TraceWarning("Script error could not be dispatched to the console: {0}", ex.Message);
+                }
                 return;
             }
-            ScriptErrorLog.Write(list);
+            ShowExecutionConsoleIfEnabled(false);
             foreach (var report in list)
                 AppendConsoleEntry(ConsoleEntry.FromReport(report));
         }
@@ -381,25 +421,32 @@ namespace Synapse_X
 
         private void AppendConsoleEntry(ConsoleEntry entry)
         {
-            if (entry == null || closing || IsDisposed || !GlobalVariables.ConsoleEnabled) return;
+            if (entry == null || closing || IsDisposed) return;
+            if (!GlobalVariables.ConsoleEnabled)
+            {
+                // Error entries are persisted by ShowErrorReports before this point;
+                // everything else is intentionally not shown while the console is off.
+                return;
+            }
             if (!IsHandleCreated) return;
             if (InvokeRequired)
             {
                 try { BeginInvoke(new Action(() => AppendConsoleEntry(entry))); }
                 catch (ObjectDisposedException) { }
-                catch (InvalidOperationException) { }
+                catch (InvalidOperationException ex)
+                {
+                    Trace.TraceWarning("Console entry could not be dispatched: {0}", ex.Message);
+                }
                 return;
             }
             if (IsDisposed || closing || !GlobalVariables.ConsoleEnabled) return;
             try
             {
                 var console = executionConsole;
-                if (console == null || console.IsDisposed)
+                if (console == null || console.IsDisposed || !console.AppendEntry(entry))
                 {
                     QueueConsoleEntry(entry);
-                    return;
                 }
-                console.AppendEntry(entry);
             }
             catch (ObjectDisposedException) { QueueConsoleEntry(entry); }
             catch (InvalidOperationException) { QueueConsoleEntry(entry); }
@@ -408,27 +455,46 @@ namespace Synapse_X
         private void QueueConsoleEntry(ConsoleEntry entry)
         {
             if (entry == null) return;
-            if (pendingConsoleEntries.Count >= MaxPendingConsoleEntries)
+            lock (pendingConsoleEntries)
             {
-                pendingConsoleEntries.RemoveAt(0);
-                pendingConsoleEntriesDropped++;
+                if (pendingConsoleEntries.Count >= MaxPendingConsoleEntries)
+                {
+                    pendingConsoleEntries.RemoveAt(0);
+                    pendingConsoleEntriesDropped++;
+                }
+                pendingConsoleEntries.Add(entry);
             }
-            pendingConsoleEntries.Add(entry);
         }
 
         private void FlushPendingConsoleEntries(ExecutionConsoleForm console)
         {
             if (console == null) return;
-            if (pendingConsoleEntriesDropped > 0)
+            List<ConsoleEntry> pending;
+            int dropped;
+            lock (pendingConsoleEntries)
             {
-                console.AppendEntry(ConsoleEntry.Notice(pendingConsoleEntriesDropped == 1
-                    ? "1 entry dropped"
-                    : pendingConsoleEntriesDropped + " entries dropped"));
+                dropped = pendingConsoleEntriesDropped;
                 pendingConsoleEntriesDropped = 0;
+                pending = new List<ConsoleEntry>(pendingConsoleEntries);
+                pendingConsoleEntries.Clear();
             }
-            foreach (var pending in pendingConsoleEntries)
-                console.AppendEntry(pending);
-            pendingConsoleEntries.Clear();
+            if (dropped > 0)
+            {
+                var notice = ConsoleEntry.Notice(dropped == 1
+                    ? "1 entry dropped"
+                    : dropped + " entries dropped");
+                if (!console.AppendEntry(notice))
+                {
+                    lock (pendingConsoleEntries) pendingConsoleEntriesDropped += dropped;
+                }
+            }
+            for (int index = 0; index < pending.Count; index++)
+            {
+                if (console.AppendEntry(pending[index])) continue;
+                for (int rest = index; rest < pending.Count; rest++)
+                    QueueConsoleEntry(pending[rest]);
+                break;
+            }
         }
 
         private ExecutionConsoleForm EnsureExecutionConsole()
@@ -448,7 +514,12 @@ namespace Synapse_X
             if (!IsHandleCreated) return;
             if (InvokeRequired)
             {
-                BeginInvoke(new Action(() => ShowExecutionConsoleIfEnabled(activate)));
+                try { BeginInvoke(new Action(() => ShowExecutionConsoleIfEnabled(activate))); }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException ex)
+                {
+                    Trace.TraceWarning("Console window could not be dispatched: {0}", ex.Message);
+                }
                 return;
             }
             if (closing || IsDisposed || !GlobalVariables.ConsoleEnabled) return;
@@ -465,7 +536,10 @@ namespace Synapse_X
                 }
             }
             catch (ObjectDisposedException) { }
-            catch (InvalidOperationException) { }
+            catch (InvalidOperationException ex)
+            {
+                Trace.TraceWarning("Console window could not be shown: {0}", ex.Message);
+            }
         }
 
         private void ApplyConsoleEnabled(bool enabled)
@@ -475,7 +549,10 @@ namespace Synapse_X
             {
                 try { BeginInvoke(new Action(() => ApplyConsoleEnabled(enabled))); }
                 catch (ObjectDisposedException) { }
-                catch (InvalidOperationException) { }
+                catch (InvalidOperationException ex)
+                {
+                    Trace.TraceWarning("Console toggle could not be dispatched: {0}", ex.Message);
+                }
                 return;
             }
             if (IsDisposed || closing) return;
@@ -498,7 +575,10 @@ namespace Synapse_X
                 foreach (var pid in pids)
                     await backend.SetConsoleEnabledAsync(pid, enabled).ConfigureAwait(false);
             }
-            catch (Exception) { }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning("Console state could not be pushed to the executor: {0}", ex.Message);
+            }
         }
 
         private void SyncOptionsConsoleEnabled(bool enabled)
@@ -514,17 +594,26 @@ namespace Synapse_X
             {
                 try { BeginInvoke(new Action(ClearExecutionConsoleLog)); }
                 catch (ObjectDisposedException) { }
-                catch (InvalidOperationException) { }
+                catch (InvalidOperationException ex)
+                {
+                    Trace.TraceWarning("Console clear could not be dispatched: {0}", ex.Message);
+                }
                 return;
             }
             try
             {
-                pendingConsoleEntries.Clear();
-                pendingConsoleEntriesDropped = 0;
+                lock (pendingConsoleEntries)
+                {
+                    pendingConsoleEntries.Clear();
+                    pendingConsoleEntriesDropped = 0;
+                }
                 executionConsole?.ClearLog();
             }
             catch (ObjectDisposedException) { }
-            catch (InvalidOperationException) { }
+            catch (InvalidOperationException ex)
+            {
+                Trace.TraceWarning("Console could not be cleared: {0}", ex.Message);
+            }
         }
 
         private void DisposeExecutionConsole()
@@ -534,13 +623,24 @@ namespace Synapse_X
             if (console == null) return;
             try { console.Dispose(); }
             catch (ObjectDisposedException) { }
+            catch (InvalidOperationException ex)
+            {
+                Trace.TraceWarning("Console window could not be disposed: {0}", ex.Message);
+            }
         }
 
         private void SetExecuteButtonEnabled(bool enabled)
         {
             if (IsDisposed || !IsHandleCreated) return;
             if (InvokeRequired)
-                BeginInvoke(new Action(() => SetExecuteButtonEnabled(enabled)));
+            {
+                try { BeginInvoke(new Action(() => SetExecuteButtonEnabled(enabled))); }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException ex)
+                {
+                    Trace.TraceWarning("Execute button state could not be dispatched: {0}", ex.Message);
+                }
+            }
             else
                 Execute.Enabled = enabled;
         }

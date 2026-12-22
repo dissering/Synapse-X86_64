@@ -208,17 +208,27 @@ if type(raw_task) == "table" and type(raw_task.spawn) == "function" then
                 trace = __synx_clean_async_trace(traced, message)
             end
         end
-        local report = rawget(getgenv(), "__synx_report_script_error_raw")
-        local console_on = true
-        local enabled = rawget(getgenv(), "__synx_console_enabled_raw")
-        if type(enabled) == "function" then
-            local ok_on, on = pcall(enabled)
-            if ok_on and on == false then console_on = false end
-        end
-        if console_on and type(report) == "function" then
+        -- Always record: the UI persists the error ring to errors.log even
+        -- while its console is off. The helper forwards to Roblox's console
+        -- exactly once when the UI console is off.
+        local report = rawget(getgenv(), "__synx_report_error_raw")
+        if type(report) == "function" then
             pcall(report, "runtime", "Synapse X User Script", message, trace)
         else
-            pcall(warn, "[Synapse X] Runtime Error\n" .. trace)
+            local native = rawget(getgenv(), "__synx_report_script_error_raw")
+            local reported = false
+            if type(native) == "function" then
+                reported = pcall(native, "runtime", "Synapse X User Script", message, trace)
+            end
+            local console_on = true
+            local enabled = rawget(getgenv(), "__synx_console_enabled_raw")
+            if type(enabled) == "function" then
+                local ok_on, on = pcall(enabled)
+                if ok_on and on == false then console_on = false end
+            end
+            if not reported or not console_on then
+                pcall(warn, "[Synapse X] Runtime Error\n" .. trace)
+            end
         end
         return trace
     end
