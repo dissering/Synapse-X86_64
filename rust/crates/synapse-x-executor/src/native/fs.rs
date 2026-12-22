@@ -173,7 +173,9 @@ pub(crate) fn workspace() -> &'static Path {
         let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        base.join("synapse_x_executor").join("workspace")
+        // Workspace and autoexec live side by side under the Synapse X folder
+        // as separate directories, so scripts cannot see the autoexec files.
+        base.join("Synapse X").join("workspace")
     })
 }
 

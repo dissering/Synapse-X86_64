@@ -348,10 +348,11 @@ namespace Synapse_X
 
         private void WorkspaceFolder_Click(object sender, EventArgs e)
         {
-                                                                              
+             // The workspace sits beside autoexec under the Synapse X folder, as
+            // its own directory; the executor resolves the same path.
             var local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
             var root = string.IsNullOrEmpty(local) ? Path.GetTempPath() : local;
-            OpenFolder(Path.GetFullPath(Path.Combine(root, "synapse_x_executor", "workspace")));
+            OpenFolder(Path.GetFullPath(Path.Combine(root, "Synapse X", "workspace")));
         }
 
         private void OpenFolder(string path)

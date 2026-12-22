@@ -1,0 +1,9 @@
+[package]
+name = "clvm-lexer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "clvm_lexer"
+path = "src/lib.rs"

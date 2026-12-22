@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/clvm-lexer",
     "crates/elixir-win",
     "crates/elixir-guest",
     "crates/synapse-x-native-core",
