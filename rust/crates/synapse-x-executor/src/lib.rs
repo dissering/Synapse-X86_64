@@ -569,6 +569,7 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
         native::callback::register()?;
         run_chunk(runtime_wrapper_bytecode("callback.WRAPPER")?, "synx_callback_wrapper")?;
         native::signal::register()?;
+        native::signal_info::register()?;
         }
         if stage == 6 {
         native::click::register()?;
@@ -619,6 +620,7 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
     native::identity::register()?;
     run_chunk(runtime_wrapper_bytecode("identity.WRAPPER")?, "synx_identity_wrappers")?;
     native::hook::register()?;
+    native::hook_layers::register()?;
     run_chunk(runtime_wrapper_bytecode("hook.WRAPPER")?, "synx_hook_wrappers")?;
     run_chunk(runtime_wrapper_bytecode("metamethod.WRAPPER")?, "synx_metamethod_wrappers")?;
     run_chunk(runtime_wrapper_bytecode("signal.WRAPPER")?, "synx_signal_wrappers")?;

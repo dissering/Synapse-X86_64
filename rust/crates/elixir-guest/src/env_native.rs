@@ -17,7 +17,7 @@ const LUA_REGISTRYINDEX: i32 = -10000;
 const LUA_L_WHERE_RVA: usize = 0x354_652a;
 const LUA_PUSHSTRING_RVA: usize = 0x236_603f;
 const LUA_CONCAT_RVA: usize = 0x352_fb1b;
-const LUA_ERROR_RVA: usize = 0x352_f119;
+pub const LUA_ERROR_RVA: usize = 0x352_f119;
 const LUA_L_WHERE_BYTES: [u8; 16] = [
     0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x81, 0xec, 0x48, 0x01, 0x00, 0x00,
 ];
@@ -42,7 +42,7 @@ const LUA_PUSHVALUE_RVA: usize = 0x236_45cc;
 const LUA_PUSHCLOSUREK_RVA: usize = 0x236_554f;
 const LUA_SETFIELD_RVA: usize = 0x236_4694;
 const LUA_CREATETABLE_RVA: usize = 0x236_5184;
-const LUA_SETMETATABLE_RVA: usize = 0x236_5e24;
+pub const LUA_SETMETATABLE_RVA: usize = 0x236_5e24;
 const LUA_H_SETREADONLY_RVA: usize = 0x236_5b8c;
 const TABLE_SAFEENV_OFFSET: usize = 5;
 const TABLE_ARRAY_COUNT_OFFSET: usize = 0x08;

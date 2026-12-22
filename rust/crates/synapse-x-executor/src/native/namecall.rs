@@ -30,7 +30,7 @@ impl Drop for FsRestore {
     }
 }
 
-fn current_method(lua_state: usize) -> Option<usize> {
+pub(crate) fn current_method(lua_state: usize) -> Option<usize> {
     let text = read_ptr(lua_state + NAMECALL_SLOT).filter(|&p| plausible_ptr(p))?;
                                                                            
                                                                             

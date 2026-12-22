@@ -1592,15 +1592,7 @@ publish("getfflag", function(name)
 end)
 
 publish("getfflagtype", function(name)
-    local value = getfflag(name)
-    if type(value) ~= "string" then return nil end
-    local lower = string.lower(value)
-    if lower == "true" or lower == "false" then return "bool" end
-    local number = tonumber(value)
-    if number ~= nil then
-        return number % 1 == 0 and "int" or "double"
-    end
-    return "string"
+    return __synx_fflag_type_raw(getfflag(name))
 end)
 
 publish("queue_on_teleport", function(source)
@@ -2086,65 +2078,6 @@ function issignalhooked(signal)
 end
 is_signal_hooked = issignalhooked
 
-local replication_whitelist = {
-    { Parent = "Player", Event = "Kill" },
-    { Parent = "Player", Event = "CharacterAdded" },
-    { Parent = "Humanoid", Event = "Died" },
-    { Parent = "Players", Event = "PlayerAdded" },
-    { Parent = "RunService", Event = "Heartbeat" },
-}
-local function signal_identity(signal)
-    local raw = __synx_signal_layout_raw and __synx_signal_layout_raw(signal)
-    if type(raw) ~= "string" then return nil, nil end
-    return raw:match("class=([^|]+)"), raw:match("event=([^|]+)")
-end
-function cansignalreplicate(signal)
-    assert(typeof(signal) == "RBXScriptSignal", "cansignalreplicate expects an RBXScriptSignal")
-    local class, event = signal_identity(signal)
-    if not class or not event then return false end
-    for _, entry in ipairs(replication_whitelist) do
-        if entry.Parent == class and entry.Event == event then return true end
-    end
-    return false
-end
-can_signal_replicate = cansignalreplicate
-function getsignalwhitelist()
-    local copy = {}
-    for index, entry in ipairs(replication_whitelist) do
-        copy[index] = { Parent = entry.Parent, Event = entry.Event }
-    end
-    return copy
-end
-function getsignalargumentsinfo(signal)
-    assert(typeof(signal) == "RBXScriptSignal", "getsignalargumentsinfo expects an RBXScriptSignal")
-    local class, event = signal_identity(signal)
-    if event == "Touched" then
-        return { { Name = "otherPart", Type = "Instance" } }
-    elseif class == "UserInputService" and event == "InputBegan" then
-        return {
-            { Name = "input", Type = "InputObject" },
-            { Name = "gameProcessedEvent", Type = "bool" },
-        }
-    elseif event == "ChildAdded" then
-        return { { Name = "child", Type = "Instance" } }
-    elseif event == "Destroying" then
-        return {}
-    end
-    return {}
-end
-get_signal_arguments_info = getsignalargumentsinfo
-function getsignalarguments(signal)
-    local info = getsignalargumentsinfo(signal)
-    local types = {}
-    for index, entry in ipairs(info) do types[index] = entry.Type end
-    return types
-end
-get_signal_arguments = getsignalarguments
-function isparallel()
-    return false
-end
-is_parallel = isparallel
-checkparallel = isparallel
 function getobjects(asset)
     assert(type(asset) == "string", "getobjects expects an asset string")
     local service = game:GetService("InsertService")
@@ -9220,16 +9153,40 @@ function sethiddenproperty(instance, property, value)
 end
 
 -- @wrapper hook.WRAPPER
-local raw_hook = __synx_hookfunction_raw
-local raw_restore = __synx_restorefunction_raw
--- Verify return propagation before any engine metamethod is replaced.
-local bridge_results = table.pack(newcclosure(function(...) return ... end)(42, nil, "bridge"))
-assert(bridge_results.n == 3 and bridge_results[1] == 42 and bridge_results[2] == nil
-    and bridge_results[3] == "bridge", "native closure bridge did not preserve return values")
-local lua_dispatcher = assert(loadstring("return function(...) return __synx_lua_dispatch(...) end", "=synx_hook_dispatch"))()
-local hook_states = {}
-local handle_records = {}
-local handle_counter = 0
+-- The layered hook machinery lives in the hook_layers native module. This
+-- block only hands it the closures the guest VM owns and republishes names.
+local function hook_debug_table()
+    local environment = getgenv()
+    local library = type(environment) == "table" and rawget(environment, "debug") or nil
+    if type(library) == "table" then return library end
+    return debug
+end
+local function preserve_function_info(target)
+    local ok, name, source, line = pcall(debug.info, target, "nsl")
+    if not ok then return end
+    local info = {}
+    if type(name) == "string" then info.name = name end
+    if type(source) == "string" then info.source = source end
+    if type(line) == "number" then info.line = line end
+    if next(info) == nil then return end
+    local library = hook_debug_table()
+    local setinfo = type(library) == "table" and library.setinfo or nil
+    if type(setinfo) == "function" then pcall(setinfo, target, info) end
+end
+local proxy_factory = assert(loadstring([[
+return function(id, env)
+    local proxy = function(...) return __synx_hook_layer_call(id, ...) end
+    if env ~= nil then pcall(setfenv, proxy, env) end
+    return proxy
+end
+]], "=synx_hook_proxy"))()
+local metamethod_factory = assert(loadstring([[
+return function(id, method)
+    return function(...) return __synx_hook_meta_call(id, method, ...) end
+end
+]], "=synx_hook_metamethod"))()
+local lua_dispatcher = assert(loadstring("return function(...) return __synx_lua_dispatch(...) end",
+    "=synx_hook_dispatch"))()
 local original_aliases = setmetatable({}, { __mode = "k" })
 rawset(getgenv(), "__synx_original_aliases", original_aliases)
 local protected_functions = rawget(getgenv(), "__synx_protected_functions")
@@ -9237,230 +9194,22 @@ if type(protected_functions) ~= "table" then
     protected_functions = setmetatable({}, { __mode = "k" })
     rawset(getgenv(), "__synx_protected_functions", protected_functions)
 end
-local function make_handle()
-    handle_counter += 1
-    local a = math.floor(handle_counter / 65536) % 65536
-    local b = handle_counter % 65536
-    return string.format("%04x%04x-%04x-%04x-%04x-%04x%04x%04x",
-        a, b, math.random(0, 65535), math.random(0, 65535), math.random(0, 65535),
-        math.random(0, 65535), math.random(0, 65535), math.random(0, 65535))
-end
-local function hook_debug_table()
-    local ok, environment = pcall(function() return getgenv() end)
-    if ok and type(environment) == "table" then
-        local current = rawget(environment, "debug")
-        if type(current) == "table" then return current end
-    end
-    return debug
-end
-local function preserve_function_info(target, name, source, line)
-    local info = {}
-    if type(name) == "string" then info.name = name end
-    if type(source) == "string" then info.source = source end
-    if type(line) == "number" then info.line = line end
-    if next(info) == nil then return end
-    local library = hook_debug_table()
-    local setinfo_fn = type(library) == "table" and library.setinfo or nil
-    if type(setinfo_fn) == "function" then
-        pcall(setinfo_fn, target, info)
-    end
-end
-local function capture_function_info(target)
-    local ok, name, source, line = pcall(debug.info, target, "nsl")
-    if not ok then return nil, nil, nil end
-    return name, source, line
-end
-local function read_function_name(target)
-    local library = hook_debug_table()
-    local info_fn = type(library) == "table" and library.info or nil
-    if type(info_fn) == "function" then
-        local ok, name = pcall(info_fn, target, "n")
-        if ok and type(name) == "string" then return name end
-    end
-    return nil
-end
-local function install_native(target, replacement, restore_env)
-    local _ = restore_env
-    return raw_hook(target, replacement,
-        islclosure(target) and lua_dispatcher or nil)
-end
-local function valid_metamethod_call(method, ...)
-    local count = select("#", ...)
-    if method == "__index" then
-        if count < 2 then return false end
-        local self, key = ...
-        if type(self) ~= "userdata" and type(self) ~= "table" then return false end
-        if type(self) == "userdata" and type(key) ~= "string" then return false end
-        return true
-    elseif method == "__namecall" then
-        if count < 1 then return false end
-        local self = ...
-        if type(self) ~= "userdata" and type(self) ~= "table" then return false end
-        if type(getnamecallmethod) ~= "function" then return true end
-        local ok, current = pcall(getnamecallmethod)
-        return ok and type(current) == "string" and current ~= ""
-    end
-    return true
-end
-local function remove_layer(state, layer)
-    if not layer.active then return false end
-    layer.active = false
-    local top
-    for index = #state.layers, 1, -1 do
-        local candidate = state.layers[index]
-        if candidate.active then top = candidate; break end
-    end
-    if top == nil then
-        local restored = raw_restore(state.target)
-        if hook_states[state.target] == state then hook_states[state.target] = nil end
-        state.current_top = nil
-        return restored
-    end
-    if top ~= state.current_top then
-        local native_original = install_native(state.target, top.installed or top.replacement,
-            state.target_environment)
-        if not native_original then return false end
-        state.current_top = top
-    end
-    return true
-end
-local function hookfunction_impl(target, replacement, metamethod)
-    assert(type(target) == "function", "hookfunction expects a function to hook")
-    assert(type(replacement) == "function", "hookfunction expects a replacement function")
-    if protected_functions[target] then
-        error("hookfunction: this function cannot be hooked", 2)
-    end
-    local state = hook_states[target]
-    if state ~= nil then
-        for index = #state.layers, 1, -1 do
-            local candidate = state.layers[index]
-            if candidate.proxy == replacement then
-                for other = #state.layers, 1, -1 do
-                    local entry = state.layers[other]
-                    if entry.active and entry.order >= candidate.order then entry.active = false end
-                end
-                local top
-                for other = #state.layers, 1, -1 do
-                    local entry = state.layers[other]
-                    if entry.active then top = entry; break end
-                end
-                if top == nil then
-                    local restored = raw_restore(target)
-                    if hook_states[target] == state then hook_states[target] = nil end
-                    state.current_top = nil
-                    return replacement, candidate.handle, restored
-                end
-                local native_original = install_native(target, top.installed or top.replacement,
-                    state.target_environment)
-                assert(native_original, "hookfunction could not restore the closure dispatcher")
-                state.current_top = top
-                return replacement, candidate.handle
-            end
-        end
-    end
-    local original_name, original_source, original_line = capture_function_info(target)
-    if original_name == nil then original_name = read_function_name(target) end
-    local target_environment
-    if state ~= nil then
-        target_environment = state.target_environment
-    elseif islclosure(target) then
-        local env_ok, env = pcall(getfenv, target)
-        if env_ok and type(env) == "table" then target_environment = env end
-    end
-    local installed = replacement
-    if metamethod ~= nil and iscclosure(target) then
-        installed = function(...)
-            if not valid_metamethod_call(metamethod, ...) then
-                return state.base_original(...)
-            end
-            return replacement(...)
-        end
-    end
-    local native_original = install_native(target, installed, target_environment)
-    assert(native_original, "hookfunction could not install the closure dispatcher")
-    if state == nil then
-        state = { target = target, base_original = native_original, layers = {}, order = 0,
-            current_top = nil, target_environment = target_environment }
-        hook_states[target] = state
-        original_aliases[native_original] = target
-    end
-    state.order += 1
-    local handle = make_handle()
-    local layer = { replacement = replacement, installed = installed,
-        order = state.order, handle = handle, active = true }
-    layer.proxy = function(...)
-        for index = #state.layers, 1, -1 do
-            local candidate = state.layers[index]
-            if candidate.active and candidate.order < layer.order then
-                return candidate.replacement(...)
-            end
-        end
-        return state.base_original(...)
-    end
-    if target_environment ~= nil then
-        pcall(setfenv, layer.proxy, target_environment)
-    end
-    state.layers[#state.layers + 1] = layer
-    state.current_top = layer
-    handle_records[handle] = { state = state, layer = layer, target = target }
-    preserve_function_info(target, original_name, original_source, original_line)
-    return layer.proxy, handle
-end
-function hookfunction(target, replacement)
-    return hookfunction_impl(target, replacement, nil)
-end
-local hook_metamethod_impl = function(target, replacement, method)
-    return hookfunction_impl(target, replacement, method)
-end
-rawset(getgenv(), "__synx_hookfunction_metamethod", hook_metamethod_impl)
-rawset(getgenv(), "__synx_call_original_function", function(fn)
-    local state = hook_states[fn]
-    if state ~= nil and type(state.base_original) == "function" then
-        return state.base_original
-    end
-    return fn
-end)
-rawset(getgenv(), "__synx_protected_functions_table", protected_functions)
+__synx_hook_layers_init_raw(proxy_factory, metamethod_factory, lua_dispatcher,
+    __synx_hookfunction_raw, __synx_restorefunction_raw, preserve_function_info,
+    function(value) return protected_functions[value] == true end, original_aliases)
+hookfunction = __synx_hookfunction_layered_raw
 replaceclosure = hookfunction
-hook_closure, hook_func, hook_function, hookclosure, hookfunc, replace_closure = hookfunction, hookfunction, hookfunction, hookfunction, hookfunction, hookfunction
-function restorefunction(target, handle)
-    if handle ~= nil then
-        assert(type(target) == "function", "restorefunction expects a function and a hook handle")
-        assert(type(handle) == "string", "restorefunction hook handle must be a string")
-        local record = handle_records[handle]
-        if record == nil or record.target ~= target or not record.layer.active then
-            error("restorefunction: hook handle does not belong to that function", 2)
-        end
-        return remove_layer(record.state, record.layer)
-    end
-    if type(target) == "string" then
-        local record = handle_records[target]
-        if record == nil or not record.layer.active then return false end
-        return remove_layer(record.state, record.layer)
-    end
-    assert(type(target) == "function", "restorefunction expects a function or hook handle")
-    local state = hook_states[target]
-    if state == nil then
-        error("restorefunction: function is not hooked", 2)
-    end
-    for _, layer in ipairs(state.layers) do layer.active = false end
-    local restored = raw_restore(target)
-    if hook_states[target] == state then hook_states[target] = nil end
-    state.current_top = nil
-    return restored
-end
-restore_func, restore_function, restorefunc, unhook_function, unhookfunction = restorefunction, restorefunction, restorefunction, restorefunction, restorefunction
-function isfunctionhooked(target)
-    assert(type(target) == "function", "isfunctionhooked expects a function")
-    local state = hook_states[target]
-    if state == nil then return false end
-    for _, layer in ipairs(state.layers) do
-        if layer.active then return true end
-    end
-    return false
-end
+hook_closure, hook_func, hook_function, hookclosure, hookfunc, replace_closure =
+    hookfunction, hookfunction, hookfunction, hookfunction, hookfunction, hookfunction
+restorefunction = __synx_restorefunction_layered_raw
+restore_func, restore_function, restorefunc, unhook_function, unhookfunction =
+    restorefunction, restorefunction, restorefunction, restorefunction, restorefunction
+isfunctionhooked = __synx_isfunctionhooked_layered_raw
 is_function_hooked = isfunctionhooked
 ishooked = isfunctionhooked
+rawset(getgenv(), "__synx_hookfunction_metamethod", __synx_hookfunction_metamethod_raw)
+rawset(getgenv(), "__synx_call_original_function", __synx_call_original_function_raw)
+rawset(getgenv(), "__synx_protected_functions_table", protected_functions)
 
 -- @wrapper http.WRAPPER
 local start_request = __synx_http_start
@@ -11828,6 +11577,27 @@ end, ...)
 return "queued"
 
 -- @wrapper extensions.WRAPPER
+-- Signal metadata now lives in the signal_info native module; the asserts
+-- stay here so the RBXScriptSignal error text is unchanged.
+__synx_signal_info_init_raw(__synx_signal_layout_raw)
+function cansignalreplicate(signal)
+    assert(typeof(signal) == "RBXScriptSignal", "cansignalreplicate expects an RBXScriptSignal")
+    return __synx_can_signal_replicate_raw(signal)
+end
+can_signal_replicate = cansignalreplicate
+getsignalwhitelist = __synx_signal_whitelist_raw
+function getsignalargumentsinfo(signal)
+    assert(typeof(signal) == "RBXScriptSignal", "getsignalargumentsinfo expects an RBXScriptSignal")
+    return __synx_signal_arguments_info_raw(signal)
+end
+get_signal_arguments_info = getsignalargumentsinfo
+getsignalarguments = __synx_signal_arguments_raw
+get_signal_arguments = getsignalarguments
+isparallel = __synx_is_parallel_raw
+is_parallel = isparallel
+checkparallel = isparallel
+getdeletedactors = __synx_get_deleted_actors_raw
+get_deleted_actors = getdeletedactors
 local extension_env = getgenv()
 local extension_raw_getenv = extension_env
 local function extension_require(name)
@@ -12296,10 +12066,6 @@ function getcurrentactor()
     return nil
 end
 get_current_actor = getcurrentactor
-function getdeletedactors()
-    return {}
-end
-get_deleted_actors = getdeletedactors
 
 LuaStateProxy = {}
 do
@@ -12736,28 +12502,7 @@ do
         local raw_mode = mode == "raw"
         local payload, reason = disassemble_raw(callback, raw_mode)
         if payload == nil then error(reason or "disassemble failed", 2) end
-        local result = {}
-        if raw_mode then
-            for line in string.gmatch(payload, "(.-)\n") do
-                local op, a, b, c, aux = string.match(line,
-                    "^([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)$")
-                if op ~= nil then
-                    local entry = {
-                        op = op,
-                        a = tonumber(a),
-                        b = tonumber(b),
-                        c = tonumber(c),
-                    }
-                    if aux ~= "-" then entry.aux = tonumber(aux) end
-                    result[#result + 1] = entry
-                end
-            end
-        else
-            for line in string.gmatch(payload, "(.-)\n") do
-                result[#result + 1] = line
-            end
-        end
-        return result
+        return __synx_disassemble_parse_raw(payload, raw_mode)
     end
 end
 

@@ -44,13 +44,9 @@ fn argument_cell(lua_state: usize, index: usize) -> Option<usize> {
     (top >= cell + TVALUE_STRIDE).then_some(cell)
 }
 
-fn is_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
-}
-
 // Luau's tonumber is strtod plus a hex form. Numbers reach this library as
 // either numbers or numeric strings, so mirror both without the VM.
-fn parse_number(bytes: &[u8]) -> Option<f64> {
+pub(crate) fn parse_number(bytes: &[u8]) -> Option<f64> {
     let text = std::str::from_utf8(bytes).ok()?;
     let trimmed = text.trim_matches(|character: char| matches!(character,
         ' ' | '\t' | '\n' | '\u{b}' | '\u{c}' | '\r'));
@@ -169,7 +165,7 @@ unsafe extern "sysv64" fn bmul(lua_state: usize) -> i32 {
 
 unsafe extern "sysv64" fn bdiv(lua_state: usize) -> i32 {
     let _fs = FsRestore::new();
-    variadic(lua_state, |a, b| if b == 0 { 0 } else { a / b })
+    variadic(lua_state, |a, b| a.checked_div(b).unwrap_or(0))
 }
 
 unsafe extern "sysv64" fn band(lua_state: usize) -> i32 {

@@ -443,7 +443,7 @@ mod tests {
         assert_eq!(lz4_decompress(&[0x1f, b'a', 1, 0], None).unwrap_err(), "truncated LZ4 match length");
         assert_eq!(lz4_decompress(&[0x10, b'a', 1, 0, 0xf0], None).unwrap_err(),
             "truncated LZ4 literal length");
-        assert_eq!(lz4_decompress(&[0x40, b'a', b'b', b'c', b'd', 4, 0, 0x00], Some(4)).unwrap_err(),
+        assert_eq!(lz4_decompress(&[0x20, b'a', b'b'], Some(4)).unwrap_err(),
             "LZ4 decompressed size mismatch");
         assert_eq!(lz4_decompress(&[0x20, b'a', b'b', 1, 0, 0x00], Some(2)).unwrap_err(),
             "LZ4 output exceeds requested size");

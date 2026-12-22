@@ -7,11 +7,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use xxhash_rust::xxh32::xxh32;
 
-use guest::layout::{LS_BASE, LS_BASE_CI, LS_CALL_INFO, LS_STACK, LS_STACK_LAST, LS_TOP, TAG_BOOLEAN, TAG_FUNCTION, TAG_NIL, TAG_NUMBER, TVALUE_STRIDE};
+use guest::layout::{LS_BASE, LS_BASE_CI, LS_CALL_INFO, LS_STACK, LS_STACK_LAST, LS_TOP, TAG_BOOLEAN, TAG_FUNCTION, TAG_NIL, TAG_NUMBER, TAG_TABLE, TVALUE_STRIDE};
 use guest::memory::{plausible_ptr, read_ptr, read_raw, read_u8, read_u32, write_ptr, write_raw};
 
 const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
 const SET_FIELD_RVA: usize = 0x236_4694;
+const CREATE_TABLE_RVA: usize = 0x236_5184;
+const SET_TABLE_RVA: usize = 0x236_4756;
 const LUA_GLOBALSINDEX: i32 = -10002;
 const CLOSURE_IS_C: usize = 3;
 const CLOSURE_NUPS: usize = 5;
@@ -812,6 +814,127 @@ unsafe extern "sysv64" fn disassemble_raw(lua_state: usize) -> i32 {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum DisassemblyEntry {
+    Text(String),
+    Raw { op: String, a: Option<f64>, b: Option<f64>, c: Option<f64>, aux: Option<f64> },
+}
+
+// Mirrors string.gmatch(payload, "(.-)\n"): every segment terminated by a
+// newline, and a trailing remainder without one is dropped.
+fn lua_lines(payload: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (index, byte) in payload.bytes().enumerate() {
+        if byte == b'\n' {
+            lines.push(&payload[start..index]);
+            start = index + 1;
+        }
+    }
+    lines
+}
+
+fn parse_raw_line(line: &str) -> Option<DisassemblyEntry> {
+    let fields: Vec<&str> = line.split('\t').collect();
+    if fields.len() != 5 { return None; }
+    let number = |field: &str| crate::native::bit::parse_number(field.as_bytes());
+    Some(DisassemblyEntry::Raw {
+        op: fields[0].to_string(),
+        a: number(fields[1]),
+        b: number(fields[2]),
+        c: number(fields[3]),
+        aux: if fields[4] == "-" { None } else { number(fields[4]) },
+    })
+}
+
+pub(crate) fn parse_disassembly(payload: &str, raw: bool) -> Vec<DisassemblyEntry> {
+    lua_lines(payload).into_iter().filter_map(|line| {
+        if raw { parse_raw_line(line) } else { Some(DisassemblyEntry::Text(line.to_string())) }
+    }).collect()
+}
+
+fn number_cell(value: f64) -> [u8; TVALUE_STRIDE] {
+    let mut cell = [0u8; TVALUE_STRIDE];
+    cell[..8].copy_from_slice(&value.to_bits().to_le_bytes());
+    cell[12..16].copy_from_slice(&TAG_NUMBER.to_le_bytes());
+    cell
+}
+
+unsafe fn set_string_field(lua_state: usize, table: usize, key: &str, value: &str,
+    set: unsafe extern "sysv64" fn(usize, *const u8, *const u8, *const u8)) -> bool {
+    if crate::native::fs::push_bytes(lua_state, key.as_bytes()) != 1 { return false; }
+    let Some(key_slot) = read_ptr(lua_state + LS_TOP).map(|top| top - TVALUE_STRIDE) else { return false; };
+    if crate::native::fs::push_bytes(lua_state, value.as_bytes()) != 1 { return false; }
+    let Some(value_slot) = read_ptr(lua_state + LS_TOP).map(|top| top - TVALUE_STRIDE) else { return false; };
+    let restored = write_ptr(lua_state + LS_TOP, key_slot);
+    set(lua_state, table as *const u8, key_slot as *const u8, value_slot as *const u8);
+    restored
+}
+
+unsafe fn set_number_field(lua_state: usize, table: usize, key: &str, value: f64,
+    set: unsafe extern "sysv64" fn(usize, *const u8, *const u8, *const u8)) -> bool {
+    if crate::native::fs::push_bytes(lua_state, key.as_bytes()) != 1 { return false; }
+    let Some(key_slot) = read_ptr(lua_state + LS_TOP).map(|top| top - TVALUE_STRIDE) else { return false; };
+    let cell = number_cell(value);
+    let restored = write_ptr(lua_state + LS_TOP, key_slot);
+    set(lua_state, table as *const u8, key_slot as *const u8, cell.as_ptr());
+    restored
+}
+
+unsafe extern "sysv64" fn disassemble_parse_raw(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let Some(payload) = crate::native::fs::bytes_arg(lua_state, 1) else { return 0; };
+    let Ok(payload) = std::str::from_utf8(&payload) else { return 0; };
+    let raw = argument(lua_state, 2)
+        .map(|(cell, tag)| tag == TAG_BOOLEAN && read_u8(cell).unwrap_or(0) != 0)
+        .unwrap_or(false);
+    let entries = parse_disassembly(payload, raw);
+    let image = IMAGE_BASE.load(Ordering::Relaxed);
+    if image == 0 { return 0; }
+    type Create = unsafe extern "sysv64" fn(usize, i32, i32);
+    type Set = unsafe extern "sysv64" fn(usize, *const u8, *const u8, *const u8);
+    let create: Create = std::mem::transmute(image + CREATE_TABLE_RVA);
+    let set: Set = std::mem::transmute(image + SET_TABLE_RVA);
+    guest::exec::with_guest_fs(|| create(lua_state, entries.len() as i32, 0));
+    let Some(array_top) = read_ptr(lua_state + LS_TOP) else { return 0; };
+    let array_slot = array_top - TVALUE_STRIDE;
+    if read_u32(array_slot + 12) != Some(TAG_TABLE) { return 0; }
+    for (index, entry) in entries.iter().enumerate() {
+        let key = number_cell((index + 1) as f64);
+        match entry {
+            DisassemblyEntry::Text(line) => {
+                if crate::native::fs::push_bytes(lua_state, line.as_bytes()) != 1 { return 0; }
+                let Some(value_slot) = read_ptr(lua_state + LS_TOP).map(|top| top - TVALUE_STRIDE)
+                    else { return 0; };
+                guest::exec::with_guest_fs(|| set(lua_state, array_slot as *const u8, key.as_ptr(),
+                    value_slot as *const u8));
+                if !write_ptr(lua_state + LS_TOP, value_slot) { return 0; }
+            },
+            DisassemblyEntry::Raw { op, a, b, c, aux } => {
+                guest::exec::with_guest_fs(|| create(lua_state, 0, 6));
+                let Some(entry_slot) = read_ptr(lua_state + LS_TOP).map(|top| top - TVALUE_STRIDE)
+                    else { return 0; };
+                if read_u32(entry_slot + 12) != Some(TAG_TABLE) { return 0; }
+                let mut ok = guest::exec::with_guest_fs(|| {
+                    set_string_field(lua_state, entry_slot, "op", op, set)
+                });
+                for (name, value) in [("a", a), ("b", b), ("c", c), ("aux", aux)] {
+                    if let Some(value) = value {
+                        ok = ok && guest::exec::with_guest_fs(|| {
+                            set_number_field(lua_state, entry_slot, name, *value, set)
+                        });
+                    }
+                }
+                if !ok { return 0; }
+                guest::exec::with_guest_fs(|| set(lua_state, array_slot as *const u8, key.as_ptr(),
+                    entry_slot as *const u8));
+                if !write_ptr(lua_state + LS_TOP, entry_slot) { return 0; }
+            },
+        }
+    }
+    1
+}
+
 pub fn register() -> Result<(), String> {
     let snapshot = guest::exec::ready_snapshot()?;
     IMAGE_BASE.store(snapshot.image_base, Ordering::Relaxed);
@@ -836,12 +959,53 @@ pub fn register() -> Result<(), String> {
             (c"__synx_debug_codehash_raw", codehash as unsafe extern "sysv64" fn(usize) -> i32),
             (c"__synx_debug_equalproto", equalproto as unsafe extern "sysv64" fn(usize) -> i32),
             (c"__synx_disassemble_raw", disassemble_raw as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_disassemble_parse_raw", disassemble_parse_raw),
         ] {
             push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_lines_split_into_opcode_fields() {
+        let payload = "LOADK\t1\t0\t0\t-\nGETTABLEKS\t2\t1\t3\t7\n";
+        let entries = parse_disassembly(payload, true);
+        assert_eq!(entries, vec![
+            DisassemblyEntry::Raw { op: "LOADK".into(), a: Some(1.0), b: Some(0.0),
+                c: Some(0.0), aux: None },
+            DisassemblyEntry::Raw { op: "GETTABLEKS".into(), a: Some(2.0), b: Some(1.0),
+                c: Some(3.0), aux: Some(7.0) },
+        ]);
+    }
+
+    #[test]
+    fn raw_lines_must_have_exactly_five_tab_fields() {
+        assert_eq!(parse_disassembly("LOADK\t1\t0\t0\n", true), Vec::new());
+        assert_eq!(parse_disassembly("LOADK\t1\t0\t0\t-\textra\n", true), Vec::new());
+        assert_eq!(parse_disassembly("LOADK\t1\t0\t0\t-\n", true).len(), 1);
+        let entries = parse_disassembly("OP\tx\t-\t\t0x10\n", true);
+        assert_eq!(entries, vec![DisassemblyEntry::Raw { op: "OP".into(), a: None,
+            b: None, c: None, aux: Some(16.0) }]);
+    }
+
+    #[test]
+    fn text_lines_keep_every_terminated_line() {
+        let entries = parse_disassembly("1\tLOADK\tR1 K0 (1)\n2\tRETURN\tR1 count=2\n", false);
+        assert_eq!(entries, vec![
+            DisassemblyEntry::Text("1\tLOADK\tR1 K0 (1)".into()),
+            DisassemblyEntry::Text("2\tRETURN\tR1 count=2".into()),
+        ]);
+        // The unterminated tail is dropped exactly like string.gmatch "(.-)\n".
+        assert_eq!(parse_disassembly("line without newline", false), Vec::new());
+        assert_eq!(parse_disassembly("", false), Vec::new());
+        assert_eq!(parse_disassembly("\n", false), vec![DisassemblyEntry::Text(String::new())]);
+    }
 }
 
             

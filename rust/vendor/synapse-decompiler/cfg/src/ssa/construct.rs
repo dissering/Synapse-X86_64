@@ -1344,6 +1344,7 @@ impl<'a> SsaConstructor<'a> {
     }
 
     fn read(&mut self, node: NodeIndex, stat_index: usize, read: &mut Vec<RcLocal>) -> usize {
+        let _timer = ast::prof::Timer::new(&ast::prof::C_READ);
         #[cfg(test)]
         if tests::REFERENCE_RENAMING.with(std::cell::Cell::get) {
             return self.read_reference(node, stat_index);
@@ -1465,6 +1466,7 @@ impl<'a> SsaConstructor<'a> {
                     written_operands += written.len();
                     read_operands += self.read(node, stat_index, &mut read);
                     // write
+                    let _write_timer = ast::prof::Timer::new(&ast::prof::C_WRITE);
                     for (local_index, local) in written.iter_mut().enumerate() {
                         let new_local = self.fresh_local(node, stat_index, local_index, local);
                         self.old_locals.insert(new_local.clone(), local.clone());
@@ -1508,6 +1510,7 @@ impl<'a> SsaConstructor<'a> {
                 //     });
                 // }
             }
+            let _seal_timer = ast::prof::Timer::new(&ast::prof::C_SEAL);
             let mut seal = seals.heads[i];
             while seal != usize::MAX {
                 let node = self.dfs[seal];

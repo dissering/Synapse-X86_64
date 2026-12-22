@@ -230,6 +230,25 @@ pub fn apply_performance_defaults() {
     }
 }
 
+fn classify_fflag_type(value: Option<&[u8]>) -> Option<&'static str> {
+    let value = value?;
+    let lower = value.to_ascii_lowercase();
+    if lower == b"true" || lower == b"false" { return Some("bool"); }
+    if let Some(number) = crate::native::bit::parse_number(value) {
+        return Some(if number % 1.0 == 0.0 { "int" } else { "double" });
+    }
+    Some("string")
+}
+
+unsafe extern "sysv64" fn fflag_type_raw(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let value = crate::native::fs::bytes_arg(lua_state, 1);
+    match classify_fflag_type(value.as_deref()) {
+        Some(kind) => push_string(lua_state, kind),
+        None => push_value(lua_state, 0, 0),
+    }
+}
+
 pub fn register() -> Result<(), String> {
     let snapshot = guest::exec::ready_snapshot()?;
     if !plausible_ptr(snapshot.image_base) || !plausible_ptr(snapshot.lua_state) {
@@ -245,6 +264,7 @@ pub fn register() -> Result<(), String> {
         for (name, callback) in [
             (c"__synx_getfflag_raw", get_raw as unsafe extern "sysv64" fn(usize) -> i32),
             (c"__synx_setfflag_raw", set_raw as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_fflag_type_raw", fflag_type_raw),
         ] {
             push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());
@@ -309,3 +329,24 @@ pub fn register() -> Result<(), String> {
                                                          
      
  
+
+#[cfg(test)]
+mod tests {
+    use super::classify_fflag_type;
+
+    #[test]
+    fn fflag_types_match_lua_classification() {
+        assert_eq!(classify_fflag_type(None), None);
+        assert_eq!(classify_fflag_type(Some(b"true")), Some("bool"));
+        assert_eq!(classify_fflag_type(Some(b"FALSE")), Some("bool"));
+        assert_eq!(classify_fflag_type(Some(b"123")), Some("int"));
+        assert_eq!(classify_fflag_type(Some(b"1.5")), Some("double"));
+        assert_eq!(classify_fflag_type(Some(b"1e3")), Some("int"));
+        assert_eq!(classify_fflag_type(Some(b"0x10")), Some("int"));
+        assert_eq!(classify_fflag_type(Some(b"nan")), Some("double"));
+        assert_eq!(classify_fflag_type(Some(b"inf")), Some("double"));
+        assert_eq!(classify_fflag_type(Some(b"hello")), Some("string"));
+        assert_eq!(classify_fflag_type(Some(b"")), Some("string"));
+        assert_eq!(classify_fflag_type(Some(b"\xff\xfe")), Some("string"));
+    }
+}
