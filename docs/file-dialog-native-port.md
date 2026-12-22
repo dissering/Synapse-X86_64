@@ -58,8 +58,8 @@ From `rust/` with `TMP`/`TEMP` set to `.build/tmp`:
 1. `cargo test --release --locked --lib -p synapse-x-executor`
 2. `cargo clippy --release --locked --offline -p synapse-x-executor --lib --no-deps -- -D warnings`
 
-Then `tests\run-offline-tests.ps1 -ExecutionPolicy Bypass`, `tests\check-luau-strict.ps1`,
-`tests\check-theme-merge.ps1`.
+Then the offline harness, editor completion sync, strict Luau checks and theme
+merge test from `.github/workflows/ci.yml`.
 
 Unverifiable offline: the actual metatable/closures behavior at runtime; only the
 pure helpers can be unit-tested without a guest VM.
