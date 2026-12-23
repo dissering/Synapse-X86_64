@@ -242,9 +242,3 @@ site:
           default: true
           content:
             directory: ./customization/themes
-        - type: space
-          key: space-gitbook-styling
-          title: GitBook Styling
-          path: customization/gitbook
-          content:
-            directory: ./customization/gitbook

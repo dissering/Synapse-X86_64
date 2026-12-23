@@ -23,7 +23,7 @@ The release is one archive, [`Synapse-X-windows-x64.zip`](https://github.com/dis
 | Getting Started | [Using Synapse X](docs/getting-started/index.md) |
 | API Reference | [Overview](docs/api/index.md), then one page per category starting at [Closures](docs/api/closures/index.md) |
 | MCP | [Synapse MCP](docs/mcp/index.md), [Synapse MCP guidance](docs/mcp/guidance/index.md) |
-| Customization | [Themes](docs/customization/themes/index.md), [GitBook styling](docs/customization/gitbook/index.md) |
+| Customization | [Themes](docs/customization/themes/index.md) |
 
 ## Notices
 
