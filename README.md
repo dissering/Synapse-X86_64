@@ -19,7 +19,7 @@ The release is one archive, [`Synapse-X-windows-x64.zip`](https://github.com/dis
 
 | Group | Pages |
 | --- | --- |
-| Introduction | [README.md](docs/README.md) |
+| Introduction | [index.md](docs/index.md) |
 | Getting Started | [Using Synapse X](docs/getting-started/index.md) |
 | API Reference | [Overview](docs/api/index.md), then one page per category starting at [Closures](docs/api/closures/index.md) |
 | MCP | [Synapse MCP](docs/mcp/index.md), [Synapse MCP guidance](docs/mcp/guidance/index.md) |
