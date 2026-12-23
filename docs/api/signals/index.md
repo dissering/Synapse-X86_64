@@ -70,10 +70,8 @@ print(event:Wait ~= nil) -- Wait exists too
 
 ## Notes
 
-`Signal` is our own event object and the equivalent of Volt's `VoltSignal`; see
-[VoltSignal](../voltsignal/index.md) for the mapping.
+`Signal` is our own event object and the equivalent of Volt's `VoltSignal`.
 
 ## See also
 
 - [Connections and hooks](connections.md)
-- [VoltSignal](../voltsignal/index.md)

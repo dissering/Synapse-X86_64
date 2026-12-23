@@ -10,7 +10,7 @@ server.
 | --- | --- |
 | Introduction | This page |
 | Getting Started | [Using Synapse X](getting-started/index.md) |
-| API Reference | [Overview](api/index.md), then one page per category (Closures, Debug, Reflection, ...) |
+| API Reference | [Overview](api/index.md), then one page per category (Closures, Debug, ...) |
 | MCP | [Synapse MCP](mcp/index.md), [Synapse MCP Guidance](mcp/guidance/index.md) |
 | Customization | [Themes](customization/themes/index.md) |
 

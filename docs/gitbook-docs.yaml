@@ -55,12 +55,6 @@ site:
           content:
             directory: ./api/debug
         - type: space
-          key: space-reflection
-          title: Reflection
-          path: api/reflection
-          content:
-            directory: ./api/reflection
-        - type: space
           key: space-metatable
           title: Metatable
           path: api/metatable
@@ -114,12 +108,6 @@ site:
           path: api/signals
           content:
             directory: ./api/signals
-        - type: space
-          key: space-voltsignal
-          title: VoltSignal
-          path: api/voltsignal
-          content:
-            directory: ./api/voltsignal
         - type: space
           key: space-actors
           title: Actors
@@ -175,11 +163,11 @@ site:
           content:
             directory: ./api/syn
         - type: space
-          key: space-synx
-          title: Synx
-          path: api/synx
+          key: space-syn-extra
+          title: Syn (extra)
+          path: api/syn-extra
           content:
-            directory: ./api/synx
+            directory: ./api/syn-extra
         - type: space
           key: space-regex
           title: Regex

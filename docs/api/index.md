@@ -19,8 +19,7 @@ The status column follows the comparison in `.build/tmp/volt-gap.md`:
   behaviour differs; the description says how.
 
 Volt categories with no implementation here are still present as pages, marked
-as unavailable: [oth](oth/index.md), [VoltSignal](voltsignal/index.md) and
-[Net](net/index.md).
+as unavailable: [oth](oth/index.md) and [Net](net/index.md).
 
 ### Scripting
 
@@ -28,7 +27,6 @@ as unavailable: [oth](oth/index.md), [VoltSignal](voltsignal/index.md) and
 | --- | --- |
 | [Closures](closures/index.md) | Function type checks, copying, wrapping and hooking. |
 | [Debug](debug/index.md) | Constants, upvalues, protos and stack access. |
-| [Reflection](reflection/index.md) | Hidden properties, scriptability and physics ownership. |
 | [Metatable](metatable/index.md) | Raw metatables, read-only control and namecall methods. |
 | [Environment](environment/index.md) | Globals, thread environments, identity and GC access. |
 | [Bit](bit/index.md) | The 32-bit bitwise library. |
@@ -43,7 +41,6 @@ as unavailable: [oth](oth/index.md), [VoltSignal](voltsignal/index.md) and
 | [Instances](instances/index.md) | Instance helpers, references, callbacks and fired events. |
 | [Cache](cache/index.md) | The reference cache behind cloneref. |
 | [Signals](signals/index.md) | Connections, firing, introspection and the Signal object. |
-| [VoltSignal](voltsignal/index.md) | Volt's signal object: not available here. |
 | [Actors](actors/index.md) | Actors, parallel threads and cross-context channels. |
 
 ### System
@@ -58,7 +55,7 @@ as unavailable: [oth](oth/index.md), [VoltSignal](voltsignal/index.md) and
 | [Miscellaneous](miscellaneous/index.md) | Identity, FPS, FastFlags, clipboard and place saving. |
 | [Memory](memory/index.md) | The native memory namespace. |
 | [Syn](syn/index.md) | The V3 compatibility namespace. |
-| [Synx](synx/index.md) | Native functions by name. |
+| [Syn (extra)](syn-extra/index.md) | Native functions by name. |
 | [Regex](regex/index.md) | Compiled regular expressions. |
 | [MessageBox](messagebox/index.md) | Styled dialogs and the native message box. |
 
