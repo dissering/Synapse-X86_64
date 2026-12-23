@@ -21,10 +21,11 @@ The release is one archive, [`Synapse-X-windows-x64.zip`](https://github.com/dis
 | --- | --- |
 | [docs/USAGE.md](docs/USAGE.md) | Installing, attaching, the editor, console, Script Hub, Client Manager, folders, settings and troubleshooting |
 | [docs/FUNCTIONS.md](docs/FUNCTIONS.md) | Every function and namespace the executor exposes, grouped by category, with signatures and status |
+| [docs/EXAMPLES.md](docs/EXAMPLES.md) | Runnable snippets: the memory namespace, hooks, signals, Drawing, HTTP, files and MCP |
 | [docs/THEMES.md](docs/THEMES.md) | Window themes, background images, editor themes and how to reset them |
-| [docs/GITBOOK.md](docs/GITBOOK.md) | What the GitBook YAML can configure and which appearance settings live in the GitBook UI |
 | [docs/MCP.md](docs/MCP.md) | Running the Synapse MCP server and connecting an MCP host |
 | [docs/MCP_SKILLS.md](docs/MCP_SKILLS.md) | The guidance `get_guidance` returns to an MCP client |
+| [docs/GITBOOK.md](docs/GITBOOK.md) | What the GitBook YAML can configure and which appearance settings live in the GitBook UI |
 
 ## Notices
 

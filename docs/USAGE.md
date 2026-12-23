@@ -1,6 +1,6 @@
 # Using Synapse X
 
-This guide covers the desktop app: installing the release, attaching to a game client, running scripts, and the windows and folders around them.
+This guide covers the desktop app: installing the release, attaching to a game client, running scripts, and the windows and folders around them. Runnable snippets for the executor APIs are in [EXAMPLES.md](EXAMPLES.md); the full API reference is [FUNCTIONS.md](FUNCTIONS.md).
 
 ## Requirements
 
