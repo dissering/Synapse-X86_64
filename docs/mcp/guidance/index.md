@@ -1,4 +1,4 @@
-# Synapse MCP guidance
+# MCP guidance
 
 This is the guidance `get_guidance` returns to an MCP client.
 
@@ -12,6 +12,16 @@ Synapse MCP exposes the Synapse X executor (Elixir x86-64 client) to an MCP clie
 - get_console_output / get_script_errors: poll after_id to follow new entries.
 - get_diagnostic: VM attachment details for a client.
 - list_clients: PIDs of running Elixir clients.
+- screenshot_elixir_window: captures the Elixir game window as a PNG and saves it
+  under workspace\screenshots.
+- rejoin_server: teleports to the current place and falls back to shutting the
+  client down. Run it alone, never beside other probes.
+- get_game_info / get_player_info: place, game, job and local player identity.
+- list_scripts / read_script / write_script: the scripts folder, limited to
+  .lua, .luau and .txt files of at most 10 MiB.
+- execute_file: runs a .lua or .luau file from the workspace folder.
+- get_settings / set_setting: console_enabled and mcp_enabled only; the license
+  key is never exposed.
 
 ## Practical notes
 
