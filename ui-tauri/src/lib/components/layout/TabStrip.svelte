@@ -18,15 +18,28 @@
 		oncontextmenu: (event: MouseEvent, id: number) => void;
 	} = $props();
 
+	// Geometry from Manina.Windows.Forms.TabControl 2.1.2 (the NuGet package
+	// the WinForms build referenced): TabPadding is 4 on every side,
+	// ContentSpacing is 3 and the close image is the 6x6 Xn bitmap.
+	// Form1's Padding(22, 4, 22, 4) is the page-area padding; it never reached
+	// the tab strip (measured against the shipped TabControl.dll).
+	const TAB_PADDING = 4;
+	const CONTENT_SPACING = 3;
+	const CLOSE_SIZE = 6;
+	const TAB_FONT = '9pt "Segoe UI", sans-serif';
+
 	const canvas = document.createElement('canvas');
 	const context = canvas.getContext('2d');
 
-	// Manina measures with GDI. The browser measurement is close but not
-	// identical; the report calls this out as unverified.
+	function textWidth(text: string): number {
+		if (!context) return text.length * 7;
+		context.font = TAB_FONT;
+		return Math.ceil(context.measureText(text).width);
+	}
+
+	// OnMeasureTab: text + ContentSpacing + CloseTabImage.Width + TabPadding.
 	function tabWidth(name: string): number {
-		if (!context) return name.length * 7 + 44;
-		context.font = '12px "Segoe UI"';
-		return Math.ceil(context.measureText(name).width) + 44;
+		return textWidth(name) + CONTENT_SPACING + CLOSE_SIZE + TAB_PADDING * 2;
 	}
 </script>
 
@@ -38,6 +51,7 @@
 			aria-selected={tab.id === selectedId}
 			tabindex="-1"
 			style:width={`${tabWidth(tab.name)}px`}
+			style:min-width={`${tabWidth(tab.name)}px`}
 			onmousedown={(event) => {
 				if (event.button === 0) onselect(tab.id);
 			}}
@@ -84,6 +98,8 @@
 		height: 23px;
 		display: flex;
 		align-items: center;
+		/* TabPadding.Left/Right; the close image sits inside this box. */
+		padding: 0 4px;
 		background: #6f6f6f;
 		color: var(--tab-fg);
 		font-family: 'Segoe UI', sans-serif;
@@ -101,19 +117,17 @@
 		background: #818181;
 	}
 	.name {
-		padding-left: 22px;
-		padding-right: 4px;
-		max-width: calc(100% - 44px);
+		flex: 1 1 auto;
+		min-width: 0;
 		overflow: hidden;
 		white-space: nowrap;
 		text-overflow: ellipsis;
 	}
 	.close {
-		position: absolute;
-		right: 4px;
-		top: 3px;
-		width: 17px;
-		height: 17px;
+		flex: none;
+		width: 6px;
+		height: 6px;
+		margin-left: 3px;
 		padding: 0;
 		border: 0;
 		background: transparent;
@@ -122,18 +136,19 @@
 		justify-content: center;
 	}
 	.close img {
-		width: 16px;
-		height: 16px;
-		object-fit: contain;
+		display: block;
+		width: 6px;
+		height: 6px;
 	}
 	.close:hover {
-		background: #9a9a9a;
+		/* Manina's HotTabBackColor, used for the close button hot state. */
+		background: #ebebeb;
 	}
 	.add {
 		width: 23px;
+		min-width: 23px;
+		padding: 0;
 		justify-content: center;
-		align-items: center;
-		display: flex;
 		background: var(--tab-add-color);
 		color: var(--tab-fg);
 		font-size: 10pt;

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::models::{ClientEntry, ConsoleEntry};
-use crate::services::{backend, clients, console, paths, windows};
+use crate::services::{backend, clients, console, paths, scripts, windows};
 use crate::state::AppState;
 
 fn emit_clients(app: &AppHandle, clients: &[ClientEntry]) {
@@ -162,7 +162,9 @@ pub async fn on_attached(app: &AppHandle, state: &AppState, pid: u32) {
 
 async fn run_autoexec(app: &AppHandle, pid: u32) {
     const MAX_FILES: usize = 128;
-    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    // One full script per session is the aggregate bound; the per-file check
+    // below uses the same shared cap as every other script path.
+    const MAX_BYTES: u64 = scripts::MAX_SCRIPT_BYTES as u64;
     let state = app.state::<AppState>();
     // Auto Exec is tied to the session that triggered it; a server change or
     // reload must not run the files into a different game session.
@@ -202,7 +204,7 @@ async fn run_autoexec(app: &AppHandle, pid: u32) {
         let Ok(metadata) = std::fs::metadata(&path) else {
             continue;
         };
-        if metadata.len() == 0 || metadata.len() > 10 * 1024 * 1024 {
+        if metadata.len() == 0 || !scripts::within_cap(metadata.len()) {
             continue;
         }
         if total + metadata.len() > MAX_BYTES {

@@ -87,3 +87,44 @@ Sections use the public categories Added, Fixed and Removed.
 - Svelte + Tauri is the only UI; the WinForms project is retired.
 - tools/ removed from the repository.
 
+
+## v0.4.2
+
+### Added
+- Native Rust implementations for the os and console wrappers, with the executor owning its own os table.
+- Volt API gap inventory and portable extension helpers.
+
+### Fixed
+- Tauri UI tab close icon, square window corners and dead Options/Script Hub buttons.
+- Update checker reads the real build version and installs only SHA-256 verified releases.
+
+### Changed
+- CLVM, RobloxBridge, executor core and platform crates simplified: fewer lines and faster hot paths.
+- Global theme system with image or video backgrounds, opacity, accent colors and editor themes.
+
+
+## v0.4.3
+
+### Added
+- Native Rust implementations for reflection conveniences, proximity prompts and thread/closure helpers.
+
+### Fixed
+- Unused keep handles in the native misc bindings no longer fail the clippy gate.
+
+
+## v0.4.4
+
+### Added
+- Native Rust implementations for event members, hidden UI, current actor, executor version and disassembly.
+
+### Changed
+- Callback tracking uses one weak table instead of two; dead proxy and drawing constants removed.
+
+
+## v0.5.0
+
+### Changed
+- The executor environment is fully Rust-owned: init.lua is deleted and every wrapper, prelude stage, type definition and the saveinstance serializer are implemented in Rust.
+- The vendored UniversalSynSaveInstance chunk is replaced by a native RBXLX serializer.
+- CLVM is mirrored in Rust (8 crates, 386/386 conformance) and RobloxBridge is a Rust crate.
+

@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { getCurrentWindow } from '@tauri-apps/api/window';
 	import TitleBar from '../lib/components/layout/TitleBar.svelte';
+	import Background from '../lib/components/layout/Background.svelte';
 	import WinListBox from '../lib/components/controls/WinListBox.svelte';
 	import WinTextBox from '../lib/components/controls/WinTextBox.svelte';
 	import FlatButton from '../lib/components/controls/FlatButton.svelte';
@@ -145,6 +146,7 @@
 </script>
 
 <div class="form fade-in" {style}>
+	<Background />
 	<TitleBar
 		title={`${theme.exploitName} - Script Hub`}
 		logo={theme.logoFor('ScriptHub', logo)}

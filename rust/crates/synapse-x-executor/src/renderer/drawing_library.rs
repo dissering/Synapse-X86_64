@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use crate::{logging::trace, run_chunk, scripts::luau};
 
-const SOURCE: &str = include_str!("../../../../vendor/dissering/Drawing.luau");
+const SOURCE: &str = super::drawing_source::DRAWING_LUAU;
 static PREFLIGHT_RESULT: Mutex<Option<(u64, bool)>> = Mutex::new(None);
 
 // Match the upstream parent lookup and clean up the temporary ScreenGui.

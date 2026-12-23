@@ -6,9 +6,6 @@
     <meta charset="UTF-8">
     <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
     <title>Editor</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet">
     <style type="text/css" media="screen">
         body {
             overflow: hidden;
@@ -126,7 +123,9 @@
     editor.setShowPrintMargin(false);
       editor.setOptions({
        useWorker: false,
-      fontFamily: "JetBrains Mono",
+      // JetBrains Mono when installed locally, otherwise the stock Windows
+      // monospace faces; no web font is fetched.
+      fontFamily: "'JetBrains Mono', 'Cascadia Mono', Consolas, 'Courier New', monospace",
       fontSize: "10pt",
       customScrollbar: true
     });
@@ -448,12 +447,14 @@
       { label: "base64.encode", kind: "function", detail: "Function", documentation: "Encodes data as base64.", insertText: "base64.encode", params: ["data"] },
       { label: "base64.decode", kind: "function", detail: "Function", documentation: "Decodes a base64 string.", insertText: "base64.decode", params: ["data"] },
       { label: "syn", kind: "variable", detail: "Namespace", documentation: "Synapse X and V3 syn library namespace.", insertText: "syn" },
+      { label: "syn.native", kind: "function", detail: "Function", documentation: "Calls a native executor function by name.", insertText: "syn.native", params: ["name", "..."] },
+      { label: "syn.has", kind: "function", detail: "Function", documentation: "Returns whether a native executor function exists.", insertText: "syn.has", params: ["name"] },
       { label: "crypt", kind: "variable", detail: "Namespace", documentation: "Legacy crypto namespace.", insertText: "crypt" },
       { label: "Drawing", kind: "variable", detail: "Namespace", documentation: "Drawing library table with Drawing.new.", insertText: "Drawing" },
-      { label: "synx", kind: "variable", detail: "Namespace", documentation: "Executor native bridge with native() and has().", insertText: "synx" },
+      { label: "synx", kind: "variable", detail: "Namespace", documentation: "Deprecated alias for syn; use syn.native and syn.has.", insertText: "synx" },
       { label: "Drawing.new", kind: "function", detail: "Function", documentation: "Creates a new Drawing object of the given kind.", insertText: "Drawing.new", params: ["kind"] },
-      { label: "synx.native", kind: "function", detail: "Function", documentation: "Calls a native executor function by name.", insertText: "synx.native", params: ["name", "..."] },
-      { label: "synx.has", kind: "function", detail: "Function", documentation: "Returns whether a native executor function exists.", insertText: "synx.has", params: ["name"] },
+      { label: "synx.native", kind: "function", detail: "Function", documentation: "Deprecated: use syn.native.", insertText: "synx.native", params: ["name", "..."] },
+      { label: "synx.has", kind: "function", detail: "Function", documentation: "Deprecated: use syn.has.", insertText: "synx.has", params: ["name"] },
       { label: "synx.NATIVES", kind: "variable", detail: "Global Variable", documentation: "Table of available native executor function names.", insertText: "synx.NATIVES" },
       { label: "identifyexecutor", kind: "function", detail: "Function", documentation: "Returns the executor name and version string.", insertText: "identifyexecutor", params: [] },
       { label: "getexecutorname", kind: "function", detail: "Function", documentation: "Returns the executor name and version string.", insertText: "getexecutorname", params: [] },
@@ -803,7 +804,46 @@
       { label: "buffer.writef64", kind: "function", detail: "Function", documentation: "Writes a 64-bit float.", insertText: "buffer.writef64", params: ["buffer", "offset", "value"] },
       { label: "buffer.writestring", kind: "function", detail: "Function", documentation: "Writes a string into a buffer.", insertText: "buffer.writestring", params: ["buffer", "offset", "value", "count?"] },
       { label: "buffer.readbits", kind: "function", detail: "Function", documentation: "Reads bits from a buffer.", insertText: "buffer.readbits", params: ["buffer", "bitOffset", "bitCount"] },
-      { label: "buffer.writebits", kind: "function", detail: "Function", documentation: "Writes bits into a buffer.", insertText: "buffer.writebits", params: ["buffer", "bitOffset", "bitCount", "value"] }
+      { label: "buffer.writebits", kind: "function", detail: "Function", documentation: "Writes bits into a buffer.", insertText: "buffer.writebits", params: ["buffer", "bitOffset", "bitCount", "value"] },
+      { label: "memory.read", kind: "function", detail: "Function", documentation: "Reads a typed value from a checked address. `kind` is u8, u16, u32, u64, i8, i16, i32, i64, f32 or f64.", insertText: "memory.read", params: ["address", "kind"] },
+      { label: "memory.write", kind: "function", detail: "Function", documentation: "Writes a typed value to a checked address. Returns false when the address or kind is invalid.", insertText: "memory.write", params: ["address", "value", "kind"] },
+      { label: "memory.readstring", kind: "function", detail: "Function", documentation: "Reads a string at an address. Without a length it stops at the first NUL byte.", insertText: "memory.readstring", params: ["address", "length?"] },
+      { label: "memory.writestring", kind: "function", detail: "Function", documentation: "Writes a string's bytes at an address without a terminator.", insertText: "memory.writestring", params: ["address", "text"] },
+      { label: "memory.readbytes", kind: "function", detail: "Function", documentation: "Reads an exact number of bytes and returns them as a string.", insertText: "memory.readbytes", params: ["address", "length"] },
+      { label: "memory.writebytes", kind: "function", detail: "Function", documentation: "Writes a binary string to an address.", insertText: "memory.writebytes", params: ["address", "data"] },
+      { label: "memory.deref", kind: "function", detail: "Function", documentation: "Reads the pointer-sized unsigned value stored at an address.", insertText: "memory.deref", params: ["address"] },
+      { label: "memory.resolve", kind: "function", detail: "Function", documentation: "Follows a pointer chain: reads at base + offsets[1], then at that pointer + offsets[2], and so on.", insertText: "memory.resolve", params: ["base", "offsets"] },
+      { label: "memory.scan", kind: "function", detail: "Function", documentation: "Scans for an AOB pattern such as `48 8B ?? E8`. Defaults to the game module and returns every hit (capped).", insertText: "memory.scan", params: ["pattern", "start?", "size?", "end?"] },
+      { label: "memory.scan_one", kind: "function", detail: "Function", documentation: "Returns the first AOB hit, or nil.", insertText: "memory.scan_one", params: ["pattern", "start?", "size?", "end?"] },
+      { label: "memory.scan_string", kind: "function", detail: "Function", documentation: "Scans for a literal string and returns every hit.", insertText: "memory.scan_string", params: ["text", "start?", "size?", "end?"] },
+      { label: "memory.scan_pointer", kind: "function", detail: "Function", documentation: "Scans for a pointer value stored in memory.", insertText: "memory.scan_pointer", params: ["value", "start?", "size?", "end?"] },
+      { label: "memory.regions", kind: "function", detail: "Function", documentation: "Lists the committed regions of the game module.", insertText: "memory.regions", params: [] },
+      { label: "memory.alloc", kind: "function", detail: "Function", documentation: "Allocates tracked memory. `protection` defaults to rw.", insertText: "memory.alloc", params: ["size", "protection?"] },
+      { label: "memory.alloc_near", kind: "function", detail: "Function", documentation: "Allocates within 2 GB of an existing address, for relative jumps and nearby data.", insertText: "memory.alloc_near", params: ["address", "size", "protection?"] },
+      { label: "memory.free", kind: "function", detail: "Function", documentation: "Releases an allocation made by memory.alloc or memory.alloc_near.", insertText: "memory.free", params: ["address"] },
+      { label: "memory.protect", kind: "function", detail: "Function", documentation: "Changes page protection and returns the previous protection string.", insertText: "memory.protect", params: ["address", "size", "protection"] },
+      { label: "memory.getprotect", kind: "function", detail: "Function", documentation: "Returns the protection string of the region holding an address.", insertText: "memory.getprotect", params: ["address"] },
+      { label: "memory.query", kind: "function", detail: "Function", documentation: "Returns base, size, protect, state and type for the region holding an address.", insertText: "memory.query", params: ["address"] },
+      { label: "memory.valid", kind: "function", detail: "Function", documentation: "True when an address is committed, accessible and managed by the executor.", insertText: "memory.valid", params: ["address"] },
+      { label: "memory.patch_pointer", kind: "function", detail: "Function", documentation: "Writes a function pointer into an aligned slot and returns a restore token.", insertText: "memory.patch_pointer", params: ["slot", "replacement"] },
+      { label: "memory.restore_pointer", kind: "function", detail: "Function", documentation: "Restores a slot patched by memory.patch_pointer.", insertText: "memory.restore_pointer", params: ["token"] },
+      { label: "memory.readbool", kind: "function", detail: "Function", documentation: "Reads one byte and returns it as a boolean.", insertText: "memory.readbool", params: ["address"] },
+      { label: "memory.readfloat", kind: "function", detail: "Function", documentation: "Reads a 32-bit float.", insertText: "memory.readfloat", params: ["address"] },
+      { label: "memory.readvector2", kind: "function", detail: "Function", documentation: "Reads two 32-bit floats as a Vector2.", insertText: "memory.readvector2", params: ["address"] },
+      { label: "memory.readvector3", kind: "function", detail: "Function", documentation: "Reads three 32-bit floats as a Vector3.", insertText: "memory.readvector3", params: ["address"] },
+      { label: "memory.flush", kind: "function", detail: "Function", documentation: "Flushes the instruction cache for a checked range after patching code.", insertText: "memory.flush", params: ["address", "size"] },
+      { label: "memory.parse_pattern", kind: "function", detail: "Function", documentation: "Validates an AOB pattern and returns its byte count.", insertText: "memory.parse_pattern", params: ["pattern"] },
+      { label: "memory.patch_bytes", kind: "function", detail: "Function", documentation: "Writes a table of byte values, raising and restoring page protection.", insertText: "memory.patch_bytes", params: ["address", "values"] },
+      { label: "memory.nop", kind: "function", detail: "Function", documentation: "Fills a checked range with NOP (0x90) bytes.", insertText: "memory.nop", params: ["address", "count"] },
+      { label: "memory.mark_cfg", kind: "function", detail: "Function", documentation: "Marks an address as a valid Control Flow Guard call target.", insertText: "memory.mark_cfg", params: ["address"] },
+      { label: "memory.getaddress", kind: "function", detail: "Function", documentation: "Returns the raw memory address of an Instance.", insertText: "memory.getaddress", params: ["instance"] },
+      { label: "memory.getproperty", kind: "function", detail: "Function", documentation: "Returns address, offset, size, type and writable for an Instance property.", insertText: "memory.getproperty", params: ["instance", "name"] },
+      { label: "memory.classof", kind: "function", detail: "Function", documentation: "Returns the class name of an Instance address.", insertText: "memory.classof", params: ["address"] },
+      { label: "memory.parent", kind: "function", detail: "Function", documentation: "Returns the parent address of an Instance address.", insertText: "memory.parent", params: ["address"] },
+      { label: "memory.align", kind: "function", detail: "Function", documentation: "Rounds an address down to a power-of-two alignment.", insertText: "memory.align", params: ["address", "alignment"] },
+      { label: "memory.hexdump", kind: "function", detail: "Function", documentation: "Formats a checked memory range as a hex and ASCII dump.", insertText: "memory.hexdump", params: ["address", "length"] },
+      { label: "memory.tohex", kind: "function", detail: "Function", documentation: "Converts a table of byte values to a lowercase hex string.", insertText: "memory.tohex", params: ["values"] },
+      { label: "memory.fromhex", kind: "function", detail: "Function", documentation: "Converts a hex string to a table of byte values.", insertText: "memory.fromhex", params: ["text"] }
     ];
     // END SYNAPSE API COMPLETIONS
     // Extract function names for highlighting

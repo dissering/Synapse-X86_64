@@ -54,6 +54,9 @@ export interface UpdateInfo {
 	currentVersion: string;
 	latestVersion: string;
 	releaseUrl: string;
+	installable: boolean;
+	assetName: string;
+	assetSize: number;
 }
 
 export interface TabData {

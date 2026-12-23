@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { getCurrentWindow } from '@tauri-apps/api/window';
 	import TitleBar from '../lib/components/layout/TitleBar.svelte';
+	import Background from '../lib/components/layout/Background.svelte';
 	import ClientPanel from '../lib/components/client/ClientPanel.svelte';
 	import { clients } from '../lib/stores/clients.svelte';
 	import { settings } from '../lib/stores/settings.svelte';
@@ -27,6 +28,7 @@
 </script>
 
 <div class="form fade-in" {style}>
+	<Background />
 	<TitleBar
 		title={` ${theme.exploitName} - Client Manager`}
 		logo={theme.logoFor('ClientManager', logo)}

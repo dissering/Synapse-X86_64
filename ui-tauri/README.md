@@ -27,7 +27,7 @@ ui-tauri/
 │   │   ├── stores/           Svelte 5 rune stores (settings, clients, tabs, console, theme, dialogs)
 │   │   └── format.ts
 │   ├── routes/               EditorRoute, ConsoleRoute, OptionsRoute, ScriptHubRoute,
-│   │                         ClientManagerRoute, AccountKeyRoute
+│   │                         ClientManagerRoute
 │   ├── styles/               theme.css (default theme colours), global.css
 │   └── types/                Settings, backend DTOs, ScriptBlox DTOs, Ace API
 └── src-tauri/
@@ -47,7 +47,6 @@ Every WinForms window is a separate Tauri window with its own hash route:
 | `Options` (Form4) | `/options` | 330x430, fixed |
 | `ScriptHub` (Form3) | `/scripthub` | 464x390, fixed |
 | `ClientManager` (Form5) | `/clientmanager` | 500x500, fixed |
-| `AccountKeyPrompt` (Form2) | `/accountkey` | 530x120, fixed, opened with `--account-key` |
 
 ## Requirements
 
@@ -107,12 +106,9 @@ The UI talks to the executor over its named control pipe
 | `X` + length + source | synchronous source query |
 | `D` | diagnostic blob |
 
-The Attach button injects the executor with `LoadLibraryW` when the DLL is
-available, then probes the pipe and prepares the session:
-
-- `%LOCALAPPDATA%\Synapse X\payloads\synapse_x_executor*.dll`, or
-- `synapse_x_executor.dll` next to the application, or
-- the path in `SYNAPSE_X_EXECUTOR_DLL`.
+The Attach button injects the executor with `LoadLibraryW` from
+`synapse_x_executor.dll` in the same folder as `Synapse X.exe`, then probes the
+pipe and prepares the session. There is no install or staging step.
 
 If the DLL is not installed the UI reports that instead of pretending to attach.
 A copy is built by the repository's Rust workspace
@@ -129,7 +125,6 @@ The same `%LOCALAPPDATA%\Synapse X` tree as the WinForms build:
 - `lib\scripthub\` - local hub scripts (the hub browses ScriptBlox online)
 - `theme\theme.json` - colours; `theme\editor.html` optionally replaces the editor shell
 - `errors.log` - structured script error reports
-- `payloads\` - executor DLLs
 
 ## MCP
 
@@ -141,8 +136,8 @@ the MCP enabled flag from settings.
 ## Theme
 
 `theme.json` is created with the same default structure as `ThemeManager.cs`.
-Each window maps its section (`SynapseX`, `Options`, `ScriptHub`, `ClientManager`,
-`AccountKeyPrompt`) onto CSS custom properties in
+Each window maps its section (`SynapseX`, `Options`, `ScriptHub`, `ClientManager`)
+onto CSS custom properties in
 `src/lib/stores/theme.svelte.ts`. A custom `theme/editor.html` is used when present:
 the three editor scripts are inlined the same way `EmbedJavaScriptContent` does
 for the embedded template. Other relative files a custom editor HTML references

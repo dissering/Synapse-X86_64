@@ -1,6 +1,6 @@
 [package]
 name = "synapse-x"
-version = "0.3.4"
+version = "0.5.0"
 description = "Synapse X desktop UI"
 authors = ["Synapse X"]
 edition = "2021"
@@ -20,7 +20,7 @@ tauri-plugin-opener = "2"
 tauri-plugin-clipboard-manager = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync", "process", "fs"] }
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -30,13 +30,16 @@ windows = { version = "0.61", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Pipes",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
 ] }
 base64 = "0.22"
 png = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "charset", "http2"] }
+sha2 = "0.11"
 trash = "5"
 chrono = { version = "0.4", features = ["serde"] }

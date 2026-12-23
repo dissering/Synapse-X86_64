@@ -12,4 +12,5 @@ pub mod scripts;
 pub mod settings;
 pub mod tabs;
 pub mod theme;
+pub mod update;
 pub mod windows;

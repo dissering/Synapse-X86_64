@@ -35,7 +35,7 @@ pub fn run() {
             // A persisted "Show Console" is applied at startup, as ApplyConsoleEnabled
             // does in the WinForms SynapseX_Load.
             services::windows::show_console(&handle, &settings);
-            services::windows::open_account_key_if_requested(&handle, &settings);
+            services::windows::apply_square_corners(&handle);
             services::monitor::spawn(handle.clone());
             Ok(())
         })
@@ -81,6 +81,8 @@ pub fn run() {
             commands::settings::theme_get,
             commands::settings::theme_editor_html,
             commands::settings::theme_dir,
+            commands::settings::theme_media_import,
+            commands::settings::theme_media_load,
             commands::tabs::tabs_list,
             commands::tabs::tabs_save,
             commands::tabs::tabs_delete,
@@ -95,6 +97,10 @@ pub fn run() {
             commands::scripts::scripts_delete,
             commands::scripts::file_read,
             commands::scripts::file_write,
+            commands::scripts::get_paths,
+            commands::scripts::open_autoexec_folder,
+            commands::scripts::open_workspace_folder,
+            commands::scripts::open_scripts_folder,
             commands::scripts::open_folder,
             commands::scripthub::scriptblox_browse,
             commands::scripthub::scriptblox_search,
@@ -103,6 +109,8 @@ pub fn run() {
             commands::scripthub::fetch_image,
             commands::scripthub::fetch_player_headshot,
             commands::system::check_update,
+            commands::system::download_update,
+            commands::system::cancel_update,
             commands::system::app_version,
             commands::system::exit_app,
             commands::windows::window_open,

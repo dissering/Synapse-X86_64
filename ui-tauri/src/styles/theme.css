@@ -1,3 +1,14 @@
+/* User theme (Options > Theme). Background.svelte rewrites these on :root;
+   the defaults reproduce the original look exactly. */
+:root {
+	--theme-accent: #2c3e4e;
+	--theme-accent-press: #364858;
+	--theme-text: #ffffff;
+	--theme-radius: 0px;
+	--theme-panel-alpha: 1;
+	--theme-shell-alpha: 1;
+}
+
 /* Defaults come straight from ThemeManager.GetDefaultThemeSettings. */
 :root {
 	--form-bg: #333333;
@@ -26,11 +37,12 @@
 }
 
 /* The console window has no theme.json section; these are the literals from
-   ExecutionConsole.cs. */
+   ExecutionConsole.cs. The alphas let a background image show through when
+   one is set (they are 1 by default). */
 :root {
-	--console-shell: #333333;
-	--console-topbar: #3d3d3d;
-	--console-panel: #1e1e1e;
+	--console-shell: rgb(51 51 51 / var(--theme-shell-alpha));
+	--console-topbar: rgb(61 61 61 / var(--theme-panel-alpha));
+	--console-panel: rgb(30 30 30 / var(--theme-panel-alpha));
 	--console-text: #ebebeb;
 	--console-warning: #f5c76b;
 	--console-error: #ff6b6b;
@@ -38,4 +50,26 @@
 	--console-stamp: #929292;
 	--console-hover: #2c3d50;
 	--console-press: #364858;
+}
+
+/* Corner radius is opt-in per surface; 0px keeps the square WinForms look. */
+.main,
+.back-panel,
+.script-box,
+.hub-list,
+.display,
+.description,
+.keybox,
+.log-container,
+.flat {
+	border-radius: var(--theme-radius);
+}
+
+.dark-scroll::-webkit-scrollbar-thumb:hover {
+	background: var(--theme-accent);
+}
+
+input[type='range'],
+input[type='checkbox'] {
+	accent-color: var(--theme-accent);
 }

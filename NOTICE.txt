@@ -4,15 +4,17 @@ UniversalSynSaveInstance (retired): the former executable copy at
 rust/env/vendor/saveinstance.luau is no longer bundled, loaded, or shipped.
 saveinstance is now this project's own Rust implementation
 (rust/crates/synapse-x-executor/src/native/saveinstance.rs) and is not derived
-from the AGPL code. The upstream reference is kept for provenance only at
-rust/vendor/UniversalSynSaveInstance/upstream.luau, with its complete GNU AGPL
-v3 license at rust/vendor/UniversalSynSaveInstance/LICENSE. The original
-authors retain authorship of their work. Upstream:
+from the AGPL code. The upstream reference copy was retired from the tree; its
+complete GNU AGPL v3 license remains at
+rust/vendor/UniversalSynSaveInstance/LICENSE. The original authors retain
+authorship of their work. Upstream:
 https://github.com/Solo-SLH/UniversalSynSaveInstance
 
 
 Drawing.luau: https://github.com/dissering/Libraries/blob/main/Drawing.luau
 Upstream Git blob 26603b39959f5a2d395414739b2e881c97a5618d.
+The library source is embedded as a Rust constant in
+rust/crates/synapse-x-executor/src/renderer/drawing_source.rs.
 The local copy changes default visibility and validates Line.Thickness.
 The upstream repository had no license file at the time of download;
 redistribution permission has not been established here.

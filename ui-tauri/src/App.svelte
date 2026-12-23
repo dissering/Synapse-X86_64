@@ -5,7 +5,6 @@
 	import OptionsRoute from './routes/OptionsRoute.svelte';
 	import ScriptHubRoute from './routes/ScriptHubRoute.svelte';
 	import ClientManagerRoute from './routes/ClientManagerRoute.svelte';
-	import AccountKeyRoute from './routes/AccountKeyRoute.svelte';
 	import MessageBoxHost from './lib/components/dialogs/MessageBoxHost.svelte';
 	import InputBoxHost from './lib/components/dialogs/InputBoxHost.svelte';
 
@@ -21,8 +20,7 @@
 		console: ConsoleRoute,
 		options: OptionsRoute,
 		scripthub: ScriptHubRoute,
-		clientmanager: ClientManagerRoute,
-		accountkey: AccountKeyRoute
+		clientmanager: ClientManagerRoute
 	};
 
 	let View = $derived(views[route] ?? EditorRoute);

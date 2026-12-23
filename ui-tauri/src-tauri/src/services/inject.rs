@@ -82,41 +82,11 @@ pub fn inject_library(pid: u32, dll: &Path) -> Result<(), String> {
     }
 }
 
+/// The executor DLL ships beside the exe; there is no install or staging step.
 pub fn executor_dll() -> Option<std::path::PathBuf> {
-    use std::path::PathBuf;
-    if let Some(value) = std::env::var_os("SYNAPSE_X_EXECUTOR_DLL") {
-        let path = PathBuf::from(value);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let path = dir.join("synapse_x_executor.dll");
-            if path.is_file() {
-                return Some(path);
-            }
-        }
-    }
-    let payloads = crate::services::paths::root().join("payloads");
-    if let Ok(entries) = std::fs::read_dir(payloads) {
-        let mut candidates: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension().map(|ext| ext.eq_ignore_ascii_case("dll")).unwrap_or(false)
-                    && path
-                        .file_stem()
-                        .map(|stem| stem.to_string_lossy().starts_with("synapse_x_executor"))
-                        .unwrap_or(false)
-            })
-            .collect();
-        candidates.sort();
-        if let Some(path) = candidates.into_iter().next() {
-            return Some(path);
-        }
-    }
-    None
+    let exe = std::env::current_exe().ok()?;
+    let path = exe.parent()?.join("synapse_x_executor.dll");
+    path.is_file().then_some(path)
 }
 
 pub fn tag_for_dll(path: &Path) -> String {

@@ -9,7 +9,6 @@ pub enum WindowKind {
     Options,
     ScriptHub,
     ClientManager,
-    AccountKey,
 }
 
 impl WindowKind {
@@ -20,7 +19,6 @@ impl WindowKind {
             WindowKind::Options => "options",
             WindowKind::ScriptHub => "scripthub",
             WindowKind::ClientManager => "clientmanager",
-            WindowKind::AccountKey => "accountkey",
         }
     }
 
@@ -31,7 +29,6 @@ impl WindowKind {
             WindowKind::Options => "options",
             WindowKind::ScriptHub => "scripthub",
             WindowKind::ClientManager => "clientmanager",
-            WindowKind::AccountKey => "accountkey",
         }
     }
 
@@ -48,8 +45,6 @@ impl WindowKind {
             WindowKind::ScriptHub => (464.0, 390.0, 464.0, 390.0, false, false),
             // Form5 Client Manager: 500x500.
             WindowKind::ClientManager => (500.0, 500.0, 500.0, 500.0, false, false),
-            // Form2 Account Key: 530x120.
-            WindowKind::AccountKey => (530.0, 120.0, 530.0, 120.0, false, false),
         }
     }
 }
@@ -60,8 +55,43 @@ fn focus_existing(window: &WebviewWindow) {
     let _ = window.set_focus();
 }
 
+/// Windows 11 rounds the corners of top-level windows by default. Every
+/// WinForms window in the retired UI was a plain rectangle, so each Tauri
+/// window opts out with DWMWA_WINDOW_CORNER_PREFERENCE.
+pub fn square_corners(window: &WebviewWindow) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    };
+
+    let Ok(handle) = window.hwnd() else {
+        return;
+    };
+    // Tauri links its own `windows` crate version; the raw pointer is the same
+    // HWND, so rebuild it for this crate's version.
+    let hwnd = HWND(handle.0);
+    let preference = DWMWCP_DONOTROUND;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &preference as *const _ as *const core::ffi::c_void,
+            std::mem::size_of_val(&preference) as u32,
+        );
+    }
+}
+
+pub fn apply_square_corners(app: &AppHandle) {
+    for label in ["main", "console", "options", "scripthub", "clientmanager"] {
+        if let Some(window) = app.get_webview_window(label) {
+            square_corners(&window);
+        }
+    }
+}
+
 pub fn open(app: &AppHandle, kind: WindowKind, settings: &Settings) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(kind.label()) {
+        square_corners(&window);
         focus_existing(&window);
         return Ok(());
     }
@@ -70,6 +100,9 @@ pub fn open(app: &AppHandle, kind: WindowKind, settings: &Settings) -> Result<()
     }
     let (width, height, min_width, min_height, resizable, maximizable) = kind.geometry();
     let route = kind.route();
+    // The route lives in the fragment so every window loads the same entry
+    // document; in release Tauri resolves it against the embedded frontendDist,
+    // never a dev server.
     let url = if route.is_empty() {
         "index.html".to_string()
     } else {
@@ -88,7 +121,9 @@ pub fn open(app: &AppHandle, kind: WindowKind, settings: &Settings) -> Result<()
         .focused(kind != WindowKind::Console)
         .always_on_top(settings.top_most)
         .visible(true);
-    builder.build().map(|_| ()).map_err(|error| error.to_string())
+    let window = builder.build().map_err(|error| error.to_string())?;
+    square_corners(&window);
+    Ok(())
 }
 
 pub fn show_console(app: &AppHandle, settings: &Settings) {
@@ -107,15 +142,9 @@ pub fn close_console(app: &AppHandle) {
 }
 
 pub fn apply_top_most(app: &AppHandle, settings: &Settings) {
-    for label in ["main", "console", "options", "scripthub", "clientmanager", "accountkey"] {
+    for label in ["main", "console", "options", "scripthub", "clientmanager"] {
         if let Some(window) = app.get_webview_window(label) {
             let _ = window.set_always_on_top(settings.top_most);
         }
-    }
-}
-
-pub fn open_account_key_if_requested(app: &AppHandle, settings: &Settings) {
-    if std::env::args().any(|argument| argument.eq_ignore_ascii_case("--account-key")) {
-        let _ = open(app, WindowKind::AccountKey, settings);
     }
 }

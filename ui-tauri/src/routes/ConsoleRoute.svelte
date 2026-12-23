@@ -3,6 +3,7 @@
 	import { getCurrentWindow } from '@tauri-apps/api/window';
 	import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 	import TitleBar from '../lib/components/layout/TitleBar.svelte';
+	import Background from '../lib/components/layout/Background.svelte';
 	import ResizeBorder from '../lib/components/layout/ResizeBorder.svelte';
 	import FlatButton from '../lib/components/controls/FlatButton.svelte';
 	import ConsoleLog from '../lib/console/ConsoleLog.svelte';
@@ -42,6 +43,7 @@
 </script>
 
 <div class="form fade-in">
+	<Background />
 	<TitleBar
 		title={`${theme.exploitName} - Console`}
 		logo={logo}

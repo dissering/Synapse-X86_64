@@ -15,6 +15,7 @@ members = [
     "crates/synapse-x-native-core",
     "crates/synapse-x-executor",
     "crates/synapse-x-type-definitions",
+    "crates/synapse-x-test-support",
     "crates/elixir-inject",
     "vendor/synapse-decompiler/ast",
     "vendor/synapse-decompiler/cfg",

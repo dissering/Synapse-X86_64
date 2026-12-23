@@ -1,5 +1,5 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Mirrors UserDataPaths.cs: everything lives under %LOCALAPPDATA%\Synapse X.
 pub fn local_app_data() -> PathBuf {
@@ -48,6 +48,14 @@ pub fn workspace() -> PathBuf {
     root().join("workspace")
 }
 
+fn ensure_dir(path: &Path) {
+    if let Err(error) = std::fs::create_dir_all(path) {
+        // A folder that cannot be created must not stop the app from running;
+        // the commands that need it report the failure when they are used.
+        eprintln!("Synapse X: could not create {}: {error}", path.display());
+    }
+}
+
 pub fn ensure_dirs() {
     for path in [
         root(),
@@ -57,12 +65,11 @@ pub fn ensure_dirs() {
         tabs(),
         scripthub(),
         workspace(),
-        root().join("payloads"),
     ] {
-        let _ = std::fs::create_dir_all(&path);
+        ensure_dir(&path);
     }
     if let Some(parent) = settings().parent() {
-        let _ = std::fs::create_dir_all(parent);
+        ensure_dir(parent);
     }
-    let _ = std::fs::create_dir_all(webview2());
+    ensure_dir(&webview2());
 }

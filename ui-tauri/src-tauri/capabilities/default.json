@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Least-privilege capabilities for the Synapse X windows.",
-  "windows": ["main", "console", "options", "scripthub", "clientmanager", "accountkey"],
+  "windows": ["main", "console", "options", "scripthub", "clientmanager"],
   "permissions": [
     "core:default",
     "core:event:default",

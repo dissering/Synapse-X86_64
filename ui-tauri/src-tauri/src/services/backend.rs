@@ -1,16 +1,21 @@
 #![cfg(windows)]
 
-use std::io;
 use std::time::{Duration, Instant};
 
 use crate::models::{
     BackendConsoleMessage, BackendExecutionResult, BackendResult, ScriptErrorInfo, ScriptErrorKind,
 };
 use crate::services::clients;
-use crate::services::pipe::{self, Pipe, PREFERRED_TAG};
+use crate::services::pipe::{self, Pipe, PipeOpenError, PREFERRED_TAG};
+use crate::services::scripts;
 use crate::state::{AppState, PreparedRuntime};
 
-const MAX_SCRIPT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_SCRIPT_BYTES: usize = scripts::MAX_SCRIPT_BYTES;
+
+/// Empty payloads are a protocol error; the cap itself is accepted.
+fn payload_allowed(len: usize) -> bool {
+    len != 0 && len <= MAX_SCRIPT_BYTES
+}
 const PENDING_GAME_MASK_MESSAGE: &str =
     "bootstrap 0: no two live game Protos share the normal capability mask";
 const PENDING_SCRIPT_JOB_MESSAGE: &str = "matching script job not found";
@@ -43,6 +48,38 @@ fn is_session_transition_message(message: &str) -> bool {
     ];
     let lower = message.to_lowercase();
     MARKERS.iter().any(|marker| lower.contains(&marker.to_lowercase()))
+}
+
+fn is_not_attached(message: &str) -> bool {
+    message == pipe::NOT_ATTACHED_MESSAGE
+}
+
+/// A failure is only worth retrying while the client is alive and the cause is
+/// transient. A missing executor pipe will not appear by waiting: attaching or
+/// restarting the game is the fix.
+fn should_retry(message: &str) -> bool {
+    if is_not_attached(message) {
+        return false;
+    }
+    is_session_transition_message(message)
+        || message.to_ascii_lowercase().contains("busy")
+        || message.contains("pipe error")
+}
+
+fn initialization_failure(error: &PipeOpenError) -> String {
+    match error {
+        PipeOpenError::NotAttached => pipe::NOT_ATTACHED_MESSAGE.to_string(),
+        PipeOpenError::Busy => "Executor initialization failed: the executor pipe is busy".to_string(),
+        PipeOpenError::Io(error) => format!("Executor initialization failed: {error}"),
+    }
+}
+
+fn execution_failure(error: &PipeOpenError) -> String {
+    match error {
+        PipeOpenError::NotAttached => pipe::NOT_ATTACHED_MESSAGE.to_string(),
+        PipeOpenError::Busy => "Executor pipe error: the executor pipe is busy".to_string(),
+        PipeOpenError::Io(error) => format!("Executor pipe error: {error}"),
+    }
 }
 
 pub async fn resolve_tag(state: &AppState, pid: u32) -> String {
@@ -105,7 +142,7 @@ pub async fn is_attached(state: &AppState, pid: u32) -> bool {
     false
 }
 
-async fn query_session(pid: u32, tag: &str, millis: u64) -> io::Result<u64> {
+async fn query_session(pid: u32, tag: &str, millis: u64) -> Result<u64, PipeOpenError> {
     let mut pipe = Pipe::open(pid, tag, millis).await?;
     let identity = pipe.blob_command(b'I', millis).await?;
     let fields: Vec<&str> = identity.split('\t').collect();
@@ -116,23 +153,33 @@ async fn query_session(pid: u32, tag: &str, millis: u64) -> io::Result<u64> {
     }
 }
 
-async fn query_version(pid: u32, tag: &str, millis: u64) -> io::Result<u8> {
+async fn query_version(pid: u32, tag: &str, millis: u64) -> Result<u8, PipeOpenError> {
     let mut pipe = Pipe::open(pid, tag, millis).await?;
-    pipe.command_byte(b'V', millis).await
+    Ok(pipe.command_byte(b'V', millis).await?)
 }
 
 pub async fn prepare(state: &AppState, pid: u32) -> BackendResult {
     let lock = state.preparation_lock(pid);
     let _guard = lock.lock().await;
-    let tag = resolve_tag(state, pid).await;
+    let mut tag = resolve_tag(state, pid).await;
     let start = clients::identity_for_pid(pid).map(|identity| identity.start_filetime);
 
-    // A pipe tag carrying a payload hash must belong to the installed executor
-    // DLL; otherwise the game still has an older DLL loaded. Mirrors the
-    // ExpectedPayloadTag check in ExecutorBackendService.PrepareAsync.
-    if pipe::has_payload_hash(&tag) {
-        if let Some(dll) = crate::services::inject::executor_dll() {
-            if !tag.eq_ignore_ascii_case(&crate::services::inject::tag_for_dll(&dll)) {
+    // Both sides derive the pipe tag from the executor DLL file name. When the
+    // resolved tag disagrees with the installed DLL, the installed DLL's pipe
+    // wins if it is live; a live pipe under any other tag means the game still
+    // has an older DLL loaded. Mirrors the ExpectedPayloadTag check in
+    // ExecutorBackendService.PrepareAsync.
+    if let Some(dll) = crate::services::inject::executor_dll() {
+        let installed = crate::services::inject::tag_for_dll(&dll);
+        if !tag.eq_ignore_ascii_case(&installed) {
+            let endpoints = tokio::task::spawn_blocking(pipe::list_pipe_endpoints)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            if pipe::endpoint_exists(&endpoints, pid, &installed) {
+                tag = installed;
+            } else if endpoints.iter().any(|endpoint| pipe::endpoint_tag(endpoint, pid).is_some()) {
                 state.clear_prepared(pid);
                 return BackendResult {
                     pid,
@@ -173,7 +220,7 @@ pub async fn prepare(state: &AppState, pid: u32) -> BackendResult {
                 return BackendResult {
                     pid,
                     success: false,
-                    message: format!("Executor initialization failed: {error}"),
+                    message: initialization_failure(&error),
                 };
             }
         }
@@ -186,7 +233,7 @@ pub async fn prepare(state: &AppState, pid: u32) -> BackendResult {
             return BackendResult {
                 pid,
                 success: false,
-                message: format!("Executor initialization failed: {error}"),
+                message: initialization_failure(&error),
             };
         }
     };
@@ -215,7 +262,7 @@ pub async fn prepare(state: &AppState, pid: u32) -> BackendResult {
                 return BackendResult {
                     pid,
                     success: false,
-                    message: format!("Executor initialization failed: {error}"),
+                    message: initialization_failure(&error),
                 };
             }
         };
@@ -334,7 +381,7 @@ async fn queue_source(state: &AppState, pid: u32, tag: &str, payload: &[u8]) -> 
             return BackendExecutionResult {
                 pid,
                 success: false,
-                message: format!("Executor pipe error: {error}"),
+                message: execution_failure(&error),
                 output: String::new(),
             };
         }
@@ -386,11 +433,14 @@ async fn queue_source(state: &AppState, pid: u32, tag: &str, payload: &[u8]) -> 
 
 pub async fn execute(state: &AppState, pid: u32, source: &str) -> BackendExecutionResult {
     let payload = source.as_bytes();
-    if payload.is_empty() || payload.len() > MAX_SCRIPT_BYTES {
+    if !payload_allowed(payload.len()) {
         return BackendExecutionResult {
             pid,
             success: false,
-            message: "Script must be between 1 byte and 10 MiB.".to_string(),
+            message: format!(
+                "Script must be between 1 byte and {} MiB.",
+                MAX_SCRIPT_BYTES / (1024 * 1024)
+            ),
             output: String::new(),
         };
     }
@@ -398,7 +448,7 @@ pub async fn execute(state: &AppState, pid: u32, source: &str) -> BackendExecuti
     loop {
         let preparation = prepare(state, pid).await;
         if !preparation.success {
-            if is_session_transition_message(&preparation.message)
+            if should_retry(&preparation.message)
                 && recovery.elapsed() < Duration::from_secs(30)
                 && clients::identity_for_pid(pid).is_some()
             {
@@ -413,8 +463,9 @@ pub async fn execute(state: &AppState, pid: u32, source: &str) -> BackendExecuti
             };
         }
         let tag = resolve_tag(state, pid).await;
-        let result = queue_source(state, pid, &tag, payload).await;        if !result.success
-            && (is_session_transition_message(&result.message) || result.message.contains("pipe error"))
+        let result = queue_source(state, pid, &tag, payload).await;
+        if !result.success
+            && should_retry(&result.message)
             && recovery.elapsed() < Duration::from_secs(30)
             && clients::identity_for_pid(pid).is_some()
         {
@@ -625,7 +676,7 @@ pub async fn attach(state: &AppState, pid: u32) -> BackendResult {
         return BackendResult {
             pid,
             success: false,
-            message: "The executor payload is not installed. Put synapse_x_executor.dll next to the application or in %LOCALAPPDATA%\\Synapse X\\payloads."
+            message: "The executor DLL is not installed. Put synapse_x_executor.dll next to Synapse X.exe."
                 .to_string(),
         };
     };
@@ -655,4 +706,45 @@ pub async fn attach(state: &AppState, pid: u32) -> BackendResult {
     }
     state.ensure_client(pid);
     BackendResult { pid, success: true, message: "Executor attached.".to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_payload_boundary_is_exact() {
+        assert_eq!(MAX_SCRIPT_BYTES, 256 * 1024 * 1024);
+        assert!(!payload_allowed(0));
+        assert!(payload_allowed(1));
+        assert!(payload_allowed(MAX_SCRIPT_BYTES));
+        assert!(!payload_allowed(MAX_SCRIPT_BYTES + 1));
+    }
+
+    #[test]
+    fn not_attached_failures_are_not_retried() {
+        assert!(!should_retry(pipe::NOT_ATTACHED_MESSAGE));
+        assert!(!should_retry("Executor initialization failed: something permanent"));
+        assert!(should_retry("Executor pipe error: the executor pipe is busy"));
+        assert!(should_retry(
+            "The game is changing servers or still loading. Try again when the new session is ready."
+        ));
+    }
+
+    #[test]
+    fn open_failures_keep_their_classification_in_messages() {
+        assert_eq!(
+            initialization_failure(&PipeOpenError::NotAttached),
+            pipe::NOT_ATTACHED_MESSAGE
+        );
+        assert_eq!(
+            execution_failure(&PipeOpenError::NotAttached),
+            pipe::NOT_ATTACHED_MESSAGE
+        );
+        assert!(initialization_failure(&PipeOpenError::Busy).contains("busy"));
+        assert!(execution_failure(&PipeOpenError::Busy).contains("busy"));
+        let other = PipeOpenError::Io(std::io::Error::from_raw_os_error(5));
+        assert!(initialization_failure(&other).contains("Executor initialization failed"));
+        assert!(execution_failure(&other).contains("Executor pipe error"));
+    }
 }

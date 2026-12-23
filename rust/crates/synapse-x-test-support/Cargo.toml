@@ -1,0 +1,15 @@
+[package]
+name = "synapse-x-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "synapse_x_test_support"
+path = "src/lib.rs"
+
+[dependencies]
+regex = "1"
+
+[dev-dependencies]
+sha2 = "0.10"

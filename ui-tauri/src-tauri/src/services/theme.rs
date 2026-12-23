@@ -46,12 +46,6 @@ pub fn default_theme() -> Value {
                 "ForeColor": "255, 255, 255"
             }
         })),
-        "AccountKeyPrompt": chrome(json!({
-            "TextBox": {
-                "BackColor": "61, 61, 61, 255",
-                "ForeColor": "255, 255, 255"
-            }
-        })),
         "ScriptHub": chrome(json!({
             "ListBox": {
                 "BackColor": "30, 30, 30, 255",

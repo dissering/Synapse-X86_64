@@ -1,19 +1,35 @@
+use std::path::Path;
+
+use tauri::ipc::Response;
 use tauri::{AppHandle, State};
 
 use crate::models::Settings;
 use crate::services::{paths, settings, theme, windows};
 use crate::state::AppState;
 
-#[tauri::command]
-pub fn settings_get(state: State<'_, AppState>) -> Settings {
-    state.settings_snapshot()
+/// The license key is write-only from the webview: it never crosses back out.
+fn redacted(settings: &Settings) -> Settings {
+    let mut view = settings.clone();
+    view.current_key.clear();
+    view
 }
 
 #[tauri::command]
-pub fn settings_update(app: AppHandle, state: State<'_, AppState>, settings: Settings) -> Settings {
+pub fn settings_get(state: State<'_, AppState>) -> Settings {
+    redacted(&state.settings_snapshot())
+}
+
+#[tauri::command]
+pub fn settings_update(app: AppHandle, state: State<'_, AppState>, mut settings: Settings) -> Settings {
     let previous = {
         let mut current = state.settings.lock().unwrap_or_else(|e| e.into_inner());
         let previous = current.clone();
+        // settings_get blanks the key, so an empty value means "unchanged",
+        // never "clear it"; otherwise any settings update from the UI would
+        // wipe a stored key.
+        if settings.current_key.is_empty() {
+            settings.current_key = current.current_key.clone();
+        }
         *current = settings.clone();
         previous
     };
@@ -25,9 +41,10 @@ pub fn settings_update(app: AppHandle, state: State<'_, AppState>, settings: Set
             windows::close_console(&app);
         }
     }
+    let view = redacted(&settings);
     use tauri::Emitter;
-    let _ = app.emit("settings-changed", &settings);
-    settings
+    let _ = app.emit("settings-changed", &view);
+    view
 }
 
 #[tauri::command]
@@ -43,7 +60,7 @@ pub fn settings_reset(app: AppHandle, state: State<'_, AppState>) {
     state
         .no_save
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let _ = std::fs::remove_file(paths::settings());
+    settings::reset();
     app.restart();
 }
 
@@ -60,4 +77,20 @@ pub fn theme_editor_html() -> Option<String> {
 #[tauri::command]
 pub fn theme_dir() -> String {
     paths::theme().to_string_lossy().into_owned()
+}
+
+/// Validates and copies a chosen image or video into the managed media folder.
+/// Returns the stored path, which is what settings keeps.
+#[tauri::command]
+pub fn theme_media_import(path: String) -> Result<String, String> {
+    settings::import_media(Path::new(&path)).map_err(|error| error.to_string())
+}
+
+/// Raw bytes of a stored background, so the webview never needs a filesystem
+/// scope or the asset protocol to display it.
+#[tauri::command]
+pub fn theme_media_load(path: String) -> Result<Response, String> {
+    settings::read_media(&path)
+        .map(Response::new)
+        .map_err(|error| error.to_string())
 }

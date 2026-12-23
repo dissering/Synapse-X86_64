@@ -41,7 +41,9 @@ export const backend = {
 
 export const system = {
 	checkUpdate: () => invoke<UpdateInfo>('check_update'),
+	downloadUpdate: () => invoke<void>('download_update'),
+	cancelUpdate: () => invoke<void>('cancel_update'),
 	appVersion: () => invoke<string>('app_version'),
 	exitApp: () => invoke<void>('exit_app'),
-	openWindow: (kind: string) => invoke<void>('open_window', { kind })
+	openWindow: (kind: string) => invoke<void>('window_open', { kind })
 };

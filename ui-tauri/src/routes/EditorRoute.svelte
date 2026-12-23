@@ -3,8 +3,8 @@
 	import { getCurrentWindow } from '@tauri-apps/api/window';
 	import { listen } from '@tauri-apps/api/event';
 	import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
-	import { openUrl } from '@tauri-apps/plugin-opener';
 	import TitleBar from '../lib/components/layout/TitleBar.svelte';
+	import Background from '../lib/components/layout/Background.svelte';
 	import ResizeBorder from '../lib/components/layout/ResizeBorder.svelte';
 	import TabStrip from '../lib/components/layout/TabStrip.svelte';
 	import AceEditor from '../lib/components/layout/AceEditor.svelte';
@@ -12,7 +12,9 @@
 	import WinListBox from '../lib/components/controls/WinListBox.svelte';
 	import FlatButton from '../lib/components/controls/FlatButton.svelte';
 	import ContextMenu from '../lib/components/dialogs/ContextMenu.svelte';
+	import UpdatePromptHost from '../lib/components/dialogs/UpdatePromptHost.svelte';
 	import { dialogs } from '../lib/stores/dialogs.svelte';
+	import { update } from '../lib/stores/update.svelte';
 	import { settings } from '../lib/stores/settings.svelte';
 	import { theme } from '../lib/stores/theme.svelte';
 	import { editorTabs } from '../lib/stores/editorTabs.svelte';
@@ -361,7 +363,7 @@
 				{ label: 'Rename', disabled: !has, action: () => has && void renameScript() },
 				{ label: 'Delete', disabled: !has, action: () => has && void deleteScript() },
 				{ separator: true },
-				{ label: 'Open Scripts Folder', action: () => void scriptsService.openFolder('scripts') },
+				{ label: 'Open Scripts Folder', action: () => void scriptsService.openScriptsFolder() },
 				{ label: 'Refresh', action: () => void refreshScripts() }
 			]
 		};
@@ -489,18 +491,7 @@
 	}
 
 	async function checkUpdates() {
-		try {
-			const info = await system.checkUpdate();
-			if (!info.available) return;
-			const yes = await dialogs.confirm(
-				`A new version of Synapse X is available.\n\nInstalled: ${info.currentVersion}\nLatest: ${info.latestVersion}\n\nOpen the release page now?`,
-				'Synapse X Update',
-				'info'
-			);
-			if (yes && info.releaseUrl) await openUrl(info.releaseUrl);
-		} catch {
-			/* Update checks are best effort. */
-		}
+		await update.check();
 	}
 
 	onMount(() => {
@@ -538,6 +529,7 @@
 </script>
 
 <div class="form fade-in" {style}>
+	<Background />
 	<TitleBar
 		title={theme.appTitle}
 		logo={theme.logoFor('SynapseX', logo)}
@@ -614,6 +606,7 @@
 	{#if menu}
 		<ContextMenu x={menu.x} y={menu.y} items={menu.items} onclose={() => (menu = null)} />
 	{/if}
+	<UpdatePromptHost />
 </div>
 
 <style>

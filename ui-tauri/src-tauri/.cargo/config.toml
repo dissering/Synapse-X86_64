@@ -1,0 +1,5 @@
+# The app manifest requests administrator elevation. Cargo links that manifest
+# into test harnesses too, so cargo-launched processes are started as invoker;
+# the released exe still prompts for UAC when the user runs it.
+[env]
+__COMPAT_LAYER = "RunAsInvoker"

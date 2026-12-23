@@ -1373,6 +1373,14 @@ name = "synapse-x-native-core"
 version = "1.0.0"
 
 [[package]]
+name = "synapse-x-test-support"
+version = "1.0.0"
+dependencies = [
+ "regex",
+ "sha2",
+]
+
+[[package]]
 name = "synapse-x-type-definitions"
 version = "1.0.0"
 dependencies = [

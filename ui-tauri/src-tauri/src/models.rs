@@ -1,5 +1,38 @@
 use serde::{Deserialize, Serialize};
 
+/// User-facing appearance settings. Colours are normalised `#rrggbb` strings;
+/// the binary format stores them as three bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ThemeSettings {
+    /// Copied media file under `%LOCALAPPDATA%\Synapse X\theme\media`, or empty.
+    pub background_path: String,
+    /// Opacity of the background layer, 0-100.
+    pub background_opacity: u8,
+    /// Overlay colour drawn over the background for readability.
+    pub dim_color: String,
+    /// Overlay opacity, 0-100.
+    pub dim_opacity: u8,
+    pub accent_color: String,
+    pub text_color: String,
+    /// Panel corner radius in pixels; 0 keeps the square WinForms look.
+    pub corner_radius: u16,
+}
+
+impl Default for ThemeSettings {
+    fn default() -> Self {
+        Self {
+            background_path: String::new(),
+            background_opacity: 100,
+            dim_color: "#000000".to_string(),
+            dim_opacity: 0,
+            accent_color: "#2c3e4e".to_string(),
+            text_color: "#ffffff".to_string(),
+            corner_radius: 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -12,6 +45,7 @@ pub struct Settings {
     pub current_key: String,
     pub console_enabled: bool,
     pub mcp_enabled: bool,
+    pub theme: ThemeSettings,
 }
 
 impl Default for Settings {
@@ -27,6 +61,7 @@ impl Default for Settings {
             current_key: String::new(),
             console_enabled: true,
             mcp_enabled: true,
+            theme: ThemeSettings::default(),
         }
     }
 }
@@ -151,6 +186,10 @@ pub struct UpdateInfo {
     pub current_version: String,
     pub latest_version: String,
     pub release_url: String,
+    /// The release ships the Windows asset with a verifiable digest.
+    pub installable: bool,
+    pub asset_name: String,
+    pub asset_size: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

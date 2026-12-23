@@ -180,10 +180,6 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '6.0.x'
-
       # The Luau source download and Release build are reused until the pinned
       # commit changes.
       - name: Cache pinned Luau 0.750
@@ -276,6 +272,13 @@ jobs:
           $harness = Join-Path $buildDir 'Release\synapse_offline_tests.exe'
           if (-not (Test-Path -LiteralPath $harness -PathType Leaf)) { throw "Offline harness was not produced: $harness" }
 
+          # The cases are Rust-owned string constants; the harness reads them
+          # after they are materialized into the ignored build directory.
+          Push-Location rust
+          cargo run --locked -p synapse-x-test-support --bin materialize-cases
+          if ($LASTEXITCODE -ne 0) { throw 'Case materialization failed.' }
+          Pop-Location
+
           $utf8 = New-Object System.Text.UTF8Encoding($false)
           $emptyWrapper = Join-Path $workDir 'empty_wrapper.lua'
           [IO.File]::WriteAllText($emptyWrapper, "-- offline runner: no wrapper extracted`n", $utf8)
@@ -323,7 +326,7 @@ jobs:
               'volt_gaps'
           )
           foreach ($label in $recipes) {
-              Run-ResultCase $label (Join-Path $repo "tests\cases\$label.lua")
+              Run-ResultCase $label (Join-Path $repo ".build\generated-cases\$label.lua")
           }
 
           if ($failures.Count -ne 0) { throw ("Offline test failures: " + ($failures -join ', ')) }
@@ -412,7 +415,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $apiPath = '.build\generated-definitions\api.d.lua'
           $stubsPath = '.build\generated-definitions\roblox_stubs.d.lua'
-          $strictCasePath = 'tests\cases\strict_api.lua'
+          $strictCasePath = '.build\generated-cases\strict_api.lua'
           foreach ($path in @($apiPath, $stubsPath, $strictCasePath)) {
               if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing strict Luau check input: $path" }
           }
@@ -451,13 +454,12 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $project = 'tests\theme-merge\ThemeMergeTest.csproj'
           $editor = 'ui-tauri\public\editor\editor.html'
-          foreach ($path in @($project, $editor)) {
-              if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing theme merge test input: $path" }
-          }
-          dotnet run --project $project -c Release -v q -- $editor
+          if (-not (Test-Path -LiteralPath $editor -PathType Leaf)) { throw "Missing theme merge test input: $editor" }
+          Push-Location rust
+          cargo test --release --locked -p synapse-x-test-support theme_merge
           if ($LASTEXITCODE -ne 0) { throw "Theme merge test failed with exit code $LASTEXITCODE." }
+          Pop-Location
 
   # The UI: Svelte 5 frontend + Tauri 2 shell in ui-tauri. It is the only
   # shipped UI; there is no WinForms fallback.

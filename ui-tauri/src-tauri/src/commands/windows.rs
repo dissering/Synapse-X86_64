@@ -15,7 +15,6 @@ pub fn window_open(
         "options" => windows::WindowKind::Options,
         "scripthub" => windows::WindowKind::ScriptHub,
         "clientmanager" => windows::WindowKind::ClientManager,
-        "accountkey" => windows::WindowKind::AccountKey,
         other => return Err(format!("Unknown window: {other}")),
     };
     windows::open(&app, kind, &state.settings_snapshot())
