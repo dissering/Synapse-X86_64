@@ -98,7 +98,7 @@
 					<div class="status"><span>The update helper is waiting for Synapse X to close.</span></div>
 				{:else if phase === 'ready'}
 					<div class="headline">The update has been downloaded and verified.</div>
-					<div class="note">Synapse X will close now so the helper can replace it. It will restart automatically.</div>
+					<div class="note">Close Synapse X now so the helper can replace it. It will restart automatically.</div>
 				{:else if phase === 'error'}
 					<div class="headline">The update could not be installed.</div>
 					<div class="error-text">{update.error}</div>

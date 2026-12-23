@@ -128,3 +128,18 @@ Sections use the public categories Added, Fixed and Removed.
 - The vendored UniversalSynSaveInstance chunk is replaced by a native RBXLX serializer.
 - CLVM is mirrored in Rust (8 crates, 386/386 conformance) and RobloxBridge is a Rust crate.
 
+
+## v0.5.1
+
+### Changed
+- Repository is Lua-free and C#-free: test fixtures, theme test and Drawing source are Rust-owned.
+- Releases are published locally; the GitHub Actions workflow is retired.
+
+
+## v0.5.2
+
+### Fixed
+- Update checker no longer prompts for an already-installed release, and the update helper verifies both the executable and the executor DLL before restarting.
+- The release folder and published source are updated with the same build as the release archive.
+- Executor initialization reports a missing attachment cleanly instead of an OS file-not-found error.
+

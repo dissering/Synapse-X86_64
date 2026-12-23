@@ -58,8 +58,10 @@ pub fn identity_for_pid(pid: u32) -> Option<ProcessIdentity> {
 }
 
 fn working_set(handle: HANDLE) -> u64 {
-    let mut counters = PROCESS_MEMORY_COUNTERS::default();
-    counters.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
     unsafe { K32GetProcessMemoryInfo(handle, &mut counters, counters.cb) }.as_bool();
     counters.WorkingSetSize as u64
 }
@@ -70,8 +72,10 @@ fn exe_names() -> HashMap<u32, String> {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
             return names;
         };
-        let mut entry = PROCESSENTRY32W::default();
-        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
         if Process32FirstW(snapshot, &mut entry).is_ok() {
             loop {
                 let end = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());

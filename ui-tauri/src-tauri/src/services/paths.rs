@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 pub fn local_app_data() -> PathBuf {
     env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(|| env::temp_dir())
+        .unwrap_or_else(env::temp_dir)
 }
 
 pub fn root() -> PathBuf {

@@ -346,8 +346,25 @@ fn parse_marker(text: &str) -> Option<(String, String)> {
     }
 }
 
-fn installed_marker() -> Option<(String, String)> {
-    parse_marker(&std::fs::read_to_string(marker_path()).ok()?)
+/// True only when the helper recorded this exact executable as the installed
+/// build and the recorded tag is not older than the published tag. The
+/// executable's internal version string can lag behind what was installed.
+fn marker_shows_current(marker: Option<&str>, running_sha256: &str, release_tag: &str) -> bool {
+    match marker.and_then(parse_marker) {
+        Some((installed_exe, installed_tag)) => {
+            installed_exe.eq_ignore_ascii_case(running_sha256)
+                && !is_newer(&installed_tag, release_tag)
+        }
+        None => false,
+    }
+}
+
+fn installed_marker_current(running_sha256: Option<&str>, release_tag: &str) -> bool {
+    let Some(running_sha256) = running_sha256 else {
+        return false;
+    };
+    let marker = std::fs::read_to_string(marker_path()).ok();
+    marker_shows_current(marker.as_deref(), running_sha256, release_tag)
 }
 
 pub async fn check() -> UpdateInfo {
@@ -377,21 +394,11 @@ pub async fn check() -> UpdateInfo {
         return info;
     }
     // A stale version constant must not keep prompting after the release was
-    // installed: the running executable is authoritative when it matches.
+    // installed. The release asset digest is the ZIP, so it cannot be compared
+    // with the executable; the helper's exe+tag marker is the authority.
     let running = running_executable_sha256().await;
-    if let Some(expected) = release.asset.as_ref().and_then(|asset| asset.sha256.as_ref()) {
-        if running.as_deref() == Some(expected.as_str()) {
-            return info;
-        }
-    }
-    if let Some(running) = running.as_deref() {
-        if let Some((installed_exe, installed_tag)) = installed_marker() {
-            if installed_exe.eq_ignore_ascii_case(running)
-                && !is_newer(&installed_tag, &release.tag)
-            {
-                return info;
-            }
-        }
+    if installed_marker_current(running.as_deref(), &release.tag) {
+        return info;
     }
     info.available = true;
     info
@@ -514,8 +521,9 @@ async fn download_and_apply_inner(app: &AppHandle) -> Result<(), String> {
         "The latest release has no SHA-256 digest for the update, so it was refused."
             .to_string()
     })?;
-    if running_executable_sha256().await.as_deref() == Some(expected.as_str()) {
-        return Err("This executable is already the published release.".to_string());
+    let running = running_executable_sha256().await;
+    if installed_marker_current(running.as_deref(), &release.tag) {
+        return Err("This executable is already the installed release.".to_string());
     }
     let target = std::env::current_exe()
         .map_err(|error| format!("Could not locate the running executable: {error}"))?;
@@ -693,6 +701,19 @@ mod tests {
         assert_eq!(parse_marker("tag=v0.4.1"), None);
         assert_eq!(parse_marker("exe=abc"), None);
         assert_eq!(parse_marker(""), None);
+    }
+
+    #[test]
+    fn marker_requires_matching_exe_and_a_current_tag() {
+        let exe = "a".repeat(64);
+        let newer = "b".repeat(64);
+        let marker = format!("tag=v0.5.2\nexe={exe}\n");
+        assert!(marker_shows_current(Some(&marker), &exe, "v0.5.2"));
+        assert!(marker_shows_current(Some(&marker), &exe, "v0.5.1"));
+        assert!(!marker_shows_current(Some(&marker), &exe, "v0.5.3"));
+        assert!(!marker_shows_current(Some(&marker), &newer, "v0.5.2"));
+        assert!(!marker_shows_current(None, &exe, "v0.5.2"));
+        assert!(!marker_shows_current(Some("tag=v0.5.2"), &exe, "v0.5.2"));
     }
 
     #[test]

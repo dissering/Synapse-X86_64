@@ -39,10 +39,11 @@ if ($actual -ne $expected) {
 Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
 $newExe = Join-Path $extract 'Synapse X.exe'
 if (-not (Test-Path -LiteralPath $newExe)) {
-    $candidate = Get-ChildItem -LiteralPath $extract -Recurse -Filter '*.exe' | Select-Object -First 1
+    $candidate = Get-ChildItem -LiteralPath $extract -Recurse -Filter 'Synapse X.exe' | Select-Object -First 1
     if ($candidate) { $newExe = $candidate.FullName }
 }
-if (-not (Test-Path -LiteralPath $newExe)) {
+$newDll = Join-Path $extract 'synapse_x_executor.dll'
+if (-not (Test-Path -LiteralPath $newExe) -or -not (Test-Path -LiteralPath $newDll)) {
     Remove-WorkDir
     exit 1
 }
@@ -76,21 +77,19 @@ if ($MarkerPath) {
     Set-Content -LiteralPath $MarkerPath -Value @("tag=$ReleaseTag", "exe=$newHash") -Encoding Ascii
 }
 
-$newDll = Join-Path $extract 'synapse_x_executor.dll'
 $targetDll = Join-Path $targetDir 'synapse_x_executor.dll'
-if (Test-Path -LiteralPath $newDll) {
-    for ($attempt = 0; $attempt -lt 30; $attempt++) {
-        Copy-Item -LiteralPath $newDll -Destination $targetDll -Force
-        if (Test-Path -LiteralPath $targetDll) {
-            $dllHash = (Get-FileHash -LiteralPath $newDll -Algorithm SHA256).Hash
-            $targetHash = (Get-FileHash -LiteralPath $targetDll -Algorithm SHA256).Hash
-            if ($targetHash -eq $dllHash) { break }
-        }
-        Start-Sleep -Milliseconds 500
+$dllHash = (Get-FileHash -LiteralPath $newDll -Algorithm SHA256).Hash.ToLowerInvariant()
+$dllReplaced = $false
+for ($attempt = 0; $attempt -lt 30 -and -not $dllReplaced; $attempt++) {
+    Copy-Item -LiteralPath $newDll -Destination $targetDll -Force
+    if (Test-Path -LiteralPath $targetDll) {
+        $targetHash = (Get-FileHash -LiteralPath $targetDll -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($targetHash -eq $dllHash) { $dllReplaced = $true }
     }
+    if (-not $dllReplaced) { Start-Sleep -Milliseconds 500 }
 }
 
-Start-Process -FilePath $TargetPath
+Start-Process -FilePath $TargetPath -WorkingDirectory $targetDir
 Start-Sleep -Seconds 2
 Remove-WorkDir
-exit 0
+if ($dllReplaced) { exit 0 } else { exit 1 }

@@ -66,9 +66,19 @@ fn should_retry(message: &str) -> bool {
         || message.contains("pipe error")
 }
 
+/// Windows reports a missing client pipe as ERROR_FILE_NOT_FOUND. Tokio can
+/// surface that either as a classified open failure or as a raw io error from
+/// a read/write racing the executor's close; both mean "not attached".
+fn is_missing_pipe(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(2) || error.kind() == std::io::ErrorKind::NotFound
+}
+
 fn initialization_failure(error: &PipeOpenError) -> String {
     match error {
         PipeOpenError::NotAttached => pipe::NOT_ATTACHED_MESSAGE.to_string(),
+        PipeOpenError::Io(error) if is_missing_pipe(error) => {
+            pipe::NOT_ATTACHED_MESSAGE.to_string()
+        }
         PipeOpenError::Busy => "Executor initialization failed: the executor pipe is busy".to_string(),
         PipeOpenError::Io(error) => format!("Executor initialization failed: {error}"),
     }
@@ -77,8 +87,19 @@ fn initialization_failure(error: &PipeOpenError) -> String {
 fn execution_failure(error: &PipeOpenError) -> String {
     match error {
         PipeOpenError::NotAttached => pipe::NOT_ATTACHED_MESSAGE.to_string(),
+        PipeOpenError::Io(error) if is_missing_pipe(error) => {
+            pipe::NOT_ATTACHED_MESSAGE.to_string()
+        }
         PipeOpenError::Busy => "Executor pipe error: the executor pipe is busy".to_string(),
         PipeOpenError::Io(error) => format!("Executor pipe error: {error}"),
+    }
+}
+
+fn io_initialization_failure(error: &std::io::Error) -> String {
+    if is_missing_pipe(error) {
+        pipe::NOT_ATTACHED_MESSAGE.to_string()
+    } else {
+        format!("Executor initialization failed: {error}")
     }
 }
 
@@ -266,11 +287,11 @@ pub async fn prepare(state: &AppState, pid: u32) -> BackendResult {
                 };
             }
         };
-        if let Err(error) = pipe.write_all(&[b'W'], 1500).await {
+        if let Err(error) = pipe.write_all(b"W", 1500).await {
             return BackendResult {
                 pid,
                 success: false,
-                message: format!("Executor initialization failed: {error}"),
+                message: io_initialization_failure(&error),
             };
         }
         let mut status = [0u8; 1];
@@ -278,7 +299,7 @@ pub async fn prepare(state: &AppState, pid: u32) -> BackendResult {
             return BackendResult {
                 pid,
                 success: false,
-                message: format!("Executor initialization failed: {error}"),
+                message: io_initialization_failure(&error),
             };
         }
         if status[0] != b'0' && status[0] != b'1' {
@@ -295,7 +316,7 @@ pub async fn prepare(state: &AppState, pid: u32) -> BackendResult {
                 return BackendResult {
                     pid,
                     success: false,
-                    message: format!("Executor initialization failed: {error}"),
+                    message: io_initialization_failure(&error),
                 };
             }
         };
@@ -746,5 +767,8 @@ mod tests {
         let other = PipeOpenError::Io(std::io::Error::from_raw_os_error(5));
         assert!(initialization_failure(&other).contains("Executor initialization failed"));
         assert!(execution_failure(&other).contains("Executor pipe error"));
+        let missing = PipeOpenError::Io(std::io::Error::from_raw_os_error(2));
+        assert_eq!(initialization_failure(&missing), pipe::NOT_ATTACHED_MESSAGE);
+        assert_eq!(execution_failure(&missing), pipe::NOT_ATTACHED_MESSAGE);
     }
 }

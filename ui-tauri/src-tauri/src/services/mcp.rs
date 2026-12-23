@@ -386,7 +386,7 @@ fn list_script_entries() -> Result<Vec<(String, u64)>, String> {
             found.push((name, entry.metadata().map(|metadata| metadata.len()).unwrap_or(0)));
         }
     }
-    found.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    found.sort_by_key(|a| a.0.to_lowercase());
     Ok(found)
 }
 
