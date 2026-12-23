@@ -35,7 +35,7 @@ The `syn` V3 namespace mirrors several of these (`syn.write_clipboard`,
 | Function | Signature | Description | Status |
 | --- | --- | --- | --- |
 | `setclipboard` | `setclipboard(text: any): ()` | Writes the Windows clipboard. Aliases: `toclipboard`, `set_clipboard`, `to_clipboard`. | existing |
-| `setrbxclipboard` | `setrbxclipboard(value: any): ()` | Alias of `setclipboard` (Volt documents a separate Studio clipboard). | partial |
+| `setrbxclipboard` | `setrbxclipboard(value: any): ()` | Alias of `setclipboard`; there is no separate Studio clipboard here. | partial |
 | `getclipboard` | `getclipboard(): string` | Reads the Windows clipboard. Alias: `get_clipboard`. | existing |
 | `messagebox` | `messagebox(text: any, title?: string, flags?: number): number` | Native message box; yields and returns the chosen button. | existing |
 
@@ -68,9 +68,9 @@ print(getclipboard()) -- hello from Synapse X
 
 ## Notes
 
-**partial** entries: `setrbxclipboard` is an alias of `setclipboard` here (Volt
-documents a separate Studio clipboard), and `saveinstance` / `saveplace` take a
-path string only, where Volt documents an instance/options form.
+**partial** entries: `setrbxclipboard` is an alias of `setclipboard` here, with
+no separate Studio clipboard, and `saveinstance` / `saveplace` take a path
+string only rather than an instance/options form.
 
 `request` is documented with the WebSocket functions under [HTTP and WebSocket](../http-websocket/index.md).
 

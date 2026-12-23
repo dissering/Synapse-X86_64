@@ -16,12 +16,12 @@ server.
 
 The API reference is the ground truth for the executor surface: it is built
 from `rust/env/api.d.lua`, `rust/env/init.lua` and the native namespaces. Aliases
-are listed with their function, and entries that differ from the documented
-Volt/sUNC contract are marked **partial** instead of being rounded up.
+are listed with their function, and entries that differ from the sUNC contract
+are marked **partial** instead of being rounded up.
 
 ## Conventions
 
 - Code fences are Luau unless the fence says otherwise.
 - `%LOCALAPPDATA%\Synapse X` is the per-user data folder referred to throughout.
-- Volt is the other executor whose docs are used as a naming reference; when a
-  page says "Volt documents", it is marking a difference, not claiming a feature.
+- A **partial** marker means the function is registered but its contract differs
+  from the sUNC one; the description states the difference.

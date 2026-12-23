@@ -16,7 +16,7 @@ Every `rconsole*` function has a `console*` alias; the table lists them per row.
 | `rconsoledestroy` | `rconsoledestroy(): ()` | Destroys the console window. Alias: `consoledestroy`. | existing |
 | `rconsoleshow` | `rconsoleshow(): ()` | Shows the console. | existing |
 | `rconsolehide` | `rconsolehide(): ()` | Hides the console. | existing |
-| `rconsolehidden` | `rconsolehidden(): ()` | Hides the console; Volt documents a boolean query. | partial |
+| `rconsolehidden` | `rconsolehidden(): ()` | Hides the console; returns nothing rather than a visibility boolean. | partial |
 | `rconsoletoggle` | `rconsoletoggle(): ()` | Toggles visibility. | existing |
 | `rconsoletop` | `rconsoletop(top?: boolean): ()` | Keeps the console always-on-top. | existing |
 

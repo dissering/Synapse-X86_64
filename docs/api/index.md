@@ -12,14 +12,11 @@ Signatures use Luau type notation. `?` marks an optional argument or a value
 that can be `nil`. Methods are written `object:Method(...)`. Aliases are listed in
 the description instead of as separate rows.
 
-The status column follows the comparison in `.build/tmp/volt-gap.md`:
+The status column is:
 
 - **existing** - registered under the documented name with an equivalent contract.
 - **partial** - registered, but a documented name, argument, return or error
   behaviour differs; the description says how.
-
-Volt categories with no implementation here are still present as pages, marked
-as unavailable: [oth](oth/index.md) and [Net](net/index.md).
 
 ### Scripting
 
@@ -32,7 +29,6 @@ as unavailable: [oth](oth/index.md) and [Net](net/index.md).
 | [Bit](bit/index.md) | The 32-bit bitwise library. |
 | [Scripts](scripts/index.md) | Script discovery, bytecode, environments and compilation. |
 | [LuaStateProxy](luastateproxy/index.md) | Handles over Lua states and cross-state events. |
-| [oth](oth/index.md) | Volt's C-function hook layer: not available here. |
 
 ### Instances & Events
 
@@ -65,4 +61,3 @@ as unavailable: [oth](oth/index.md) and [Net](net/index.md).
 | --- | --- |
 | [Drawing](drawing/index.md) | Retained drawing objects and immediate-mode paint. |
 | [HTTP and WebSocket](http-websocket/index.md) | Requests and client sockets. |
-| [Net](net/index.md) | Volt's packet namespace: not available here. |

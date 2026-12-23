@@ -49,9 +49,9 @@ print(getcommchannel(id) ~= nil) -- true
 
 ## Notes
 
-Volt also documents actor state events (`on_actor_added`,
-`on_actor_state_created`); this build does not provide them. `getdeletedactors`
-returns Actors destroyed since the previous call.
+Actor state events (`on_actor_added`, `on_actor_state_created`) are not
+implemented by this executor. `getdeletedactors` returns Actors destroyed since
+the previous call.
 
 ## See also
 

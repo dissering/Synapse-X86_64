@@ -70,7 +70,7 @@ print(event:Wait ~= nil) -- Wait exists too
 
 ## Notes
 
-`Signal` is our own event object and the equivalent of Volt's `VoltSignal`.
+`Signal` is our own event object; proxies expose it as their `Event`.
 
 ## See also
 

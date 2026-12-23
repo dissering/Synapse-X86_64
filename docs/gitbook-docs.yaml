@@ -85,12 +85,6 @@ site:
           content:
             directory: ./api/luastateproxy
         - type: space
-          key: space-oth
-          title: Oth
-          path: api/oth
-          content:
-            directory: ./api/oth
-        - type: space
           key: space-instances
           title: Instances
           path: api/instances
@@ -192,12 +186,6 @@ site:
           path: api/http-websocket
           content:
             directory: ./api/http-websocket
-        - type: space
-          key: space-net
-          title: Net
-          path: api/net
-          content:
-            directory: ./api/net
 
     - type: section
       key: section-mcp

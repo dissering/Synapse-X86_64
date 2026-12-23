@@ -38,7 +38,7 @@ example `0x41` for A).
 | Function | Signature | Description | Status |
 | --- | --- | --- | --- |
 | `isrbxactive` | `isrbxactive(): boolean` | True when the game window is focused. Alias: `isgameactive`. | existing |
-| `iswindowactive` | `iswindowactive(): boolean` | Native alias of the same window-focus check; volt-gap marks the alias coverage partial. | partial |
+| `iswindowactive` | `iswindowactive(): boolean` | Native alias of the same window-focus check. | existing |
 
 **partial** marks a function that is registered but whose contract differs from the documented one; the difference is stated in its description.
 
@@ -59,5 +59,4 @@ print(isrbxactive())
 ## Notes
 
 `iswindowactive` is a native alias of the same window-focus check as
-`isrbxactive`; **partial** means the alias coverage differs from the documented
-surface.
+`isrbxactive`.

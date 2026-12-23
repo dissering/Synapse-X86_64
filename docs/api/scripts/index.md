@@ -70,10 +70,10 @@ print(run("not lua at all"))      -- nil, compile error text
 
 ## Notes
 
-**partial** entries: `getsenv` accepts a running LocalScript or Script only
-(Volt also documents ModuleScript), `decompile` takes a script instance only, and
-`loadfile` / `dofile` raise on a compile error where Volt documents a
-`nil, error` return (and `dofile` here also returns the file's values).
+**partial** entries: `getsenv` accepts a running LocalScript or Script only, not
+a ModuleScript; `decompile` takes a script instance only; and `loadfile` /
+`dofile` raise on a compile error instead of returning `nil, error` (and `dofile`
+here also returns the file's values).
 
 The built-in decompiler is the Synapse v2.7 Luau decompiler: `decompile` for a
 script instance, `decompile_bytecode` for raw bytecode with an optional script

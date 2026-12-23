@@ -67,8 +67,8 @@ label:Destroy()
 
 `Drawing.Fonts` is the font enum for text drawings. `isrenderobj` checks that a
 value is a live object, and `cleardrawcache` removes every drawing at once.
-`DrawFont.Register` and `font:GetTextBounds` from Volt's surface are not
-implemented here - only the numeric `DrawingImmediate.Fonts` enum exists.
+`DrawFont.Register` and `font:GetTextBounds` are not implemented by this
+executor - only the numeric `DrawingImmediate.Fonts` enum exists.
 
 ## See also
 

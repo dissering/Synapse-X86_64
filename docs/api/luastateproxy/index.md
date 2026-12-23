@@ -5,8 +5,8 @@ the Actors behind an actor state, and carries an `Event` for cross-state
 messages. `LuaStateProxy.new()` covers the current state; `getluastate`,
 `getgamestate` and `getactorstates` hand out proxies for other states.
 
-Our proxy `Event` is a plain `Signal`; Volt documents a `VoltSignal` there. The
-calls (`:Connect`, `:Once`, `:Wait`, `:Fire`) are the same.
+The proxy `Event` is a plain `Signal`, with the usual `:Connect`, `:Once`,
+`:Wait` and `:Fire` calls.
 
 ## Reference
 
