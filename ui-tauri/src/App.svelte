@@ -9,6 +9,11 @@
 	import InputBoxHost from './lib/components/dialogs/InputBoxHost.svelte';
 
 	function parseRoute(): string {
+		const injected = (window as unknown as { __synapseInitialRoute?: unknown })
+			.__synapseInitialRoute;
+		if (typeof injected === 'string' && injected) {
+			return injected.replace(/^\/+/, '').split('?')[0];
+		}
 		const hash = window.location.hash.replace(/^#\/?/, '');
 		return hash.split('?')[0];
 	}

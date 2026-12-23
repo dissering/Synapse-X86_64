@@ -71,7 +71,6 @@
 	async function apply() {
 		try {
 			await settings.update({ theme: { ...draft }, editorTheme: editorDraft });
-			await settings.save();
 			theme.preview = null;
 			close();
 		} catch (error) {

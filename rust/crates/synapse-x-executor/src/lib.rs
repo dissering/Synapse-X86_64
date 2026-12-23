@@ -578,6 +578,10 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
         // newcclosure continuation to exist first.
         native::os::register()?;
         native::metamethod_guard::register()?;
+        // Callback tracking reads the Instance metatable during init, so the
+        // raw metatable natives and their wrappers must exist before it runs.
+        native::metatable::register()?;
+        run_chunk(runtime_wrapper_bytecode("metamethod.WRAPPER")?, "synx_metamethod_wrappers")?;
         native::fflag::register()?;
         native::fflag::apply_performance_defaults();
         run_chunk(runtime_wrapper_bytecode("fflag.WRAPPER")?, "synx_fflag_wrappers")?;
@@ -639,13 +643,11 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
         if stage == 11 {
     native::closure::register()?;
     logging::trace::info("closure type functions installed");
-    native::metatable::register()?;
     native::namecall::register()?;
     native::identity::register()?;
     run_chunk(runtime_wrapper_bytecode("identity.WRAPPER")?, "synx_identity_wrappers")?;
     native::hook::register()?;
     native::hook_layers::register()?;
-    run_chunk(runtime_wrapper_bytecode("metamethod.WRAPPER")?, "synx_metamethod_wrappers")?;
     run_chunk(runtime_wrapper_bytecode("signal.WRAPPER")?, "synx_signal_wrappers")?;
         }
         if stage == 12 {

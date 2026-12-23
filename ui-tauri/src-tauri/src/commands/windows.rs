@@ -4,8 +4,10 @@ use crate::models::Settings;
 use crate::services::windows;
 
 /// Window commands that need application state rather than the JS window API.
+/// Async so WebView2 creation runs off the UI thread; a synchronous command
+/// deadlocks the webview builder and leaves a blank white window.
 #[tauri::command]
-pub fn window_open(
+pub async fn window_open(
     app: AppHandle,
     state: State<'_, crate::state::AppState>,
     kind: String,

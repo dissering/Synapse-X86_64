@@ -28,8 +28,26 @@
 		return () => unlisten?.();
 	});
 
-	function update(patch: Parameters<typeof settings.update>[0]) {
-		void settings.update(patch);
+	async function update(patch: Parameters<typeof settings.update>[0]) {
+		try {
+			await settings.update(patch);
+		} catch (error) {
+			await dialogs.showMessage(
+				error instanceof Error ? error.message : String(error),
+				'Settings',
+				'error'
+			);
+		}
+	}
+
+	function openWindow(kind: string) {
+		void system.openWindow(kind).catch((error) => {
+			void dialogs.showMessage(
+				error instanceof Error ? error.message : String(error),
+				'Synapse X',
+				'error'
+			);
+		});
 	}
 
 	async function chooseBackground() {
@@ -39,7 +57,6 @@
 			await settings.update({
 				theme: { ...normalizeTheme(settings.value.theme), backgroundPath: stored }
 			});
-			await settings.save();
 		} catch (error) {
 			await dialogs.showMessage(
 				error instanceof Error ? error.message : String(error),
@@ -51,11 +68,21 @@
 
 	async function reset() {
 		const yes = await dialogs.confirm(
-			'Are you sure you want to reset the settings? This will delete the settings.txt file and restart the program.',
+			'Are you sure you want to reset the settings? This will delete the settings.bin file and restart the program.',
 			'Confirm Reset',
 			'warning'
 		);
-		if (yes) await settingsService.reset();
+		if (yes) {
+			try {
+				await settingsService.reset();
+			} catch (error) {
+				await dialogs.showMessage(
+					error instanceof Error ? error.message : String(error),
+					'Reset Settings',
+					'error'
+				);
+			}
+		}
 	}
 </script>
 
@@ -78,49 +105,49 @@
 			<WinCheckBox
 				label="                                         Auto Inject"
 				checked={settings.value.autoInject}
-				onchange={(value) => update({ autoInject: value })}
+				onchange={(value) => void update({ autoInject: value })}
 			/>
 		</div>
 		<div class="row" style:top="42px">
 			<WinCheckBox
 				label="                                         Unlock FPS"
 				checked={settings.value.unlockFps}
-				onchange={(value) => update({ unlockFps: value })}
+				onchange={(value) => void update({ unlockFps: value })}
 			/>
 		</div>
 		<div class="row" style:top="72px">
 			<WinCheckBox
 				label="                          Clear Editor Prompt"
 				checked={settings.value.clearEditorPrompt}
-				onchange={(value) => update({ clearEditorPrompt: value })}
+				onchange={(value) => void update({ clearEditorPrompt: value })}
 			/>
 		</div>
 		<div class="row" style:top="102px">
 			<WinCheckBox
 				label="                           Tab Closing Prompt"
 				checked={settings.value.tabClosingPrompt}
-				onchange={(value) => update({ tabClosingPrompt: value })}
+				onchange={(value) => void update({ tabClosingPrompt: value })}
 			/>
 		</div>
 		<div class="row" style:top="132px">
 			<WinCheckBox
 				label="                                            Top Most"
 				checked={settings.value.topMost}
-				onchange={(value) => update({ topMost: value })}
+				onchange={(value) => void update({ topMost: value })}
 			/>
 		</div>
 		<div class="row" style:top="162px">
 			<WinCheckBox
 				label="                                         Show Console"
 				checked={settings.value.consoleEnabled}
-				onchange={(value) => update({ consoleEnabled: value })}
+				onchange={(value) => void update({ consoleEnabled: value })}
 			/>
 		</div>
 		<div class="row" style:top="192px">
 			<WinCheckBox
 				label="                                         Enable Synapse MCP"
 				checked={settings.value.mcpEnabled}
-				onchange={(value) => update({ mcpEnabled: value })}
+				onchange={(value) => void update({ mcpEnabled: value })}
 			/>
 		</div>
 		<div class="absolute" style:left="50px" style:top="220px">
@@ -128,7 +155,7 @@
 				label="Client Manager"
 				onclick={() => {
 					void backend.refreshClients();
-					void system.openWindow('clientmanager');
+					openWindow('clientmanager');
 				}}
 				width={205}
 				height={26}

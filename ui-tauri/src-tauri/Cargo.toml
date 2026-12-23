@@ -1,6 +1,6 @@
 [package]
 name = "synapse-x"
-version = "0.5.2"
+version = "0.5.3"
 description = "Synapse X desktop UI"
 authors = ["Synapse X"]
 edition = "2021"

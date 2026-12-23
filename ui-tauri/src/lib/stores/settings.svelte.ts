@@ -18,6 +18,7 @@ class SettingsStore {
 	async update(patch: Partial<Settings>) {
 		const next = { ...this.value, ...patch };
 		this.value = await settingsService.update(next);
+		await settingsService.save();
 	}
 
 	async save() {

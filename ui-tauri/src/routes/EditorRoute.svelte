@@ -205,8 +205,18 @@
 		if (!tab) return;
 		const content = tabText(tab.id);
 		if (!content.trim()) return;
-		await tabsService.save({ name: tab.name, content, fileName: tab.name });
-		await dialogs.showMessage('Tab content saved successfully!', 'Save Tab', 'info');
+		try {
+			await tabsService.save({ name: tab.name, content, fileName: tab.name });
+			await dialogs.showMessage('Tab content saved successfully!', 'Save Tab', 'info');
+		} catch (error) {
+			await dialogs.showMessage(message(error), 'Save Tab', 'error');
+		}
+	}
+
+	function openWindow(kind: string) {
+		void system.openWindow(kind).catch((error) => {
+			void dialogs.showMessage(message(error), 'Synapse X', 'error');
+		});
 	}
 
 	function tabMenu(event: MouseEvent, tabId: number) {
@@ -597,10 +607,10 @@
 		<FlatButton label="Open File" onclick={openFileClicked} width={100} height={35} />
 		<FlatButton label="Execute File" onclick={executeFileClicked} width={100} height={35} />
 		<FlatButton label="Save File" onclick={saveFileClicked} width={100} height={35} />
-		<FlatButton label="Options" onclick={() => system.openWindow('options')} width={100} height={35} />
+		<FlatButton label="Options" onclick={() => openWindow('options')} width={100} height={35} />
 		<div class="spacer"></div>
 		<FlatButton label={clients.hasClients ? 'Attached' : 'Attach'} onclick={attachClicked} width={95} height={35} />
-		<FlatButton label="Script Hub" onclick={() => system.openWindow('scripthub')} width={95} height={35} />
+		<FlatButton label="Script Hub" onclick={() => openWindow('scripthub')} width={95} height={35} />
 	</div>
 	<ResizeBorder width={10} />
 	{#if menu}

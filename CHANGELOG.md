@@ -143,3 +143,11 @@ Sections use the public categories Added, Fixed and Removed.
 - The release folder and published source are updated with the same build as the release archive.
 - Executor initialization reports a missing attachment cleanly instead of an OS file-not-found error.
 
+
+## v0.5.3
+
+### Fixed
+- Secondary windows (Options, Script Hub, Console, Client Manager) open on their route and no longer appear as blank white windows.
+- Options changes are saved immediately, the version title reads the running executable version, and failed window or setting actions show an error instead of failing silently.
+- The executor installs metatable natives before callback tracking, so the environment prelude completes and scripts can execute.
+

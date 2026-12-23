@@ -1,5 +1,6 @@
 import { settings } from './settings.svelte';
 import { settingsService } from '../services/settings';
+import { system } from '../services/backend';
 import { DEFAULT_THEME_SETTINGS, type ThemeSettings } from '../../types/settings';
 
 type ThemeNode = Record<string, unknown>;
@@ -158,11 +159,18 @@ export function shadeHex(value: string, amount: number): string {
 class ThemeStore {
 	data = $state<ThemeNode>({});
 	loaded = $state(false);
+	/** Running executable version, read from the backend at load. */
+	version = $state('');
 	/** Draft from the theme picker; null when the saved theme is in charge. */
 	preview = $state<ThemeSettings | null>(null);
 
 	async load() {
-		this.data = await settingsService.theme();
+		const [data, version] = await Promise.all([
+			settingsService.theme(),
+			system.appVersion().catch(() => '')
+		]);
+		this.data = data;
+		if (version) this.version = version;
 		this.loaded = true;
 	}
 
@@ -309,7 +317,7 @@ class ThemeStore {
 
 	/** FinishedExpTop in Form1.cs. */
 	get appTitle(): string {
-		return this.showVersion ? `${this.exploitName} - v0.3.4` : this.exploitName;
+		return this.showVersion ? `${this.exploitName} - ${this.version}` : this.exploitName;
 	}
 }
 

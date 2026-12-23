@@ -33,8 +33,13 @@ pub fn run() {
             let settings = state.settings_snapshot();
             services::windows::apply_top_most(&handle, &settings);
             // A persisted "Show Console" is applied at startup, as ApplyConsoleEnabled
-            // does in the WinForms SynapseX_Load.
-            services::windows::show_console(&handle, &settings);
+            // does in the WinForms SynapseX_Load. Defer window creation to the
+            // async runtime so WebView2 never builds on the setup thread.
+            let console_handle = handle.clone();
+            let console_settings = settings.clone();
+            tauri::async_runtime::spawn(async move {
+                services::windows::show_console(&console_handle, &console_settings);
+            });
             services::windows::apply_square_corners(&handle);
             services::monitor::spawn(handle.clone());
             Ok(())

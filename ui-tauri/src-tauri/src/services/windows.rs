@@ -100,15 +100,10 @@ pub fn open(app: &AppHandle, kind: WindowKind, settings: &Settings) -> Result<()
     }
     let (width, height, min_width, min_height, resizable, maximizable) = kind.geometry();
     let route = kind.route();
-    // The route lives in the fragment so every window loads the same entry
-    // document; in release Tauri resolves it against the embedded frontendDist,
-    // never a dev server.
-    let url = if route.is_empty() {
-        "index.html".to_string()
-    } else {
-        format!("index.html#/{route}")
-    };
-    let builder = WebviewWindowBuilder::new(app, kind.label(), WebviewUrl::App(url.into()))
+    // Every window loads the same entry document; extra windows receive their
+    // route through an init script before the module boots, which avoids
+    // fragment handling differences on the custom asset protocol.
+    let mut builder = WebviewWindowBuilder::new(app, kind.label(), WebviewUrl::App("index.html".into()))
         .title("Synapse X")
         .inner_size(width, height)
         .min_inner_size(min_width, min_height)
@@ -121,6 +116,12 @@ pub fn open(app: &AppHandle, kind: WindowKind, settings: &Settings) -> Result<()
         .focused(kind != WindowKind::Console)
         .always_on_top(settings.top_most)
         .visible(true);
+    if !route.is_empty() {
+        let encoded = serde_json::to_string(route).map_err(|error| error.to_string())?;
+        builder = builder.initialization_script(format!(
+            "window.__synapseInitialRoute = {encoded};"
+        ));
+    }
     let window = builder.build().map_err(|error| error.to_string())?;
     square_corners(&window);
     Ok(())

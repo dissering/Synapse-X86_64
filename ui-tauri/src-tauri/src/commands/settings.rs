@@ -20,7 +20,11 @@ pub fn settings_get(state: State<'_, AppState>) -> Settings {
 }
 
 #[tauri::command]
-pub fn settings_update(app: AppHandle, state: State<'_, AppState>, mut settings: Settings) -> Settings {
+pub async fn settings_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut settings: Settings,
+) -> Result<Settings, String> {
     let previous = {
         let mut current = state.settings.lock().unwrap_or_else(|e| e.into_inner());
         let previous = current.clone();
@@ -44,7 +48,7 @@ pub fn settings_update(app: AppHandle, state: State<'_, AppState>, mut settings:
     let view = redacted(&settings);
     use tauri::Emitter;
     let _ = app.emit("settings-changed", &view);
-    view
+    Ok(view)
 }
 
 #[tauri::command]
