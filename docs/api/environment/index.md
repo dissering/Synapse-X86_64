@@ -1,3 +1,7 @@
+---
+title: "Environment"
+---
+
 # Environment
 
 The environments this executor can see: its own globals (`getgenv`), the game's

@@ -1,3 +1,7 @@
+---
+title: "MessageBox"
+---
+
 # MessageBox
 
 The `MessageBox` object for styled dialogs, and the native `messagebox`

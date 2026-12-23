@@ -1,3 +1,7 @@
+---
+title: "Instances"
+---
+
 # Instances
 
 Instance helpers that go around the normal API: a protected UI container, the

@@ -1,3 +1,7 @@
+---
+title: "Filesystem"
+---
+
 # Filesystem
 
 File and folder operations in the Synapse X workspace, plus native file dialogs

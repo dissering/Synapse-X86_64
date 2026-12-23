@@ -1,3 +1,7 @@
+---
+title: "Synapse MCP"
+---
+
 # Synapse MCP
 
 Synapse MCP is a [Model Context Protocol](https://modelcontextprotocol.io) server built into `Synapse X.exe`. It runs over stdio and gives an MCP client (Claude Desktop, VS Code, Cursor or any other MCP host) tools that drive the Synapse X executor in a live Elixir game client.

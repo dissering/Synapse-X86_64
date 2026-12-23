@@ -1,3 +1,7 @@
+---
+title: "Cache"
+---
+
 # Cache
 
 The reference cache behind `cloneref`. Three operations: ask whether an instance

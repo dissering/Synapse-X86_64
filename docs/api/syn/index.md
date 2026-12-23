@@ -1,3 +1,7 @@
+---
+title: "Syn"
+---
+
 # Syn
 
 The V3 compatibility namespace: the old `syn.*` entry points mapped onto the

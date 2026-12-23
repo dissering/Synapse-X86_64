@@ -1,3 +1,7 @@
+---
+title: "HTTP and WebSocket"
+---
+
 # HTTP and WebSocket
 
 Outbound network access: HTTP(S) requests through WinHTTP and client

@@ -1,0 +1,243 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "theme": "mint",
+  "name": "Synapse X Documentation",
+  "logo": "/assets/synapse-icon.png",
+  "favicon": "/assets/synapse-icon.png",
+  "appearance": {
+    "default": "dark"
+  },
+  "colors": {
+    "primary": "#4a7fb5",
+    "light": "#7fa8d4",
+    "dark": "#3d3d3d"
+  },
+  "background": {
+    "color": {
+      "light": "#333333",
+      "dark": "#1e1e1e"
+    }
+  },
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Introduction",
+        "groups": [
+          {
+            "group": "Overview",
+            "pages": [
+              "README"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Getting Started",
+        "groups": [
+          {
+            "group": "Using Synapse X",
+            "pages": [
+              "getting-started/index",
+              "getting-started/console",
+              "getting-started/settings",
+              "getting-started/the-editor",
+              "getting-started/troubleshooting",
+              "getting-started/windows"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Overview",
+            "pages": [
+              "api/index"
+            ]
+          },
+          {
+            "group": "Closures",
+            "pages": [
+              "api/closures/index",
+              "api/closures/hooking"
+            ]
+          },
+          {
+            "group": "Debug",
+            "pages": [
+              "api/debug/index",
+              "api/debug/protos"
+            ]
+          },
+          {
+            "group": "Metatable",
+            "pages": [
+              "api/metatable/index"
+            ]
+          },
+          {
+            "group": "Environment",
+            "pages": [
+              "api/environment/index",
+              "api/environment/threads"
+            ]
+          },
+          {
+            "group": "Bit",
+            "pages": [
+              "api/bit/index"
+            ]
+          },
+          {
+            "group": "Scripts",
+            "pages": [
+              "api/scripts/index"
+            ]
+          },
+          {
+            "group": "LuaStateProxy",
+            "pages": [
+              "api/luastateproxy/index"
+            ]
+          },
+          {
+            "group": "Instances",
+            "pages": [
+              "api/instances/index"
+            ]
+          },
+          {
+            "group": "Cache",
+            "pages": [
+              "api/cache/index"
+            ]
+          },
+          {
+            "group": "Signals",
+            "pages": [
+              "api/signals/index",
+              "api/signals/connections"
+            ]
+          },
+          {
+            "group": "Actors",
+            "pages": [
+              "api/actors/index",
+              "api/actors/communication"
+            ]
+          },
+          {
+            "group": "Filesystem",
+            "pages": [
+              "api/filesystem/index",
+              "api/filesystem/dialogs"
+            ]
+          },
+          {
+            "group": "Input",
+            "pages": [
+              "api/input/index"
+            ]
+          },
+          {
+            "group": "Console",
+            "pages": [
+              "api/console/index"
+            ]
+          },
+          {
+            "group": "Crypt",
+            "pages": [
+              "api/crypt/index"
+            ]
+          },
+          {
+            "group": "Encoding",
+            "pages": [
+              "api/encoding/index"
+            ]
+          },
+          {
+            "group": "Miscellaneous",
+            "pages": [
+              "api/miscellaneous/index"
+            ]
+          },
+          {
+            "group": "Memory",
+            "pages": [
+              "api/memory/index"
+            ]
+          },
+          {
+            "group": "Syn",
+            "pages": [
+              "api/syn/index",
+              "api/syn/crypt"
+            ]
+          },
+          {
+            "group": "Syn (extra)",
+            "pages": [
+              "api/syn-extra/index"
+            ]
+          },
+          {
+            "group": "Regex",
+            "pages": [
+              "api/regex/index"
+            ]
+          },
+          {
+            "group": "MessageBox",
+            "pages": [
+              "api/messagebox/index"
+            ]
+          },
+          {
+            "group": "Drawing",
+            "pages": [
+              "api/drawing/index",
+              "api/drawing/immediate"
+            ]
+          },
+          {
+            "group": "HTTP and WebSocket",
+            "pages": [
+              "api/http-websocket/index"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "MCP",
+        "groups": [
+          {
+            "group": "Synapse MCP",
+            "pages": [
+              "mcp/index"
+            ]
+          },
+          {
+            "group": "Synapse MCP Guidance",
+            "pages": [
+              "mcp/guidance/index"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Customization",
+        "groups": [
+          {
+            "group": "Themes",
+            "pages": [
+              "customization/themes/index"
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,3 +1,7 @@
+---
+title: "Synapse X Documentation"
+---
+
 # Synapse X Documentation
 
 The documentation for the Synapse X executor on Windows x86-64. It covers the

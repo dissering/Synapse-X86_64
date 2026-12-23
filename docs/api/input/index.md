@@ -1,3 +1,7 @@
+---
+title: "Input"
+---
+
 # Input
 
 Synthesizes keyboard and mouse input at the Windows level, and answers whether

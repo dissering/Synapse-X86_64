@@ -1,3 +1,7 @@
+---
+title: "Using Synapse X"
+---
+
 # Using Synapse X
 
 Everything the desktop app needs: install it, attach to a game client, and run

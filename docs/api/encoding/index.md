@@ -1,3 +1,7 @@
+---
+title: "Encoding"
+---
+
 # Encoding
 
 The codec functions as their own category view. They are the same

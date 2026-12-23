@@ -1,3 +1,7 @@
+---
+title: "Themes"
+---
+
 # Themes
 
 Synapse X has two independent looks:

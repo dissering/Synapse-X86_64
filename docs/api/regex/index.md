@@ -1,3 +1,7 @@
+---
+title: "Regex"
+---
+
 # Regex
 
 Compiled regular expressions as objects: `Regex.new(pattern)` compiles once and

@@ -1,3 +1,7 @@
+---
+title: "API Reference"
+---
+
 # API Reference
 
 The executor surface, grouped the way this site's sidebar is grouped. Every name

@@ -1,3 +1,7 @@
+---
+title: "Console"
+---
+
 # Console
 
 The executor's own console window, separate from Roblox's developer console. It

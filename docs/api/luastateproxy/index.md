@@ -1,3 +1,7 @@
+---
+title: "LuaStateProxy"
+---
+
 # LuaStateProxy
 
 Handles over Lua states. A proxy can run source in its state (`:Execute`), list

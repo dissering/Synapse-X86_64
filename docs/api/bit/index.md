@@ -1,3 +1,7 @@
+---
+title: "Bit"
+---
+
 # Bit
 
 The 32-bit bit library (the LuaJIT-style `bit` table): wrapping arithmetic,

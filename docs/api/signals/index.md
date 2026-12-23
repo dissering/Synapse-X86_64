@@ -1,3 +1,7 @@
+---
+title: "Signals"
+---
+
 # Signals
 
 Everything around `RBXScriptSignal`s: their connections, firing and replication,

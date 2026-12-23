@@ -1,3 +1,7 @@
+---
+title: "Memory"
+---
+
 # Memory
 
 The native `memory` namespace, also reachable as `mem`. Addresses passed in

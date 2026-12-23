@@ -1,3 +1,7 @@
+---
+title: "Syn (extra)"
+---
+
 # Syn (extra)
 
 Direct access to the executor's native functions by name. `synx.NATIVES` lists

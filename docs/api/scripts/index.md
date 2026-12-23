@@ -1,3 +1,7 @@
+---
+title: "Scripts"
+---
+
 # Scripts
 
 Discover the scripts the executor knows about, read their bytecode or hash, grab

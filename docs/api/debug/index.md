@@ -1,3 +1,7 @@
+---
+title: "Debug"
+---
+
 # Debug
 
 The standard `debug` library is extended in place, and the added functions are

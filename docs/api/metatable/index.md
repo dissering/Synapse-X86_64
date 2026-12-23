@@ -1,3 +1,7 @@
+---
+title: "Metatable"
+---
+
 # Metatable
 
 Raw metatable access that ignores `__metatable` locks, read-only control for

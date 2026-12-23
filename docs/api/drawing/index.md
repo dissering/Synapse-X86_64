@@ -1,3 +1,7 @@
+---
+title: "Drawing"
+---
+
 # Drawing
 
 Drawing objects are the retained-mode overlay API: create one with

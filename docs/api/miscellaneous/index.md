@@ -1,3 +1,7 @@
+---
+title: "Miscellaneous"
+---
+
 # Miscellaneous
 
 Process and build identity, frame rate, FastFlags, clipboard, the teleport

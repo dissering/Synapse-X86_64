@@ -1,3 +1,7 @@
+---
+title: "Closures"
+---
+
 # Closures
 
 The closure family answers "what is this function?" and changes the answer when

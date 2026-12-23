@@ -1,3 +1,7 @@
+---
+title: "Crypt"
+---
+
 # Crypt
 
 Hashing, HMAC, randomness and AES through the `crypt` table. The codec
