@@ -8,6 +8,8 @@ must belong to the game module or to an allocation this library made.
 The native `memory` namespace; `mem` is the same table. All addresses and sizes
 are numbers, and functions return `nil`/`false` instead of raising on bad input.
 
+### Reading and writing
+
 | Function | Signature | Description | Status |
 | --- | --- | --- | --- |
 | `memory.read` | `memory.read(address: number, kind: string): number?` | Reads a typed value (integer/float kinds by name). | existing |
@@ -16,12 +18,29 @@ are numbers, and functions return `nil`/`false` instead of raising on bad input.
 | `memory.writestring` | `memory.writestring(address: number, text: string): boolean` | Writes a string. | existing |
 | `memory.readbytes` | `memory.readbytes(address: number, length: number): string?` | Reads raw bytes. | existing |
 | `memory.writebytes` | `memory.writebytes(address: number, data: string): boolean` | Writes raw bytes. | existing |
+
+### Pointers
+
+| Function | Signature | Description | Status |
+| --- | --- | --- | --- |
 | `memory.deref` | `memory.deref(address: number): number?` | Follows one pointer. | existing |
 | `memory.resolve` | `memory.resolve(base: number, offsets: {number}): number?` | Follows a pointer chain. | existing |
+| `memory.patch_pointer` | `memory.patch_pointer(slot: number, replacement: function): number?` | Redirects a function pointer slot and returns a restore token. | existing |
+| `memory.restore_pointer` | `memory.restore_pointer(token: number): boolean` | Undoes a `patch_pointer` by token. | existing |
+
+### Scanning
+
+| Function | Signature | Description | Status |
+| --- | --- | --- | --- |
 | `memory.scan` | `memory.scan(pattern: string, start?: number, size?: number): {number}?` | Scans for a byte pattern (`??` wildcards). | existing |
 | `memory.scan_one` | `memory.scan_one(pattern: string, start?: number, size?: number): number?` | First match of a pattern. | existing |
 | `memory.scan_string` | `memory.scan_string(text: string, start?: number, size?: number): {number}?` | Scans for literal text. | existing |
 | `memory.scan_pointer` | `memory.scan_pointer(value: number, start?: number, size?: number): {number}?` | Scans for a pointer value. | existing |
+
+### Regions and allocation
+
+| Function | Signature | Description | Status |
+| --- | --- | --- | --- |
 | `memory.regions` | `memory.regions(): {{base: number, size: number, protect: string, state: string, type: string}}` | All module memory regions. | existing |
 | `memory.alloc` | `memory.alloc(size: number, protect?: string): number?` | Allocates executable-capable memory. | existing |
 | `memory.alloc_near` | `memory.alloc_near(near: number, size: number, protect?: string): number?` | Allocates near an address. | existing |
@@ -30,8 +49,6 @@ are numbers, and functions return `nil`/`false` instead of raising on bad input.
 | `memory.getprotect` | `memory.getprotect(address: number): string?` | Current protection of an address. | existing |
 | `memory.query` | `memory.query(address: number): {base: number, size: number, protect: string, state: string, type: string}?` | Region information for an address. | existing |
 | `memory.valid` | `memory.valid(address: number): boolean` | True when the address is readable. | existing |
-| `memory.patch_pointer` | `memory.patch_pointer(slot: number, replacement: function): number?` | Redirects a function pointer slot and returns a restore token. | existing |
-| `memory.restore_pointer` | `memory.restore_pointer(token: number): boolean` | Undoes a `patch_pointer` by token. | existing |
 
 ## The memory library
 

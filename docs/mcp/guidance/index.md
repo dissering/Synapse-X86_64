@@ -1,4 +1,4 @@
-# MCP guidance
+# Synapse MCP Guidance
 
 This is the guidance `get_guidance` returns to an MCP client.
 

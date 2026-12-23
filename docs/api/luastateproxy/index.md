@@ -10,6 +10,8 @@ calls (`:Connect`, `:Once`, `:Wait`, `:Fire`) are the same.
 
 ## Reference
 
+### Handles
+
 | Function | Signature | Description | Status |
 | --- | --- | --- | --- |
 | `LuaStateProxy.new` | `LuaStateProxy.new(): LuaStateProxy?` | A handle for the current Lua state. | existing |
@@ -18,6 +20,11 @@ calls (`:Connect`, `:Once`, `:Wait`, `:Fire`) are the same.
 | `LuaStateProxy.Id` | `proxy.Id: number` | Sequence id of the proxy. | existing |
 | `LuaStateProxy.IsActorState` | `proxy.IsActorState: boolean` | Whether the proxy wraps an Actor. | existing |
 | `LuaStateProxy.Event` | `proxy.Event: Signal` | Cross-state event (a plain `Signal`). | existing |
+
+### State accessors
+
+| Function | Signature | Description | Status |
+| --- | --- | --- | --- |
 | `getluastate` | `getluastate(target?: Instance): LuaStateProxy?` | State for an Actor target, or the current state. | existing |
 | `getgamestate` | `getgamestate(): LuaStateProxy` | Proxy for the game state. | existing |
 | `getactorstates` | `getactorstates(): {LuaStateProxy}` | One proxy per known Actor. | existing |

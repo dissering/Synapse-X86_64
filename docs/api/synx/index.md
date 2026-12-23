@@ -10,6 +10,8 @@ The namespace also mirrors the debug helpers (`getupvalue`, `getconstants`,
 
 ## Reference
 
+### Native lookup
+
 | Function | Signature | Description | Status |
 | --- | --- | --- | --- |
 | `synx.NATIVES` | `synx.NATIVES: {string}` | Names of the native functions this build can resolve. | existing |

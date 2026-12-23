@@ -8,6 +8,8 @@ context, and `runonactor` is how you get code into it.
 
 ## Reference
 
+### Discovery
+
 | Function | Signature | Description | Status |
 | --- | --- | --- | --- |
 | `getactors` | `getactors(): {Actor}` | Every Actor in the DataModel. | existing |
@@ -15,8 +17,18 @@ context, and `runonactor` is how you get code into it.
 | `getactorfromthread` | `getactorfromthread(thread: thread): Actor?` | The Actor that owns a thread. | existing |
 | `getactorthreads` | `getactorthreads(): {thread}` | Threads started by actor jobs. | existing |
 | `getdeletedactors` | `getdeletedactors(): {Actor}` | Actors destroyed since the last query. Alias: `get_deleted_actors`. | existing |
+
+### Execution
+
+| Function | Signature | Description | Status |
+| --- | --- | --- | --- |
 | `runonactor` | `runonactor(actor: Actor, source: string, ...: any): boolean` | Runs source on an Actor with serialized arguments. Aliases: `run_on_actor`. | existing |
 | `runonthread` | `runonthread(thread: thread, source: string, ...: any): ()` | Runs source on a yielded thread in this VM (up to 64 arguments). Alias: `run_on_thread`. | existing |
+
+### Communication
+
+| Function | Signature | Description | Status |
+| --- | --- | --- | --- |
 | `createcommchannel` | `createcommchannel(): (number, BindableEvent)` | Creates a cross-context communication channel. Aliases: `create_comm_channel`. | existing |
 | `getcommchannel` | `getcommchannel(id: number): BindableEvent?` | Looks up a channel by id. Aliases: `get_comm_channel`. | existing |
 

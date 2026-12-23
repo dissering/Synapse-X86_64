@@ -9,19 +9,31 @@ must survive GC there, along with references to connections and drawing objects.
 
 ## Reference
 
+### Environments
+
 | Function | Signature | Description | Status |
 | --- | --- | --- | --- |
 | `getgenv` | `getgenv(): {[string]: any}` | The executor's global environment. | existing |
 | `getrenv` | `getrenv(): {[string]: any}` | The game's global environment. | existing |
 | `getreg` | `getreg(): {[string]: any}` | The Lua registry. | existing |
 | `gettenv` | `gettenv(thread?: thread): {[string]: any}` | Environment of a thread, or of the running thread. | existing |
+
+### Garbage collection and threads
+
+| Function | Signature | Description | Status |
+| --- | --- | --- | --- |
 | `getgc` | `getgc(includeTables?: boolean): {any}` | Live GC objects; tables are included only when asked. | existing |
 | `filtergc` | `filtergc(kind: string, options: table, returnOne?: boolean): any` | Walks the GC filtering by type and fields (`table`, `function`, `thread`, `userdata`). | existing |
 | `getallthreads` | `getallthreads(): {thread}` | Every thread in the process. Alias: `get_all_threads`. | existing |
 | `isexecutorthread` | `isexecutorthread(thread?: thread): boolean` | True when the thread's environment is the executor's. | existing |
+| `isparallel` | `isparallel(): boolean` | True when running in a parallel (Actor) context. Aliases: `is_parallel`, `checkparallel`. | existing |
+
+### Identity
+
+| Function | Signature | Description | Status |
+| --- | --- | --- | --- |
 | `getthreadidentity` | `getthreadidentity(): number` | Current thread identity level. Aliases: `getidentity`, `getthreadcontext`. | existing |
 | `setthreadidentity` | `setthreadidentity(identity: number): boolean` | Sets the identity level (0-8, not 1); false for invalid values. Aliases: `setidentity`, `setthreadcontext`. | existing |
-| `isparallel` | `isparallel(): boolean` | True when running in a parallel (Actor) context. Aliases: `is_parallel`, `checkparallel`. | existing |
 
 ## Examples
 

@@ -12,6 +12,8 @@ listed in the table.
 
 ## Reference
 
+### Type checks and copies
+
 | Function | Signature | Description | Status |
 | --- | --- | --- | --- |
 | `checkcaller` | `checkcaller(): boolean` | True when the current thread was called by executor code rather than by the game. | existing |
@@ -22,6 +24,12 @@ listed in the table.
 | `newcclosure` | `newcclosure(f: function, name: string?): function` | Wraps a Luau function as a yieldable C closure with no exposed upvalues. | existing |
 | `newlclosure` | `newlclosure(f: function): function` | Wraps a function as a plain Luau closure. | existing |
 | `isnewcclosure` | `isnewcclosure(f: function): boolean` | True when the function is a `newcclosure` wrapper. Aliases: `is_new_cclosure`, `iscustomcclosure`. | existing |
+| `comparefunctions` | `comparefunctions(a: function, b: function): boolean` | Compares two functions for identity. Aliases: `compareclosures`, `comparefunction`. | existing |
+
+### Hooking
+
+| Function | Signature | Description | Status |
+| --- | --- | --- | --- |
 | `hookfunction` | `hookfunction(target: function, replacement: function): function` | Replaces a function's implementation and returns the original to call or restore. | existing |
 | `restorefunction` | `restorefunction(target: function): ()` | Removes a `hookfunction` hook; errors when the function is not hooked. | existing |
 | `isfunctionhooked` | `isfunctionhooked(target: function): boolean` | True when the function currently carries a hook. | existing |
@@ -29,7 +37,11 @@ listed in the table.
 | `hookproto` | `hookproto(proto: ProtoProxy, hook: function): ()` | Hooks a nested prototype handle from `debug.getproto`. | existing |
 | `isprotohooked` | `isprotohooked(proto: ProtoProxy): boolean` | True when that prototype is hooked. | existing |
 | `restoreproto` | `restoreproto(proto: ProtoProxy): ()` | Removes a prototype hook; errors when it is not hooked. | existing |
-| `comparefunctions` | `comparefunctions(a: function, b: function): boolean` | Compares two functions for identity. Aliases: `compareclosures`, `comparefunction`. | existing |
+
+### Bytecode and stack hiding
+
+| Function | Signature | Description | Status |
+| --- | --- | --- | --- |
 | `getfunctionhash` | `getfunctionhash(f: function): string` | SHA-384 hex hash of a Luau function's bytecode; rejects C closures. | existing |
 | `getfunctionbytecode` | `getfunctionbytecode(f: function): string` | Returns a Luau function's bytecode; rejects C closures. | existing |
 | `setstackhidden` | `setstackhidden(fnOrLevel: (function \| number), hidden: boolean): ()` | Hides a function or stack level from traces and `debug` output. Aliases: `sethiddenstack`, `set_stack_hidden`. | existing |

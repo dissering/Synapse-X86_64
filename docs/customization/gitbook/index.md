@@ -1,4 +1,4 @@
-# GitBook styling
+# GitBook Styling
 
 `docs/gitbook-docs.yaml` only covers site **structure** for GitBook Site Git
 Sync. The schema (`https://api.gitbook.com/gitbook-docs.yaml`) has fields for

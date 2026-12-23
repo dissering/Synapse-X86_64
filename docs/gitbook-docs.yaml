@@ -36,7 +36,7 @@ site:
       children:
         - type: space
           key: space-api-reference
-          title: API reference
+          title: API Reference
           path: api
           hidden: true
           default: true
@@ -92,7 +92,7 @@ site:
             directory: ./api/luastateproxy
         - type: space
           key: space-oth
-          title: oth
+          title: Oth
           path: api/oth
           content:
             directory: ./api/oth
@@ -225,7 +225,7 @@ site:
             directory: ./mcp
         - type: space
           key: space-synapse-mcp-guidance
-          title: Synapse MCP guidance
+          title: Synapse MCP Guidance
           path: mcp/guidance
           content:
             directory: ./mcp/guidance
@@ -244,7 +244,7 @@ site:
             directory: ./customization/themes
         - type: space
           key: space-gitbook-styling
-          title: GitBook styling
+          title: GitBook Styling
           path: customization/gitbook
           content:
             directory: ./customization/gitbook

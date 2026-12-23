@@ -7,6 +7,8 @@ object; `:OnChoice(callback)` registers the handler, `:Show()` displays it
 
 ## Reference
 
+### Message boxes
+
 | Function | Signature | Description | Status |
 | --- | --- | --- | --- |
 | `MessageBox.new` | `MessageBox.new(options?: {Title?: string, Text?: string, Icon?: string, Buttons?: table, Callback?: function, Yield?: boolean, Duration?: number}): MessageBox` | Creates a message box object. Also `MessageBox.New`. |

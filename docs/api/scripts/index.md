@@ -9,26 +9,38 @@ frame.
 
 ## Reference
 
+### Discovery
+
 | Function | Signature | Description | Status |
 | --- | --- | --- | --- |
 | `getscripts` | `getscripts(): {Instance}` | Every cached script instance. | existing |
 | `getrunningscripts` | `getrunningscripts(): {Instance}` | Scripts with a running thread. | existing |
 | `getloadedmodules` | `getloadedmodules(include_core?: boolean): {Instance}` | ModuleScripts with a loaded closure environment. | existing |
 | `getmodules` | `getmodules(include_core?: boolean): {Instance}` | Every ModuleScript in the DataModel (or only loaded ones when the backend says so). | existing |
+| `getscriptfromthread` | `getscriptfromthread(thread: thread): Instance?` | The script that owns a thread. | existing |
+| `getscriptthread` | `getscriptthread(script: Instance): thread?` | The first thread running a given script. | existing |
+| `getcallingscript` | `getcallingscript(): Instance?` | The script that owns the calling thread. | existing |
+
+### Inspection
+
+| Function | Signature | Description | Status |
+| --- | --- | --- | --- |
 | `getscriptbytecode` | `getscriptbytecode(script: Instance): string` | Compiles a script and returns its bytecode. Alias: `dumpstring`. | existing |
 | `getscripthash` | `getscripthash(script: Instance): string?` | SHA-384 of a script's source or bytecode. | existing |
 | `getscriptclosure` | `getscriptclosure(script: Instance): function` | The main closure of a script, with its environment applied. Alias: `getscriptfunction`. | existing |
 | `getsenv` | `getsenv(script: Instance): {[string]: any}?` | Environment of a running LocalScript or Script. | partial |
 | `getmenv` | `getmenv(module: ModuleScript): {[string]: any}` | Environment of a loaded ModuleScript; errors when it has none. | existing |
-| `getcallingscript` | `getcallingscript(): Instance?` | The script that owns the calling thread. | existing |
-| `getscriptfromthread` | `getscriptfromthread(thread: thread): Instance?` | The script that owns a thread. | existing |
-| `getscriptthread` | `getscriptthread(script: Instance): thread?` | The first thread running a given script. | existing |
+
+### Loading and compilation
+
+| Function | Signature | Description | Status |
+| --- | --- | --- | --- |
 | `loadstring` | `loadstring(source: string, chunkname?: string): (function?, string?)` | Compiles source in the executor environment; large sources compile while yielding. | existing |
 | `loadfile` | `loadfile(path: string): (function?, string?)` | Reads and compiles a file. | partial |
 | `dofile` | `dofile(path: string): ...any` | Compiles and runs a file, returning its values. Alias: `runfile`. | partial |
+| `require` | `require(module: Instance, ...): ...any` | The game's `require`, retried at identity 2 when RobloxScript restrictions block it. | existing |
 | `decompile` | `decompile(script: Instance): string` | Decompiles a script to Luau source. | partial |
 | `decompile_bytecode` | `decompile_bytecode(bytecode: string, script_name?: string, encode_key?: number): string` | Decompiles raw bytecode, optionally keyed. | existing |
-| `require` | `require(module: Instance, ...): ...any` | The game's `require`, retried at identity 2 when RobloxScript restrictions block it. | existing |
 
 **partial** marks a function that is registered but whose contract differs from the documented one; the difference is stated in its description.
 

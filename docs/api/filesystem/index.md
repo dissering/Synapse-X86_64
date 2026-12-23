@@ -11,6 +11,8 @@ doing the same work.
 
 ## Reference
 
+### Files and folders
+
 | Function | Signature | Description | Status |
 | --- | --- | --- | --- |
 | `readfile` | `readfile(path: string): string` | Reads a whole workspace file. | existing |
@@ -26,12 +28,27 @@ doing the same work.
 | `renamefile` | `renamefile(old: string, new: string): ()` | Renames within the same folder. | existing |
 | `movefile` | `movefile(old: string, new: string): ()` | Moves a file. | existing |
 | `copyfile` | `copyfile(old: string, new: string): ()` | Copies a file. | existing |
+
+### Custom assets
+
+| Function | Signature | Description | Status |
+| --- | --- | --- | --- |
 | `getcustomasset` | `getcustomasset(path: string): string` | Stages a workspace file and returns its `rbxasset://` content URL. Alias: `getsynasset`. | existing |
 | `writecustomasset` | `writecustomasset(path: string, data: string): string` | Writes a file then returns its content URL. Alias: `write_custom_asset`. | existing |
+
+### Async I/O
+
+| Function | Signature | Description | Status |
+| --- | --- | --- | --- |
 | `appendfileasync` | `appendfileasync(path: string, data: string): ()` | `appendfile` after a frame yield. | existing |
 | `readfileasync` | `readfileasync(path: string): string` | `readfile` after a frame yield. | existing |
 | `writefileasync` | `writefileasync(path: string, data: string): ()` | `writefile` after a frame yield. | existing |
 | `loadfileasync` | `loadfileasync(path: string): function` | `loadfile` after a frame yield. | existing |
+
+### Dialogs and watching
+
+| Function | Signature | Description | Status |
+| --- | --- | --- | --- |
 | `openfiledialog` | `openfiledialog(options?: table): string?` | Native open-file dialog; returns a path or `MadiumFileDialogItem` when options are given. Alias: `open_file_dialog`. | existing |
 | `openfilesdialog` | `openfilesdialog(options?: table): {string}` | Multi-select open dialog. Alias: `open_files_dialog`. | existing |
 | `openfolderdialog` | `openfolderdialog(options?: table): string?` | Folder picker. Alias: `open_folder_dialog`. | existing |

@@ -4,6 +4,8 @@ Volt documents a `net` namespace for low-level packet access, plus a RakNet
 page for inspecting, blocking and sending game packets. **Synapse X does not
 provide either in this build.**
 
+## Reference
+
 | Name (Volt surface) | Synapse X |
 | --- | --- |
 | `net.is_available` | not available |

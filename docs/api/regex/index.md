@@ -9,6 +9,8 @@ is no match; `Regex:Replace` replaces every match.
 
 ## Reference
 
+### Regular expressions
+
 | Function | Signature | Description | Status |
 | --- | --- | --- | --- |
 | `Regex.new` | `Regex.new(pattern: string): Regex` | Compiles a pattern; invalid patterns raise. |

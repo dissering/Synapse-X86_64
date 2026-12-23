@@ -10,15 +10,27 @@ the end of the reference.
 
 ## Reference
 
+### Drawing objects
+
 | Function | Signature | Description | Status |
 | --- | --- | --- | --- |
 | `Drawing.new` | `Drawing.new(kind: string): DrawingObject` | Creates a drawing object (`Square`, `Rectangle`, `Line`, `Circle`, `Text`, `Image`, `Triangle`, `Quad`). | existing |
 | `Drawing.Fonts` | `Drawing.Fonts: {UI: 0, System: 1, Plex: 2, Monospace: 3}` | Font ids for text drawings. | existing |
 | `DrawingObject:Destroy` | `object:Destroy(): ()` | Removes the drawing. Alias: `Remove`. | existing |
+
+### Render objects
+
+| Function | Signature | Description | Status |
+| --- | --- | --- | --- |
 | `isrenderobj` | `isrenderobj(object: any): boolean` | True when the value is a live drawing object. Aliases: `isrenderobject`, `is_render_obj`. | existing |
 | `getrenderproperty` | `getrenderproperty(object: DrawingObject, property: string): any` | Reads a drawing property. Alias: `get_render_property`. | existing |
 | `setrenderproperty` | `setrenderproperty(object: DrawingObject, property: string, value: any): ()` | Writes a drawing property. Alias: `set_render_property`. | existing |
 | `cleardrawcache` | `cleardrawcache(): ()` | Removes every drawing. Alias: `clear_draw_cache`. | existing |
+
+### Immediate mode
+
+| Function | Signature | Description | Status |
+| --- | --- | --- | --- |
 | `DrawingImmediate.GetPaint` | `DrawingImmediate.GetPaint(zIndex?: number): PaintHandle` | A paint handle whose `:Connect(callback)` runs each render frame; `:Disconnect(id)` and `:Clear()` manage connections. | existing |
 | `DrawingImmediate` primitives | `Line(from, to, color?, thickness?)`, `Circle(position, radius, color?, thickness?, segments?)`, `FilledCircle(position, radius, color?, segments?)`, `Triangle(a, b, c, color?, filled?, thickness?)`, `FilledTriangle(a, b, c, color?)`, `Rectangle(position, size, color?, filled?, thickness?, rounding?)`, `FilledRectangle(position, size, color?, rounding?)`, `Quad(a, b, c, d, color?, filled?, thickness?)`, `FilledQuad(a, b, c, d, color?)`, `Text(position, text, color?, size?)`, `OutlinedText(position, text, color?, outlineColor?, size?)` | Immediate-mode frame primitives; callable only inside a paint callback. | existing |
 | `DrawingImmediate.Fonts` | `DrawingImmediate.Fonts: {Default: 0, SansSerif: 1, Monospace: 2, UI: 3, Code: 4}` | Font ids for immediate text. | existing |

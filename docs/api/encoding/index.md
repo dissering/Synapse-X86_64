@@ -7,6 +7,8 @@ crypt tables.
 
 ## Reference
 
+### Codec view
+
 | Function | Signature | Description | Status |
 | --- | --- | --- | --- |
 | `base64encode` | `base64encode(data: string): string` | Base64 encode. Also `crypt.base64encode`, `crypt.base64.encode`, `base64.encode`, `base64_encode`. | existing |

@@ -8,6 +8,8 @@ The same operations are mirrored on the V3 namespace as `syn.is_cached`,
 
 ## Reference
 
+### Reference cache
+
 | Function | Signature | Description | Status |
 | --- | --- | --- | --- |
 | `cache.iscached` | `cache.iscached(instance: Instance): boolean` | True when the instance is in the reference cache. | existing |

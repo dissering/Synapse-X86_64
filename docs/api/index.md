@@ -1,4 +1,4 @@
-# API reference
+# API Reference
 
 The executor surface, grouped the way this site's sidebar is grouped. Every name
 here is registered by this build: the declarations in `rust/env/api.d.lua`, the

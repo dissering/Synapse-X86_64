@@ -1,8 +1,10 @@
-# oth
+# Oth
 
 Volt groups a secure thread-based hook layer for C functions under `oth`.
 **Synapse X does not provide it in this build**: there is no `oth` table, and
 none of the names below are registered.
+
+## Reference
 
 | Name (Volt surface) | Synapse X |
 | --- | --- |

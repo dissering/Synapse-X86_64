@@ -1,4 +1,4 @@
-# Synapse X documentation
+# Synapse X Documentation
 
 The documentation for the Synapse X executor on Windows x86-64. It covers the
 desktop app, the Luau functions the executor publishes, and the Synapse MCP
@@ -11,8 +11,8 @@ server.
 | Introduction | This page |
 | Getting Started | [Using Synapse X](getting-started/index.md) |
 | API Reference | [Overview](api/index.md), then one page per category (Closures, Debug, Reflection, ...) |
-| MCP | [Synapse MCP](mcp/index.md), [Synapse MCP guidance](mcp/guidance/index.md) |
-| Customization | [Themes](customization/themes/index.md), [GitBook styling](customization/gitbook/index.md) |
+| MCP | [Synapse MCP](mcp/index.md), [Synapse MCP Guidance](mcp/guidance/index.md) |
+| Customization | [Themes](customization/themes/index.md), [GitBook Styling](customization/gitbook/index.md) |
 
 The API reference is the ground truth for the executor surface: it is built
 from `rust/env/api.d.lua`, `rust/env/init.lua` and the native namespaces. Aliases

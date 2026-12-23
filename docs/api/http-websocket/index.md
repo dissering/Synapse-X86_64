@@ -7,6 +7,8 @@ unreachable host.
 
 ## Reference
 
+### HTTP and sockets
+
 | Function | Signature | Description | Status |
 | --- | --- | --- | --- |
 | `request` | `request(options: {Url: string, Method?: string, Headers?: {[string]: string}, Cookies?: {[string]: string}, Body?: string}): {Success: boolean, StatusCode: number, StatusMessage: string?, Headers?: table, Cookies?: table, Body?: string}` | HTTP(S) request through WinHTTP; yields, and a bare URL string is accepted. Aliases: `http_request`, `http.request`. | existing |
