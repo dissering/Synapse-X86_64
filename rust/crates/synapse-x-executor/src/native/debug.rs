@@ -7,8 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use xxhash_rust::xxh32::xxh32;
 
-use guest::layout::{LS_BASE, LS_BASE_CI, LS_CALL_INFO, LS_STACK, LS_STACK_LAST, LS_TOP, TAG_BOOLEAN, TAG_FUNCTION, TAG_NIL, TAG_NUMBER, TAG_TABLE, TVALUE_STRIDE};
+use guest::layout::{LS_BASE, LS_BASE_CI, LS_CALL_INFO, LS_STACK, LS_STACK_LAST, LS_TOP, TAG_BOOLEAN, TAG_FUNCTION, TAG_NIL, TAG_NUMBER, TAG_STRING, TAG_TABLE, TVALUE_STRIDE};
 use guest::memory::{plausible_ptr, read_ptr, read_raw, read_u8, read_u32, write_ptr, write_raw};
+
+use crate::native::support;
 
 const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
 const SET_FIELD_RVA: usize = 0x236_4694;
@@ -935,6 +937,389 @@ unsafe extern "sysv64" fn disassemble_parse_raw(lua_state: usize) -> i32 {
     1
 }
 
+// ---------------------------------------------------------------------------
+// Portable debug.WRAPPER helpers. Every table they need is handed over by the
+// wrapper once; the functions below mirror the Lua bodies exactly.
+// ---------------------------------------------------------------------------
+
+static PROTO_PROXIES: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_ALIASES: AtomicUsize = AtomicUsize::new(0);
+static MARKED_NEW_CCLOSURES: AtomicUsize = AtomicUsize::new(0);
+static FUNCTION_NAMES: AtomicUsize = AtomicUsize::new(0);
+static FUNCTION_SOURCES: AtomicUsize = AtomicUsize::new(0);
+static FUNCTION_LINES: AtomicUsize = AtomicUsize::new(0);
+static HIDDEN_FUNCTIONS: AtomicUsize = AtomicUsize::new(0);
+static BUILTIN_ERROR: AtomicUsize = AtomicUsize::new(0);
+
+fn helper_table(slot: &AtomicUsize) -> Option<usize> {
+    Some(slot.load(Ordering::Acquire)).filter(|&value| value != 0)
+}
+
+fn helper_cell(table: usize, cell: &[u8; TVALUE_STRIDE]) -> Option<[u8; TVALUE_STRIDE]> {
+    support::lookup_object_field(table, support::cell_address(cell), support::cell_tag(cell))
+        .map(|(value, tag)| support::cell_from(value, tag))
+}
+
+fn helper_truthy(table: usize, cell: &[u8; TVALUE_STRIDE]) -> bool {
+    support::truthy(helper_cell(table, cell))
+}
+
+fn resolve_cell(cell: [u8; TVALUE_STRIDE]) -> [u8; TVALUE_STRIDE] {
+    if support::cell_tag(&cell) != TAG_FUNCTION { return cell; }
+    let Some(aliases) = helper_table(&ORIGINAL_ALIASES) else { return cell; };
+    match helper_cell(aliases, &cell) {
+        Some(mapped) if support::cell_tag(&mapped) != TAG_NIL => mapped,
+        _ => cell,
+    }
+}
+
+fn type_name(cell: &[u8; TVALUE_STRIDE]) -> &'static str {
+    match support::cell_tag(cell) {
+        TAG_NIL => "nil",
+        TAG_BOOLEAN => "boolean",
+        TAG_NUMBER => "number",
+        5 => "string",
+        TAG_TABLE => "table",
+        TAG_FUNCTION => "function",
+        8 => "userdata",
+        9 => "thread",
+        _ => "value",
+    }
+}
+
+fn lua_number(cell: &[u8; TVALUE_STRIDE]) -> Option<f64> {
+    (support::cell_tag(cell) == TAG_NUMBER)
+        .then(|| f64::from_bits(u64::from_le_bytes(cell[..8].try_into().unwrap())))
+}
+
+fn integer_argument_value(value: f64) -> f64 {
+    if value.is_nan() { return -2147483648.0; }
+    if value >= 2147483648.0 || value < -2147483648.0 { return -2147483648.0; }
+    if value >= 0.0 { value.floor() } else { value.ceil() }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OptionError { Duplicate, Invalid }
+
+fn option_error(text: &str) -> Option<OptionError> {
+    let mut seen = [false; 256];
+    for &code in text.as_bytes() {
+        if code.is_ascii_lowercase() {
+            if seen[code as usize] { return Some(OptionError::Duplicate); }
+            seen[code as usize] = true;
+        }
+        if !matches!(code, b's' | b'l' | b'n' | b'f' | b'a') {
+            return Some(OptionError::Invalid);
+        }
+    }
+    None
+}
+
+fn advance_option(code: u8, position: usize) -> usize {
+    if code == b'a' { position + 2 } else { position + 1 }
+}
+
+fn debug_index_error(index: Option<f64>, maximum: Option<f64>) -> Option<&'static str> {
+    let Some(index) = index.filter(|index| (1.0..=2147483647.0).contains(index)
+        && index.fract() == 0.0) else { return Some("index must be a positive integer"); };
+    if maximum.is_some_and(|maximum| index > maximum) {
+        return Some("index is out of range");
+    }
+    None
+}
+
+unsafe extern "sysv64" fn proto_entry_native(lua_state: usize) -> i32 {
+    let Some(value) = support::argument_cell(lua_state, 1) else {
+        return support::push_nil(lua_state);
+    };
+    if support::cell_tag(&value) != 8 { return support::push_nil(lua_state); }
+    let Some(proxies) = helper_table(&PROTO_PROXIES) else {
+        return support::push_nil(lua_state);
+    };
+    match helper_cell(proxies, &value) {
+        Some(entry) if support::cell_tag(&entry) == TAG_TABLE =>
+            if support::push_cell(lua_state, &entry) { 1 } else { 0 },
+        _ => support::push_nil(lua_state),
+    }
+}
+
+unsafe extern "sysv64" fn resolve_function_native(lua_state: usize) -> i32 {
+    let argument = support::argument_cell(lua_state, 1).unwrap_or_else(support::nil_cell);
+    let resolved = resolve_cell(argument);
+    if support::push_cell(lua_state, &resolved) { 1 } else { 0 }
+}
+
+unsafe extern "sysv64" fn is_hidden_function_native(lua_state: usize) -> i32 {
+    let Some(value) = support::argument_cell(lua_state, 1)
+        .filter(|cell| support::cell_tag(cell) != TAG_NIL) else {
+        return support::push_boolean(lua_state, false);
+    };
+    let Some(hidden) = helper_table(&HIDDEN_FUNCTIONS) else {
+        return support::push_boolean(lua_state, false);
+    };
+    let found = helper_truthy(hidden, &value)
+        || helper_truthy(hidden, &resolve_cell(value));
+    support::push_boolean(lua_state, found)
+}
+
+unsafe extern "sysv64" fn numeric_argument_native(lua_state: usize) -> i32 {
+    let Some(value) = support::argument_cell(lua_state, 1) else {
+        return support::push_nil(lua_state);
+    };
+    match support::cell_tag(&value) {
+        TAG_NUMBER => if support::push_cell(lua_state, &value) { 1 } else { 0 },
+        5 => match support::global_function(lua_state, "tonumber") {
+            Some(tonumber) => match support::call_lua(lua_state, tonumber, &[value]) {
+                Ok(count) if count >= 1 => 1,
+                _ => support::push_nil(lua_state),
+            },
+            None => support::push_nil(lua_state),
+        },
+        _ => support::push_nil(lua_state),
+    }
+}
+
+unsafe extern "sysv64" fn integer_argument_native(lua_state: usize) -> i32 {
+    let Some(value) = support::argument_cell(lua_state, 1).and_then(|cell| lua_number(&cell))
+        else { return support::push_number(lua_state, -2147483648.0); };
+    support::push_number(lua_state, integer_argument_value(value))
+}
+
+unsafe extern "sysv64" fn raise_argument_error_native(lua_state: usize) -> i32 {
+    let message = support::argument_cell(lua_state, 1).unwrap_or_else(support::nil_cell);
+    let error = BUILTIN_ERROR.load(Ordering::Acquire);
+    if error == 0 { return support::fail(lua_state, "argument error"); }
+    match support::call_lua(lua_state, error, &[message, support::number_cell(4.0)]) {
+        Ok(_) => 0,
+        Err(address) => support::finish(Err(address)),
+    }
+}
+
+unsafe extern "sysv64" fn validate_info_options_native(lua_state: usize) -> i32 {
+    let options = support::argument_cell(lua_state, 1);
+    let argument_index = support::argument_cell(lua_state, 2).and_then(|cell| lua_number(&cell))
+        .map(|value| value as i64).unwrap_or(0);
+    let supplied = support::truthy(support::argument_cell(lua_state, 3));
+    let none = options.as_ref().is_none_or(|cell| support::cell_tag(cell) == TAG_NIL);
+    if none {
+        let message = if supplied {
+            format!("invalid argument #{argument_index} to 'info' (string expected, got nil)")
+        } else {
+            format!("missing argument #{argument_index} to 'info' (string expected)")
+        };
+        return two_values(lua_state, &support::nil_cell(), &message);
+    }
+    let options = options.unwrap();
+    let text = match support::cell_tag(&options) {
+        TAG_NUMBER => match support::global_function(lua_state, "tostring") {
+            Some(tostring) => match support::call_lua(lua_state, tostring, &[options]) {
+                Ok(count) if count >= 1 => match support::result_cell(lua_state, 0)
+                    .and_then(|cell| support::string_value(&cell)) {
+                    Some(text) => text,
+                    None => return two_values(lua_state, &support::nil_cell(),
+                        &format!("invalid argument #{argument_index} to 'info' (string expected, got number)")),
+                },
+                _ => return two_values(lua_state, &support::nil_cell(),
+                    &format!("invalid argument #{argument_index} to 'info' (string expected, got number)")),
+            },
+            None => return two_values(lua_state, &support::nil_cell(),
+                &format!("invalid argument #{argument_index} to 'info' (string expected, got number)")),
+        },
+        5 => match support::string_value(&options) {
+            Some(text) => text,
+            None => return two_values(lua_state, &support::nil_cell(),
+                &format!("invalid argument #{argument_index} to 'info' (string expected, got string)")),
+        },
+        _ => return two_values(lua_state, &support::nil_cell(),
+            &format!("invalid argument #{argument_index} to 'info' (string expected, got {})",
+                type_name(&options))),
+    };
+    if let Some(error) = option_error(&text) {
+        let kind = match error { OptionError::Duplicate => "duplicate option", OptionError::Invalid => "invalid option" };
+        return two_values(lua_state, &support::nil_cell(),
+            &format!("invalid argument #{argument_index} to 'info' ({kind})"));
+    }
+    match support::push_text(lua_state, &text) {
+        Some(_) => 1,
+        None => 0,
+    }
+}
+
+fn two_values(lua_state: usize, first: &[u8; TVALUE_STRIDE], second: &str) -> i32 {
+    if !support::push_cell(lua_state, first) { return 0; }
+    match support::push_text(lua_state, second) {
+        Some(_) => 2,
+        None => 1,
+    }
+}
+
+unsafe extern "sysv64" fn remap_info_results_native(lua_state: usize) -> i32 {
+    let Some(packed) = support::argument_cell(lua_state, 1)
+        .filter(|cell| support::cell_tag(cell) == TAG_TABLE) else { return 0; };
+    let packed = support::cell_address(&packed);
+    let Some(options) = support::argument_cell(lua_state, 2)
+        .and_then(|cell| support::string_value(&cell)) else { return 0; };
+    let overrides: Vec<Option<[u8; TVALUE_STRIDE]>> = (3..=6)
+        .map(|index| support::argument_cell(lua_state, index)
+            .filter(|cell| support::cell_tag(cell) != TAG_NIL)).collect();
+    let count = support::lookup_string_field(packed, "n")
+        .map(|(value, tag)| support::cell_from(value, tag))
+        .as_ref().and_then(lua_number)
+        .map(|n| n as usize).unwrap_or(0);
+    let count = count.min(MAX_PROTO_ITEMS);
+    if count == 0 { return 0; }
+    let mut position = 1usize;
+    for &code in options.as_bytes() {
+        if position <= count {
+            let current = support::lookup_number_field(packed, position)
+                .map(|(value, tag)| support::cell_from(value, tag))
+                .unwrap_or_else(support::nil_cell);
+            let replacement = match code {
+                102 => Some(overrides[3].unwrap_or_else(|| resolve_cell(current))),
+                110 => overrides[0],
+                115 => overrides[1],
+                108 => overrides[2],
+                _ => None,
+            };
+            if let Some(replacement) = replacement {
+                support::set_table_value(lua_state, &support::table_cell(packed),
+                    &support::number_cell(position as f64), &replacement);
+            }
+        }
+        position = advance_option(code, position);
+    }
+    let mut pushed = 0i32;
+    for index in 1..=count {
+        let cell = support::lookup_number_field(packed, index)
+            .map(|(value, tag)| support::cell_from(value, tag))
+            .unwrap_or_else(support::nil_cell);
+        if !support::push_cell(lua_state, &cell) { break; }
+        pushed += 1;
+    }
+    pushed
+}
+
+unsafe extern "sysv64" fn isnewcclosure_native(lua_state: usize) -> i32 {
+    let Some(value) = support::argument_cell(lua_state, 1)
+        .filter(|cell| support::cell_tag(cell) == TAG_FUNCTION) else {
+        return support::push_boolean(lua_state, false);
+    };
+    let marked = helper_table(&MARKED_NEW_CCLOSURES)
+        .and_then(|table| helper_cell(table, &value))
+        .is_some_and(|cell| support::cell_tag(&cell) == TAG_BOOLEAN && cell[0] != 0);
+    support::push_boolean(lua_state, marked)
+}
+
+fn store_weak(lua_state: usize, slot: &AtomicUsize, key: &[u8; TVALUE_STRIDE],
+    value: &[u8; TVALUE_STRIDE]) -> bool {
+    let Some(table) = helper_table(slot) else { return false; };
+    support::set_table_value(lua_state, &support::table_cell(table), key, value)
+}
+
+unsafe extern "sysv64" fn setinfo_native(lua_state: usize) -> i32 {
+    let Some(function) = support::argument_cell(lua_state, 1)
+        .filter(|cell| support::cell_tag(cell) == TAG_FUNCTION) else {
+        return support::fail(lua_state, "debug.setinfo expects a function");
+    };
+    let Some(info) = support::argument_cell(lua_state, 2)
+        .filter(|cell| support::cell_tag(cell) == TAG_TABLE) else {
+        return support::fail(lua_state, "debug.setinfo expects an info table");
+    };
+    let info = support::cell_address(&info);
+    let field = |name: &str| support::lookup_string_field(info, name)
+        .map(|(value, tag)| support::cell_from(value, tag));
+    match field("name") {
+        None => { let _ = store_weak(lua_state, &FUNCTION_NAMES, &function, &support::nil_cell()); }
+        Some(name) if support::cell_tag(&name) == 5 =>
+            { let _ = store_weak(lua_state, &FUNCTION_NAMES, &function, &name); }
+        Some(_) => return support::fail(lua_state, "debug.setinfo name must be a string"),
+    }
+    match field("source") {
+        None => match field("short_src") {
+            None => {}
+            Some(source) if support::cell_tag(&source) == TAG_STRING =>
+                { let _ = store_weak(lua_state, &FUNCTION_SOURCES, &function, &source); }
+            Some(_) => return support::fail(lua_state, "debug.setinfo short_src must be a string"),
+        },
+        Some(source) if support::cell_tag(&source) == TAG_STRING =>
+            { let _ = store_weak(lua_state, &FUNCTION_SOURCES, &function, &source); }
+        Some(_) => return support::fail(lua_state, "debug.setinfo source must be a string"),
+    }
+    match field("line") {
+        None => match field("linedefined") {
+            None => {}
+            Some(line) if support::cell_tag(&line) == TAG_NUMBER =>
+                { let _ = store_weak(lua_state, &FUNCTION_LINES, &function, &line); }
+            Some(_) => return support::fail(lua_state, "debug.setinfo linedefined must be a number"),
+        },
+        Some(line) if support::cell_tag(&line) == TAG_NUMBER =>
+            { let _ = store_weak(lua_state, &FUNCTION_LINES, &function, &line); }
+        Some(_) => return support::fail(lua_state, "debug.setinfo line must be a number"),
+    }
+    0
+}
+
+unsafe extern "sysv64" fn setstackhidden_native(lua_state: usize) -> i32 {
+    let Some(target) = support::argument_cell(lua_state, 1)
+        .filter(|cell| support::cell_tag(cell) == TAG_FUNCTION) else {
+        return support::fail(lua_state, "setstackhidden expects a function");
+    };
+    let Some(hidden) = support::argument_cell(lua_state, 2)
+        .filter(|cell| support::cell_tag(cell) == TAG_BOOLEAN) else {
+        return support::fail(lua_state, "setstackhidden expects a boolean");
+    };
+    let value = if hidden[0] != 0 { support::boolean_cell(true) } else { support::nil_cell() };
+    let _ = store_weak(lua_state, &HIDDEN_FUNCTIONS, &target, &value);
+    0
+}
+
+unsafe extern "sysv64" fn isstackhidden_native(lua_state: usize) -> i32 {
+    let Some(target) = support::argument_cell(lua_state, 1)
+        .filter(|cell| support::cell_tag(cell) == TAG_FUNCTION) else {
+        return support::fail(lua_state, "isstackhidden expects a function");
+    };
+    let hidden = helper_table(&HIDDEN_FUNCTIONS)
+        .and_then(|table| helper_cell(table, &target))
+        .is_some_and(|cell| support::cell_tag(&cell) == TAG_BOOLEAN && cell[0] != 0);
+    support::push_boolean(lua_state, hidden)
+}
+
+unsafe extern "sysv64" fn debug_index_native(lua_state: usize) -> i32 {
+    let index = support::argument_cell(lua_state, 1);
+    let maximum = support::argument_cell(lua_state, 2)
+        .filter(|cell| support::cell_tag(cell) != TAG_NIL);
+    let operation = support::argument_cell(lua_state, 3)
+        .and_then(|cell| support::string_value(&cell)).unwrap_or_default();
+    let value = index.as_ref().and_then(lua_number);
+    let maximum = maximum.as_ref().and_then(lua_number);
+    if let Some(error) = debug_index_error(value, maximum) {
+        return support::fail(lua_state, &format!("{operation}: {error}"));
+    }
+    if support::push_cell(lua_state, &index.unwrap()) { 1 } else { 0 }
+}
+
+unsafe extern "sysv64" fn helpers_init_native(lua_state: usize) -> i32 {
+    let slots = [&PROTO_PROXIES, &ORIGINAL_ALIASES, &MARKED_NEW_CCLOSURES, &FUNCTION_NAMES,
+        &FUNCTION_SOURCES, &FUNCTION_LINES, &HIDDEN_FUNCTIONS];
+    let mut tables = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let Some(cell) = support::argument_cell(lua_state, tables.len() + 1)
+            .filter(|cell| support::cell_tag(cell) == TAG_TABLE) else { return 0; };
+        let table = support::cell_address(&cell);
+        slot.store(table, Ordering::Release);
+        tables.push(cell);
+    }
+    let Some(error) = support::argument_cell(lua_state, tables.len() + 1)
+        .filter(|cell| support::cell_tag(cell) == TAG_FUNCTION) else { return 0; };
+    BUILTIN_ERROR.store(support::cell_address(&error), Ordering::Release);
+    // Later wrappers may replace the Lua closures that used to capture these
+    // tables, so root every init value for the session.
+    for cell in tables.iter().chain(std::iter::once(&error)) {
+        let _ = support::root(lua_state, cell);
+    }
+    0
+}
+
 pub fn register() -> Result<(), String> {
     let snapshot = guest::exec::ready_snapshot()?;
     IMAGE_BASE.store(snapshot.image_base, Ordering::Relaxed);
@@ -964,13 +1349,83 @@ pub fn register() -> Result<(), String> {
             push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());
         }
-        Ok(())
-    })
+        Ok::<(), String>(())
+    })?;
+    support::install(snapshot.image_base, snapshot.lua_state)?;
+    let mut callbacks = support::Callbacks::new()
+        .ok_or("debug helper thunk is unavailable")?;
+    for (name, callback) in [
+        ("__synx_debug_proto_entry_raw", proto_entry_native as unsafe extern "sysv64" fn(usize) -> i32),
+        ("__synx_debug_resolve_function_raw", resolve_function_native),
+        ("__synx_debug_is_hidden_function_raw", is_hidden_function_native),
+        ("__synx_debug_numeric_argument_raw", numeric_argument_native),
+        ("__synx_debug_integer_argument_raw", integer_argument_native),
+        ("__synx_debug_raise_argument_error_raw", raise_argument_error_native),
+        ("__synx_debug_validate_info_options_raw", validate_info_options_native),
+        ("__synx_debug_remap_info_results_raw", remap_info_results_native),
+        ("__synx_debug_isnewcclosure_raw", isnewcclosure_native),
+        ("__synx_debug_setinfo_raw", setinfo_native),
+        ("__synx_debug_setstackhidden_raw", setstackhidden_native),
+        ("__synx_debug_isstackhidden_raw", isstackhidden_native),
+        ("__synx_debug_index_raw", debug_index_native),
+        ("__synx_debug_helpers_init_raw", helpers_init_native),
+    ] {
+        callbacks.publish(snapshot.lua_state, name, callback)
+            .ok_or_else(|| format!("debug helper {name} could not be installed"))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_arguments_match_lua_floor_and_range() {
+        assert_eq!(integer_argument_value(f64::NAN), -2147483648.0);
+        assert_eq!(integer_argument_value(1.9), 1.0);
+        assert_eq!(integer_argument_value(-1.9), -1.0);
+        assert_eq!(integer_argument_value(0.0), 0.0);
+        assert_eq!(integer_argument_value(2147483648.0), -2147483648.0);
+        assert_eq!(integer_argument_value(-2147483648.0), -2147483648.0);
+        assert_eq!(integer_argument_value(-2147483649.0), -2147483648.0);
+    }
+
+    #[test]
+    fn info_option_validation_matches_the_lua_loop() {
+        assert_eq!(option_error("nslfa"), None);
+        assert_eq!(option_error(""), None);
+        assert_eq!(option_error("nn"), Some(OptionError::Duplicate));
+        assert_eq!(option_error("x"), Some(OptionError::Invalid));
+        assert_eq!(option_error("S"), Some(OptionError::Invalid));
+        assert_eq!(option_error("s1"), Some(OptionError::Invalid));
+    }
+
+    #[test]
+    fn info_option_positions_advance_over_arity_pairs() {
+        assert_eq!(advance_option(b'n', 1), 2);
+        assert_eq!(advance_option(b's', 2), 3);
+        assert_eq!(advance_option(b'a', 1), 3);
+    }
+
+    #[test]
+    fn debug_index_bounds_match_the_lua_asserts() {
+        assert_eq!(debug_index_error(Some(1.0), None), None);
+        assert_eq!(debug_index_error(Some(1.0), Some(2.0)), None);
+        assert_eq!(debug_index_error(Some(3.0), Some(2.0)), Some("index is out of range"));
+        assert_eq!(debug_index_error(Some(0.0), None), Some("index must be a positive integer"));
+        assert_eq!(debug_index_error(Some(1.5), None), Some("index must be a positive integer"));
+        assert_eq!(debug_index_error(None, None), Some("index must be a positive integer"));
+    }
+
+    #[test]
+    fn type_names_match_lua_type() {
+        assert_eq!(type_name(&support::nil_cell()), "nil");
+        assert_eq!(type_name(&support::boolean_cell(true)), "boolean");
+        assert_eq!(type_name(&support::number_cell(1.0)), "number");
+        assert_eq!(type_name(&support::table_cell(1)), "table");
+        assert_eq!(type_name(&support::function_cell(1)), "function");
+    }
 
     #[test]
     fn raw_lines_split_into_opcode_fields() {

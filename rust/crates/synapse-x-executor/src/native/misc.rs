@@ -535,6 +535,17 @@ fn typeof_text(lua_state: usize, value: &support::Cell) -> Result<Option<String>
         .and_then(|cell| support::string_value(&cell))).flatten())
 }
 
+fn accept_thread(tag: u32, pointer: usize, current: Option<usize>,
+    seen: &mut std::collections::HashSet<usize>) -> bool {
+    if tag & support::TAG_MASK != TAG_THREAD { return false; }
+    if current == Some(pointer) { return false; }
+    seen.insert(pointer)
+}
+
+fn class_matches(name: Option<&str>, wanted: &str) -> bool {
+    name == Some(wanted)
+}
+
 fn getthreads_api(lua_state: usize) -> Result<usize, usize> {
     let current = match support::global_table(lua_state, "coroutine")
         .and_then(|table| support::table_field_function(table, "running")) {
@@ -565,11 +576,8 @@ fn getthreads_api(lua_state: usize) -> Result<usize, usize> {
         for index in 1..=MAX_BUNDLE_ITEMS {
             let Some((value, tag)) = support::lookup_number_field(support::cell_address(&cell), index)
                 else { break; };
-            if tag & support::TAG_MASK != TAG_THREAD { continue; }
-            if current.as_ref().is_some_and(|current| support::cell_address(current) == value) {
-                continue;
-            }
-            if !seen.insert(value) { continue; }
+            let current = current.as_ref().map(support::cell_address);
+            if !accept_thread(tag, value, current, &mut seen) { continue; }
             written += 1;
             support::set_table_value(lua_state, &support::table_cell(result),
                 &support::number_cell(written as f64), &support::cell_from(value, tag));
@@ -650,7 +658,7 @@ fn getinstancesbyclass_api(lua_state: usize) -> Result<usize, usize> {
                 Err(address) if address == usize::MAX => return Err(address),
                 Err(_) => { let _ = write_ptr(lua_state + LS_TOP, base(lua_state).unwrap_or(0)); None }
             };
-            if name.as_deref() == Some(class_name.as_str()) {
+            if class_matches(name.as_deref(), &class_name) {
                 written += 1;
                 support::set_table_value(lua_state, &support::table_cell(result),
                     &support::number_cell(written as f64), &instance);
@@ -672,7 +680,7 @@ fn getinstancecache_api(lua_state: usize) -> Result<usize, usize> {
             .filter(|cell| support::cell_tag(cell) == TAG_TABLE)).flatten())
     })()?;
     let Some(registry) = registry else { return Ok(push_or_nil(lua_state, result_keep.get())) };
-    let Some(registry_keep) = support::Keep::store(lua_state, &registry) else { return Ok(0); };
+    let Some(_registry_keep) = support::Keep::store(lua_state, &registry) else { return Ok(0); };
     let key = (|| -> Result<Option<support::Cell>, usize> {
         let Some(registry_key) = support::global_function(lua_state,
             "__synapse_instance_cache_registry_key") else { return Ok(None); };
@@ -681,7 +689,7 @@ fn getinstancecache_api(lua_state: usize) -> Result<usize, usize> {
             .filter(|cell| support::cell_tag(cell) != TAG_NIL)).flatten())
     })()?;
     let Some(key) = key else { return Ok(push_or_nil(lua_state, result_keep.get())) };
-    let Some(key_keep) = support::Keep::store(lua_state, &key) else { return Ok(0); };
+    let Some(_key_keep) = support::Keep::store(lua_state, &key) else { return Ok(0); };
     let cache = support::lookup_object_field(support::cell_address(&registry),
         support::cell_address(&key), support::cell_tag(&key))
         .filter(|(_, tag)| tag & support::TAG_MASK == TAG_TABLE)
@@ -761,7 +769,27 @@ pub fn register() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{exposed_environment_name, BASE64_ALIASES, CRYPT_ALIASES, CRYPT_BASE64_ALIASES};
+    use super::{accept_thread, class_matches, exposed_environment_name, BASE64_ALIASES,
+        CRYPT_ALIASES, CRYPT_BASE64_ALIASES};
+    use crate::native::support;
+    use std::collections::HashSet;
+
+    #[test]
+    fn thread_filter_matches_the_lua_loop() {
+        let mut seen = HashSet::new();
+        assert!(accept_thread(9, 0x10, Some(0x20), &mut seen));
+        assert!(!accept_thread(9, 0x10, Some(0x20), &mut seen));
+        assert!(!accept_thread(9, 0x20, Some(0x20), &mut seen));
+        assert!(!accept_thread(support::TAG_MASK & 6, 0x30, None, &mut seen));
+        assert!(accept_thread(9, 0x30, None, &mut seen));
+    }
+
+    #[test]
+    fn class_names_compare_exactly() {
+        assert!(class_matches(Some("Part"), "Part"));
+        assert!(!class_matches(Some("Part"), "MeshPart"));
+        assert!(!class_matches(None, "Part"));
+    }
 
     #[test]
     fn codec_alias_tables_match_the_wrapper_contract() {

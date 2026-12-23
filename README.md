@@ -4,7 +4,7 @@ Windows x86-64 Synapse X: a Rust executor with a modified Luau environment and t
 
 ## Download
 
-The release is one archive, [`Synapse-X-windows-x64.zip`](https://github.com/dissering/Synapse-X86_64/releases/latest). Extract it and run `Synapse X.exe`; keep `synapse_x_executor.dll` in the same folder, since the UI loads the executor payload from beside the executable (or from `%LOCALAPPDATA%\Synapse X\payloads`).
+The release is one archive, [`Synapse-X-windows-x64.zip`](https://github.com/dissering/Synapse-X86_64/releases/latest). Extract it and run `Synapse X.exe`; keep `synapse_x_executor.dll` in the same folder, since the UI loads it from beside the executable.
 
 > [!CAUTION]
 > Use at your own risk. This project is not affiliated with Roblox Corporation, and third-party executors may violate Roblox's Terms of Use and lead to account action. Before redistributing, read [NOTICE.txt](NOTICE.txt) and the bundled AGPL/MIT license texts.

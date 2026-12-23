@@ -6,6 +6,8 @@ use guest::{Guest, layout::{INSTANCE_PRIMITIVE, LS_BASE, LS_GLOBAL, LS_TOP,
     TAG_BOOLEAN, TAG_NUMBER, TVALUE_STRIDE, WORKSPACE_WORLD},
     memory::{plausible_ptr, read_ptr, read_raw, read_u32, read_u8, write_ptr, write_raw}};
 
+use crate::native::support;
+
 const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
 const SET_FIELD_RVA: usize = 0x236_4694;
 const LUA_GLOBALSINDEX: i32 = -10002;
@@ -246,6 +248,79 @@ unsafe extern "sysv64" fn fireproximityprompt_raw(lua_state: usize) -> i32 {
     result(lua_state, invoke(lua_state, true))
 }
 
+fn is_instance(lua_state: usize, cell: &[u8; TVALUE_STRIDE]) -> Result<bool, usize> {
+    let Some(type_of) = support::global_function(lua_state, "typeof") else { return Ok(false); };
+    let count = support::call_lua(lua_state, type_of, &[*cell])?;
+    Ok(count >= 1 && support::result_cell(lua_state, 0)
+        .and_then(|cell| support::string_value(&cell)).as_deref() == Some("Instance"))
+}
+
+fn is_proximity_prompt(lua_state: usize, prompt: &[u8; TVALUE_STRIDE]) -> Result<bool, usize> {
+    let class = support::index_object(lua_state, prompt, "ClassName")?;
+    Ok(class.and_then(|cell| support::string_value(&cell)).as_deref() == Some("ProximityPrompt"))
+}
+
+fn prompt_duration(lua_state: usize) -> Result<usize, usize> {
+    let prompt = support::argument_cell(lua_state, 1).unwrap_or_else(support::nil_cell);
+    if !is_instance(lua_state, &prompt)? || !is_proximity_prompt(lua_state, &prompt)? {
+        return Ok(support::push_number(lua_state, 0.0) as usize);
+    }
+    let duration = support::index_object(lua_state, &prompt, "HoldDuration")?;
+    Ok(support::push_number(lua_state, duration_or_zero(duration.as_ref())) as usize)
+}
+
+fn duration_or_zero(cell: Option<&[u8; TVALUE_STRIDE]>) -> f64 {
+    match cell {
+        Some(cell) if support::cell_tag(cell) == TAG_NUMBER =>
+            f64::from_bits(u64::from_le_bytes(cell[..8].try_into().unwrap())),
+        _ => 0.0,
+    }
+}
+
+fn set_prompt_duration(lua_state: usize) -> Result<usize, usize> {
+    let Some(prompt) = support::argument_cell(lua_state, 1) else { return Ok(0); };
+    let Some(duration) = support::argument_cell(lua_state, 2)
+        .filter(|cell| support::cell_tag(cell) == TAG_NUMBER) else { return Ok(0); };
+    if !is_instance(lua_state, &prompt)? || !is_proximity_prompt(lua_state, &prompt)? {
+        return Ok(0);
+    }
+    support::newindex_object(lua_state, &prompt, "HoldDuration", &duration)?;
+    Ok(0)
+}
+
+unsafe extern "sysv64" fn get_prompt_duration_native(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    support::finish(prompt_duration(lua_state))
+}
+
+unsafe extern "sysv64" fn set_prompt_duration_native(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    support::finish(set_prompt_duration(lua_state))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{duration_or_zero, parse_touch_toggle};
+    use crate::native::support;
+    use guest::layout::{TAG_BOOLEAN, TAG_NUMBER};
+
+    #[test]
+    fn prompt_duration_keeps_numbers_and_zeroes_everything_else() {
+        assert_eq!(duration_or_zero(Some(&support::number_cell(2.5))), 2.5);
+        assert_eq!(duration_or_zero(Some(&support::boolean_cell(true))), 0.0);
+        assert_eq!(duration_or_zero(None), 0.0);
+    }
+
+    #[test]
+    fn touch_toggle_accepts_boolean_and_numeric_forms() {
+        assert_eq!(parse_touch_toggle(TAG_BOOLEAN, [0; 8]), Some(true));
+        assert_eq!(parse_touch_toggle(TAG_BOOLEAN, [1; 8]), Some(false));
+        assert_eq!(parse_touch_toggle(TAG_NUMBER, 0.0f64.to_le_bytes()), Some(true));
+        assert_eq!(parse_touch_toggle(TAG_NUMBER, 1.0f64.to_le_bytes()), Some(false));
+        assert_eq!(parse_touch_toggle(TAG_NUMBER, 2.0f64.to_le_bytes()), None);
+    }
+}
+
 pub fn register() -> Result<(), String> {
     let snapshot = guest::exec::ready_snapshot()?;
     if !build_verified(snapshot.image_base) {
@@ -274,6 +349,16 @@ pub fn register() -> Result<(), String> {
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());
         }
     });
+    support::install(snapshot.image_base, snapshot.lua_state)?;
+    let mut callbacks = support::Callbacks::new()
+        .ok_or("interaction callback thunk is unavailable")?;
+    for (name, callback) in [
+        ("getproximitypromptduration", get_prompt_duration_native as unsafe extern "sysv64" fn(usize) -> i32),
+        ("setproximitypromptduration", set_prompt_duration_native),
+    ] {
+        callbacks.publish(snapshot.lua_state, name, callback)
+            .ok_or_else(|| format!("interaction helper {name} could not be installed"))?;
+    }
     Ok(())
 }
 

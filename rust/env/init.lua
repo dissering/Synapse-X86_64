@@ -7795,11 +7795,7 @@ if type(proto_proxies) ~= "table" then
     proto_proxies = setmetatable({}, { __mode = "k" })
     rawset(proxy_environment, "__synapse_proto_proxies", proto_proxies)
 end
-local function proto_entry(value)
-    if type(value) ~= "userdata" then return nil end
-    local entry = rawget(proto_proxies, value)
-    return type(entry) == "table" and entry or nil
-end
+local proto_entry = __synx_debug_proto_entry_raw
 local builtin_info = builtin.info
 local builtin_error = error
 local builtin_traceback = builtin.traceback
@@ -7833,76 +7829,13 @@ local native_getfenv = rawget(getgenv(), "__synx_getfenv_raw")
 if type(native_getfenv) ~= "function" then native_getfenv = getfenv end
 local MAX_DEBUG_LEVEL = 1000000
 
-local function resolve_function(fn)
-    if type(fn) == "function" then
-        local mapped = original_aliases[fn]
-        if mapped ~= nil then return mapped end
-    end
-    return fn
-end
-local function is_hidden_function(fn)
-    return fn ~= nil and (hidden_functions[fn] or hidden_functions[resolve_function(fn)])
-end
-local function numeric_argument(value)
-    if type(value) == "number" then return value end
-    if type(value) == "string" then return tonumber(value) end
-    return nil
-end
-local function integer_argument(value)
-    if value ~= value then return -2147483648 end
-    if value >= 2147483648 or value < -2147483648 then return -2147483648 end
-    if value >= 0 then return math.floor(value) end
-    return math.ceil(value)
-end
-local function raise_argument_error(message)
-    builtin_error(message, 4)
-end
-local function validate_info_options(options, arg_index, supplied)
-    if options == nil then
-        if supplied then
-            return nil, "invalid argument #" .. arg_index .. " to 'info' (string expected, got nil)"
-        end
-        return nil, "missing argument #" .. arg_index .. " to 'info' (string expected)"
-    end
-    local kind = type(options)
-    if kind == "number" then
-        options = tostring(options)
-    elseif kind ~= "string" then
-        return nil, "invalid argument #" .. arg_index .. " to 'info' (string expected, got " .. kind .. ")"
-    end
-    local seen = {}
-    for index = 1, #options do
-        local code = string.byte(options, index)
-        if code >= 97 and code <= 122 then
-            if seen[code] then
-                return nil, "invalid argument #" .. arg_index .. " to 'info' (duplicate option)"
-            end
-            seen[code] = true
-        end
-        if code ~= 115 and code ~= 108 and code ~= 110 and code ~= 102 and code ~= 97 then
-            return nil, "invalid argument #" .. arg_index .. " to 'info' (invalid option)"
-        end
-    end
-    return options
-end
-local function remap_info_results(packed, options, name_override, source_override, line_override, func_override)
-    if packed.n == 0 then return end
-    local position = 1
-    for index = 1, #options do
-        local code = string.byte(options, index)
-        if code == 102 and position <= packed.n then
-            packed[position] = func_override or resolve_function(packed[position])
-        elseif code == 110 and position <= packed.n and name_override ~= nil then
-            packed[position] = name_override
-        elseif code == 115 and position <= packed.n and source_override ~= nil then
-            packed[position] = source_override
-        elseif code == 108 and position <= packed.n and line_override ~= nil then
-            packed[position] = line_override
-        end
-        if code == 97 then position += 2 else position += 1 end
-    end
-    return table.unpack(packed, 1, packed.n)
-end
+local resolve_function = __synx_debug_resolve_function_raw
+local is_hidden_function = __synx_debug_is_hidden_function_raw
+local numeric_argument = __synx_debug_numeric_argument_raw
+local integer_argument = __synx_debug_integer_argument_raw
+local raise_argument_error = __synx_debug_raise_argument_error_raw
+local validate_info_options = __synx_debug_validate_info_options_raw
+local remap_info_results = __synx_debug_remap_info_results_raw
 local function fake_entry_info(entry, options)
     local target = type(entry.func) == "function" and entry.func or nil
     local base_name, base_source, base_arity, base_variadic
@@ -7992,9 +7925,9 @@ end
 
 local raw_newcclosure_native = rawget(getgenv(), "__synx_newcclosure_raw") or newcclosure
 local marked_new_cclosures = setmetatable({}, { __mode = "k" })
-function isnewcclosure(value)
-    return type(value) == "function" and marked_new_cclosures[value] == true
-end
+__synx_debug_helpers_init_raw(proto_proxies, original_aliases, marked_new_cclosures,
+    function_names, function_sources, function_lines, hidden_functions, builtin_error)
+isnewcclosure = __synx_debug_isnewcclosure_raw
 function newcclosure(callback, name)
     local result
     if type(name) == "string" then
@@ -8007,30 +7940,7 @@ function newcclosure(callback, name)
 end
 is_new_cclosure = isnewcclosure
 
-function extended.setinfo(fn, info)
-    assert(type(fn) == "function", "debug.setinfo expects a function")
-    assert(type(info) == "table", "debug.setinfo expects an info table")
-    if info.name == nil then
-        function_names[fn] = nil
-    else
-        assert(type(info.name) == "string", "debug.setinfo name must be a string")
-        function_names[fn] = info.name
-    end
-    if info.source ~= nil then
-        assert(type(info.source) == "string", "debug.setinfo source must be a string")
-        function_sources[fn] = info.source
-    elseif info.short_src ~= nil then
-        assert(type(info.short_src) == "string", "debug.setinfo short_src must be a string")
-        function_sources[fn] = info.short_src
-    end
-    if info.line ~= nil then
-        assert(type(info.line) == "number", "debug.setinfo line must be a number")
-        function_lines[fn] = info.line
-    elseif info.linedefined ~= nil then
-        assert(type(info.linedefined) == "number", "debug.setinfo linedefined must be a number")
-        function_lines[fn] = info.linedefined
-    end
-end
+extended.setinfo = __synx_debug_setinfo_raw
 extended.set_info = extended.setinfo
 setinfo = extended.setinfo
 set_info = extended.set_info
@@ -8434,16 +8344,9 @@ function extended.getcallstack(offset)
 end
 getcallstack = extended.getcallstack
 
-function setstackhidden(target, hidden)
-    assert(type(target) == "function", "setstackhidden expects a function")
-    assert(type(hidden) == "boolean", "setstackhidden expects a boolean")
-    if hidden then hidden_functions[target] = true else hidden_functions[target] = nil end
-end
+setstackhidden = __synx_debug_setstackhidden_raw
 sethiddenstack = setstackhidden
-function isstackhidden(target)
-    assert(type(target) == "function", "isstackhidden expects a function")
-    return hidden_functions[target] == true
-end
+isstackhidden = __synx_debug_isstackhidden_raw
 ishiddenstack = isstackhidden
 
 local function debug_function(value, operation)
@@ -8458,12 +8361,7 @@ local function debug_function(value, operation)
     assert(not iscclosure(value), operation .. ": C closures are not supported")
     return value
 end
-local function debug_index(index, maximum, operation)
-    assert(type(index) == "number" and index >= 1 and index <= 2147483647 and index % 1 == 0,
-        operation .. ": index must be a positive integer")
-    assert(maximum == nil or index <= maximum, operation .. ": index is out of range")
-    return index
-end
+local debug_index = __synx_debug_index_raw
 
 function extended.getupvalue(fn, index)
     fn = debug_function(fn, "debug.getupvalue")
@@ -10910,136 +10808,7 @@ end
 getfriends = getconnections
 get_signal_cons = getconnections
 
-function getthreads()
-    local current = coroutine.running()
-    local result, seen = {}, {}
-    local ok, threads = pcall(getallthreads)
-    if ok and type(threads) == "table" then
-        for _, thread in ipairs(threads) do
-            if type(thread) == "thread" and thread ~= current and not seen[thread] then
-                seen[thread] = true
-                result[#result + 1] = thread
-            end
-        end
-    end
-    return result
-end
-
-function getinstancesbyclass(className)
-    assert(type(className) == "string", "getinstancesbyclass expects a class name")
-    local result = {}
-    local ok, descendants = pcall(function() return game:GetDescendants() end)
-    if not ok or type(descendants) ~= "table" then return result end
-    for _, instance in ipairs(descendants) do
-        if typeof(instance) == "Instance" then
-            local name_ok, name = pcall(function() return instance.ClassName end)
-            if name_ok and name == className then result[#result + 1] = instance end
-        end
-    end
-    return result
-end
-
-function getinstancecache()
-    local result = {}
-    local registry = getreg()
-    local registry_key = __synapse_instance_cache_registry_key
-    if type(registry) == "table" and type(registry_key) == "function" then
-        local key = registry_key()
-        local cache = key ~= nil and rawget(registry, key) or nil
-        if type(cache) == "table" then
-            for cache_key, value in pairs(cache) do
-                if typeof(value) == "Instance" then result[cache_key] = value end
-            end
-            return result
-        end
-    end
-    return result
-end
-
-function getscriptglobals(value)
-    if value == nil then return getgenv() end
-    if type(value) == "thread" then return gettenv(value) end
-    if type(value) == "function" then
-        local ok, environment = pcall(getfenv, value)
-        if ok then return environment end
-        error("getscriptglobals could not read the function environment", 2)
-    end
-    if typeof(value) == "Instance" then return getsenv(value) end
-    error("getscriptglobals expects script, thread, function, or nil", 2)
-end
-
-
-------------------------------------------------------------------------
--- thread identity and executor closure helpers
-------------------------------------------------------------------------
-do
-    local previous_isexecutorthread = isexecutorthread
-    function isexecutorthread(thread)
-        if thread == nil then thread = coroutine.running() end
-        assert(type(thread) == "thread", "isexecutorthread expects a thread")
-        local ok, environment = pcall(gettenv, thread)
-        if not ok or type(environment) ~= "table" then return false end
-        return rawequal(environment, getfenv(0)) or rawequal(environment, getgenv())
-    end
-    isourthread = isexecutorthread
-    is_our_thread = isexecutorthread
-    local _ = previous_isexecutorthread
-end
-
-local extension_previous_newcclosure = newcclosure
-local extension_wrapped_originals = setmetatable({}, { __mode = "k" })
-function newcclosure(callback, name)
-    assert(type(callback) == "function", "newcclosure expects a function")
-    local result = extension_previous_newcclosure(callback, name)
-    if type(result) == "function" and result ~= callback then
-        extension_wrapped_originals[result] = callback
-        if type(name) == "string" and type(debug) == "table"
-            and type(debug.setinfo) == "function" then
-            pcall(debug.setinfo, result, { name = name })
-        end
-    end
-    return result
-end
-function getwrappedoriginal(value)
-    if type(value) ~= "function" then return nil end
-    return extension_wrapped_originals[value]
-end
-function setname(callback, name)
-    assert(type(callback) == "function", "setname expects a function")
-    assert(type(name) == "string", "setname expects a string name")
-    if type(debug) == "table" and type(debug.setinfo) == "function" then
-        pcall(debug.setinfo, callback, { name = name })
-    end
-    return nil
-end
-
-do
-    local identify_impl = identifyexecutor
-    local getexecutorname_impl = getexecutorname
-    local loadstring_impl = loadstring
-    local wrapped_identify = newcclosure(identify_impl, "identifyexecutor")
-    local wrapped_getexecutorname = newcclosure(getexecutorname_impl, "getexecutorname")
-    local wrapped_loadstring = newcclosure(loadstring_impl, "loadstring")
-    identifyexecutor = wrapped_identify
-    getexecutorname = wrapped_getexecutorname
-    loadstring = wrapped_loadstring
-    rawset(extension_raw_getenv, "identifyexecutor", wrapped_identify)
-    rawset(extension_raw_getenv, "getexecutorname", wrapped_getexecutorname)
-    rawset(extension_raw_getenv, "loadstring", wrapped_loadstring)
-end
-
-function getproximitypromptduration(prompt)
-    if typeof(prompt) ~= "Instance" then return 0 end
-    if prompt.ClassName ~= "ProximityPrompt" then return 0 end
-    local duration = prompt.HoldDuration
-    if type(duration) ~= "number" then return 0 end
-    return duration
-end
-function setproximitypromptduration(prompt, duration)
-    if typeof(prompt) ~= "Instance" or type(duration) ~= "number" then return end
-    if prompt.ClassName ~= "ProximityPrompt" then return end
-    prompt.HoldDuration = duration
-end
+__synx_install_closure_helpers_raw()
 
 ------------------------------------------------------------------------
 -- callbacks and event members
@@ -11106,83 +10875,6 @@ function geteventmember(instance, eventName)
     return value
 end
 get_event_member = geteventmember
-
-------------------------------------------------------------------------
--- reflection conveniences
-------------------------------------------------------------------------
-function getpcd(instance)
-    assert(typeof(instance) == "Instance", "getpcd expects an Instance")
-    return gethiddenproperty(instance, "PhysicalConfigData")
-end
-getpcdprop = getpcd
-function getbspval(instance, property)
-    assert(typeof(instance) == "Instance", "getbspval expects an Instance")
-    if property ~= nil then assert(type(property) == "string", "getbspval expects a property string") end
-    local value, hidden = gethiddenproperty(instance, property or "PhysicalConfigData")
-    if type(value) == "string" then value = base64encode(value) end
-    return value, hidden
-end
-function getspecialinfo(instance)
-    if typeof(instance) ~= "Instance" then return nil end
-    local info = {}
-    local ok, name = pcall(function() return instance.Name end)
-    if ok then info.Name = name end
-    local class_ok, className = pcall(function() return instance.ClassName end)
-    if class_ok then info.ClassName = className end
-    local full_ok, fullName = pcall(function() return instance:GetFullName() end)
-    if full_ok then info.FullName = fullName end
-    local identity = rawget(extension_raw_getenv, "__synx_instance_identity_raw")
-    local handle, unique
-    if type(identity) == "function" then
-        local id_ok, first, second = pcall(identity, instance)
-        if id_ok then handle, unique = first, second end
-    end
-    if type(handle) == "string" and #handle > 0 then info.Handle = handle end
-    if type(unique) == "string" and #unique > 0 then info.UniqueId = unique end
-    local parent_ok, parent = pcall(function() return instance.Parent end)
-    info.IsNil = not parent_ok or parent == nil
-    if parent_ok and parent ~= nil and typeof(parent) == "Instance" then
-        local parent_class_ok, parent_class = pcall(function() return parent.ClassName end)
-        info.IsService = parent_class_ok and parent_class == "DataModel"
-    else
-        info.IsService = false
-    end
-    local archive_ok, archivable = pcall(function() return instance.Archivable end)
-    if archive_ok then info.Archivable = archivable end
-    local child_ok, children = pcall(function() return instance:GetChildren() end)
-    if child_ok and type(children) == "table" then info.ChildCount = #children end
-    local tag_ok, tags = pcall(function() return instance:GetTags() end)
-    if tag_ok then info.Tags = tags end
-    return info
-end
-
-function getsimulationradius()
-    local player
-    local ok, players = pcall(function() return game:GetService("Players") end)
-    if ok and players ~= nil then
-        local player_ok, value = pcall(function() return players.LocalPlayer end)
-        if player_ok then player = value end
-    end
-    if typeof(player) ~= "Instance" then return 0, 0 end
-    local radius, maximum = 1000, 1000
-    local radius_ok, value = pcall(gethiddenproperty, player, "SimulationRadius")
-    if radius_ok and type(value) == "number" then radius = value end
-    local max_ok, value2 = pcall(gethiddenproperty, player, "MaximumSimulationRadius")
-    if max_ok and type(value2) == "number" then maximum = value2 end
-    return radius, maximum
-end
-function setsimulationradius(radius, maxRadius)
-    assert(type(radius) == "number", "setsimulationradius expects a number")
-    if maxRadius == nil then maxRadius = radius else
-        assert(type(maxRadius) == "number", "setsimulationradius expects a number")
-    end
-    local ok, players = pcall(function() return game:GetService("Players") end)
-    if not ok or players == nil then return end
-    local player_ok, player = pcall(function() return players.LocalPlayer end)
-    if not player_ok or typeof(player) ~= "Instance" then return end
-    pcall(sethiddenproperty, player, "SimulationRadius", radius)
-    pcall(sethiddenproperty, player, "MaximumSimulationRadius", maxRadius)
-end
 
 ------------------------------------------------------------------------
 -- actors and LuaStateProxy

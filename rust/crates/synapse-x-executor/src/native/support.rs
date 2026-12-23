@@ -391,6 +391,14 @@ impl Callbacks {
     }
 }
 
+/// Roots a value for the rest of the session.
+pub(crate) fn root(lua_state: usize, cell: &Cell) -> bool {
+    let table = KEEPALIVE.load(Ordering::Acquire);
+    if table == 0 { return false; }
+    let key = NEXT_KEEPALIVE_KEY.fetch_add(1, Ordering::Relaxed);
+    set_table_value(lua_state, &table_cell(table), &number_cell(key as f64), cell)
+}
+
 /// Roots a value in the shared keepalive table for the length of a native call.
 pub(crate) struct Keep {
     lua_state: usize,
@@ -466,6 +474,49 @@ pub(crate) fn index_object(lua_state: usize, object: &Cell, name: &str)
     let Some(metatable) = result_cell(lua_state, 0).filter(|cell| cell_tag(cell) == TAG_TABLE)
         else { return Ok(None); };
     index_metatable(lua_state, object, cell_address(&metatable), name)
+}
+
+fn newindex_metatable(lua_state: usize, object: &Cell, metatable: usize, name: &str,
+    value: &Cell) -> Result<(), usize> {
+    match lookup_string_field(metatable, "__newindex") {
+        Some((target, tag)) if tag & TAG_MASK == TAG_FUNCTION => {
+            let Some(name_cell) = push_text(lua_state, name) else { return Err(0); };
+            let _ = call_lua(lua_state, target, &[*object, name_cell, *value])?;
+            Ok(())
+        }
+        Some((target, tag)) if tag & TAG_MASK == TAG_TABLE => {
+            let Some(name_cell) = push_text(lua_state, name) else { return Err(0); };
+            set_table_value(lua_state, &table_cell(target), &name_cell, value);
+            Ok(())
+        }
+        _ => Err(0),
+    }
+}
+
+/// Field write through a table's `__newindex` or a userdata metatable.
+pub(crate) fn newindex_object(lua_state: usize, object: &Cell, name: &str,
+    value: &Cell) -> Result<(), usize> {
+    let tag = cell_tag(object);
+    let pointer = cell_address(object);
+    if tag == TAG_TABLE && is_table_object(pointer) {
+        if let Some(metatable) = read_ptr(pointer + TABLE_METATABLE_OFFSET)
+            .filter(|&p| is_table_object(p)) {
+            if lookup_string_field(metatable, "__newindex").is_some() {
+                return newindex_metatable(lua_state, object, metatable, name, value);
+            }
+        }
+        let Some(name_cell) = push_text(lua_state, name) else { return Err(0); };
+        set_table_value(lua_state, &table_cell(pointer), &name_cell, value);
+        return Ok(());
+    }
+    let Some(getrawmetatable) = global_function(lua_state, "getrawmetatable") else {
+        return Err(0);
+    };
+    let count = call_lua(lua_state, getrawmetatable, &[*object])?;
+    if count < 1 { return Err(0); }
+    let Some(metatable) = result_cell(lua_state, 0).filter(|cell| cell_tag(cell) == TAG_TABLE)
+        else { return Err(0); };
+    newindex_metatable(lua_state, object, cell_address(&metatable), name, value)
 }
 
 /// Calls `object:name(...)` through the same field rules.

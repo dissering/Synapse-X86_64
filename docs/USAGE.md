@@ -8,7 +8,7 @@ This guide covers the desktop app: installing the release, attaching to a game c
 - Microsoft WebView2 Runtime (included with current Windows).
 - An Elixir game client: `ElixirGameClient.exe`, `Elixir.exe` or `elixir-runtime.exe`, with its `ElixirGameWindow` window.
 
-Synapse X runs as the invoking user and does not ask for elevation. If the game runs elevated, start Synapse X at the same level, or injection will be denied by the operating system.
+Synapse X requests administrator elevation on launch (UAC prompt). If the game runs elevated, start Synapse X at the same level, or injection will be denied by the operating system.
 
 ## Install and run
 
@@ -16,11 +16,7 @@ Synapse X runs as the invoking user and does not ask for elevation. If the game 
 2. Extract it to a folder you can write to. Keep `Synapse X.exe` and `synapse_x_executor.dll` together.
 3. Run `Synapse X.exe`. The editor opens, and the console opens too while **Show Console** is on (the default).
 
-The executor payload is loaded from, in order:
-
-1. the file named by the `SYNAPSE_X_EXECUTOR_DLL` environment variable, when it exists;
-2. `synapse_x_executor.dll` next to `Synapse X.exe`;
-3. the first `synapse_x_executor*.dll` in `%LOCALAPPDATA%\Synapse X\payloads`.
+The executor DLL is loaded from `synapse_x_executor.dll` next to `Synapse X.exe`.
 
 Two command-line switches change what starts:
 
@@ -39,7 +35,6 @@ Everything is under `%LOCALAPPDATA%\Synapse X`:
 | `scripts\` | Scripts listed in the editor (`.lua`, `.luau`, `.txt`) |
 | `theme\` | `theme.json`, an optional `editor.html`, and `media\` for background files |
 | `workspace\` | Free-form folder, opened with the Workspace button |
-| `payloads\` | Optional copies of the executor DLL |
 | `lib\tabs\` | Saved editor tabs, one JSON file per tab |
 | `lib\settings.bin` | Saved settings, editor theme, appearance and account key |
 | `errors.log` | Script errors, appended by the app |
@@ -147,7 +142,7 @@ On startup Synapse X checks GitHub for a newer release and prompts when one exis
 | What you see | Cause | What to do |
 | --- | --- | --- |
 | `Open the Synapse X game first.` | No running Elixir client with a game window | Start the game, wait for its window, click Attach again |
-| `The executor payload is not installed. Put synapse_x_executor.dll next to the application or in %LOCALAPPDATA%\Synapse X\payloads.` | The executor DLL was not found | Put `synapse_x_executor.dll` next to `Synapse X.exe` |
+| `The executor DLL is not installed. Put synapse_x_executor.dll next to Synapse X.exe.` | The executor DLL was not found | Put `synapse_x_executor.dll` next to `Synapse X.exe` |
 | `Injection failed: OpenProcess failed: ...` | Synapse X may not open the game process | Run Synapse X at the same or higher elevation as the game, then retry |
 | `The embedded executor was mapped, but its control pipe did not respond.` | The DLL loaded but the executor did not answer | Restart the game and attach again |
 | `Fully close and reopen the game to load the updated executor.` | The game still has an older executor DLL loaded | Fully exit the game, reopen it, attach again |
