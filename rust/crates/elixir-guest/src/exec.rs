@@ -17,7 +17,7 @@ use elixir_win::guard;
 use elixir_win::k32;
 use elixir_win::types::PAGE_EXECUTE_READWRITE;
 
-use crate::abi::{LoadFn, NewThreadFn, ProtectedCallFn, ResumeFn, ThunkPage};
+use crate::abi::{LoadFn, ThunkPage};
 use crate::bytecode;
 use crate::capability_probe;
 use crate::layout::*;
@@ -113,7 +113,6 @@ pub struct DeferredTagContext {
     pub executor_globals: usize,
 }
 
-const CALLINFO_STRIDE: usize = 0x30;
 const MAX_CALLINFO_FRAMES: usize = 512;
 
 fn callinfo_index(base: usize, current: usize, limit: usize) -> Option<usize> {
@@ -1209,7 +1208,7 @@ impl VerifierPatch {
         if !write_raw(address, &SKIP_BYTECODE_VERIFIER) {
             return Err("could not patch verifier call".into());
         }
-        unsafe { k32::FlushInstructionCache(k32::GetCurrentProcess(), address as *const _, 5); }
+        unsafe { k32::FlushInstructionCache(k32::pseudo_handle(), address as *const _, 5); }
         Ok(patch)
     }
 }
@@ -1218,7 +1217,7 @@ impl Drop for VerifierPatch {
     fn drop(&mut self) {
         let _ = write_raw(self.address, &BYTECODE_VERIFIER_CALL);
         unsafe {
-            k32::FlushInstructionCache(k32::GetCurrentProcess(), self.address as *const _, 5);
+            k32::FlushInstructionCache(k32::pseudo_handle(), self.address as *const _, 5);
             let mut ignored = 0;
             k32::VirtualProtect(self.address as *mut _, 5, self.old_protection, &mut ignored);
         }
@@ -1275,13 +1274,21 @@ pub fn load_into_state(snapshot: &Snapshot, lua_state: usize, bytecode: &[u8], c
     load_into_state_format(snapshot, lua_state, bytecode, chunk, true, false)
 }
 
-                                                                            
-                                                                              
+fn chunk_name(chunk: &str, literal: bool) -> Vec<u8> {
+    let mut name = Vec::with_capacity(chunk.len() + 2);
+    if literal {
+        name.push(b'=');
+    }
+    name.extend_from_slice(chunk.as_bytes());
+    name.push(0);
+    name
+}
+
+                                                                             
                                                                                
+                                                                                
 pub fn load_into_state_with_environment(snapshot: &Snapshot, lua_state: usize,
     bytecode: &[u8], chunk: &str, environment: usize) -> Result<(), String> {
-    const PUSH_VALUE_RVA: usize = 0x236_45cc;                                       
-    const LUA_GLOBALSINDEX: i32 = -10002;
     if bytecode.is_empty() || chunk.as_bytes().contains(&0) {
         return Err("invalid chunk".into());
     }
@@ -1295,16 +1302,12 @@ pub fn load_into_state_with_environment(snapshot: &Snapshot, lua_state: usize,
         .ok_or("invalid guest stack bounds")?;
     let offset = top.checked_sub(stack).filter(|n| n % TVALUE_STRIDE == 0)
         .ok_or("invalid guest stack bounds")?;
-    struct Restore { state: usize, offset: usize, active: bool }
-    impl Drop for Restore {
-        fn drop(&mut self) { if self.active { let _ = restore_top(self.state, self.offset); } }
-    }
-    let mut restore = Restore { state: lua_state, offset, active: true };
+    let restore = TopRestore::new(lua_state, offset);
     let mut fault = 0;
     with_guest_fs(|| guard::guarded(|| unsafe {
         let push: unsafe extern "sysv64" fn(usize, i32) =
-            core::mem::transmute(snapshot.image_base + PUSH_VALUE_RVA);
-        push(lua_state, LUA_GLOBALSINDEX);
+            core::mem::transmute(snapshot.image_base + lua::PUSH_VALUE);
+        push(lua_state, lua::GLOBALS_INDEX);
     }, |code| { fault = code; }));
     if fault != 0 { return Err(format!("could not root the caller environment ({fault:#x})")); }
     let loaded_stack = read_ptr(lua_state + LS_STACK).filter(|&p| plausible_ptr(p))
@@ -1324,10 +1327,7 @@ pub fn load_into_state_with_environment(snapshot: &Snapshot, lua_state: usize,
     let environment_index = ((slot - base) / TVALUE_STRIDE + 1) as i32;
     let mut buffer = bytecode.to_vec();
     bytecode::remap_opcodes(&mut buffer)?;
-    let mut name = Vec::with_capacity(chunk.len() + 2);
-    name.push(b'=');
-    name.extend_from_slice(chunk.as_bytes());
-    name.push(0);
+    let name = chunk_name(chunk, true);
     let (status, fault, address, ip) = call_load_with_environment(
         snapshot.load, snapshot.image_base, lua_state, name.as_ptr() as usize,
         buffer.as_mut_ptr() as usize, buffer.len(), environment_index);
@@ -1360,7 +1360,7 @@ pub fn load_into_state_with_environment(snapshot: &Snapshot, lua_state: usize,
         || !restore_top(lua_state, offset + TVALUE_STRIDE) {
         return Err("could not release the loader environment stack slot".into());
     }
-    restore.active = false;
+    restore.disarm();
     Ok(())
 }
 
@@ -1383,11 +1383,7 @@ where F: FnOnce(usize) -> Result<(), String> {
         .ok_or("invalid guest stack before execute")?;
     let offset = top.checked_sub(stack).filter(|n| n % TVALUE_STRIDE == 0)
         .ok_or("invalid guest stack before execute")?;
-    struct Restore { state: usize, offset: usize, active: bool }
-    impl Drop for Restore {
-        fn drop(&mut self) { if self.active { let _ = restore_top(self.state, self.offset); } }
-    }
-    let mut restore = Restore { state: lua_state, offset, active: true };
+    let restore = TopRestore::new(lua_state, offset);
     if environment != 0 {
         load_into_state_with_environment(snapshot, lua_state, bytecode, chunk, environment)?;
     } else {
@@ -1446,7 +1442,7 @@ where F: FnOnce(usize) -> Result<(), String> {
     if !restore_top(lua_state, offset) {
         return Err("foreign VM result slot could not be released".into());
     }
-    restore.active = false;
+    restore.disarm();
     if !queued { return Err("Actor task was not queued".into()); }
     Ok(())
 }
@@ -1509,10 +1505,7 @@ fn load_into_state_format(snapshot: &Snapshot, lua_state: usize, bytecode: &[u8]
     // verbatim name is exactly what stock loadstring would hand to luau_load,
     // where only '=' and '@' prefixes are special and everything else is
     // rendered as [string "..."].
-    let mut name = Vec::with_capacity(chunk.len() + 2);
-    if literal_name { name.push(b'='); }
-    name.extend_from_slice(chunk.as_bytes());
-    name.push(0);
+    let name = chunk_name(chunk, literal_name);
 
     // User and loadstring chunks run against the per-thread script view so
     // getfenv() never aliases getgenv(); bootstrap stages keep the executor env.
@@ -1611,26 +1604,6 @@ fn load_into_state_format(snapshot: &Snapshot, lua_state: usize, bytecode: &[u8]
                                                                                
                                                                               
                                             
-#[allow(dead_code)]
-fn call_pcall(
-    thunk: usize,
-    lua_state: usize,
-    nresults: i32,
-) -> (i32, u32, usize, usize) {
-    let mut fault: u32 = 0;
-    let status = guard::guarded(
-        || unsafe {
-            let function: ProtectedCallFn = core::mem::transmute(thunk);
-            function(lua_state, 0, nresults, 0)
-        },
-        |code| {
-            fault = code;
-            FAULT_IN_CALL
-        },
-    );
-    let (_, address, instruction) = if fault != 0 { guard::last_fault_detail() } else { (0, 0, 0) };
-    (status, fault, address, instruction)
-}
 
 #[repr(C)]
 struct CallS { func: usize, nresults: i32, padding: i32 }
@@ -1695,10 +1668,7 @@ fn run(snapshot: &Snapshot, bytecode: &[u8], chunk: &str, mode: OpcodeMode) -> O
         notes.push(format!("identity untouched (extra={extra:#x})"));
     }
 
-    let mut name: Vec<u8> = Vec::with_capacity(chunk.len() + 2);
-    name.push(b'=');
-    name.extend_from_slice(chunk.as_bytes());
-    name.push(0);
+    let name = chunk_name(chunk, true);
 
     let attempts: Vec<OpcodeMode> = match mode {
         OpcodeMode::Auto => vec![OpcodeMode::Wire],
@@ -1774,19 +1744,17 @@ fn run(snapshot: &Snapshot, bytecode: &[u8], chunk: &str, mode: OpcodeMode) -> O
             notes.push(format!("restored guest FS base {fs_recoveries} time(s) during load"));
         }
         if status == FAULT_IN_LOAD {
-            notes.push(format!(
+            let message = format!(
                 "luau_load faulted ({}, data={fault_address:#x}, at {}, fs_base={:#x}, fs_entry={:#x}, fs_call={:#x})",
                 hex(fault),
                 describe_ip(fault_ip, snapshot.image_base),
                 guard::last_fault_fs_base(),
                 LAST_FS_ENTRY.with(|slot| slot.get()),
                 LAST_FS_GUEST.with(|slot| slot.get())
-            ));
-                                                                                     
+            );
+            notes.push(message.clone());
             return Outcome { ok: false, faulted: true,
-                diagnostic: format!("luau_load faulted ({}, data={fault_address:#x}, at {}, fs_base={:#x}, fs_entry={:#x}, fs_call={:#x})", hex(fault), describe_ip(fault_ip, snapshot.image_base), guard::last_fault_fs_base(), LAST_FS_ENTRY.with(|slot| slot.get()), LAST_FS_GUEST.with(|slot| slot.get())),
-                returned: String::new(), notes };
-
+                diagnostic: message, returned: String::new(), notes };
         }
         if status == 0 {
             if script_environment != 0 {
@@ -1835,7 +1803,7 @@ fn run(snapshot: &Snapshot, bytecode: &[u8], chunk: &str, mode: OpcodeMode) -> O
                 "  slot [{ }] tag+8={:?} tag+0xc={:?} | slot+0x10 [{ }] tag+8={:?} tag+0xc={:?}",
                 dump(&here),
                 read_u32(slot + 0x08),
-                read_u32(slot + 0x0C),
+                read_u32(slot + TVALUE_TAG),
                 dump(&above),
                 read_u32(slot + 0x18),
                 read_u32(slot + 0x1C)
@@ -2018,12 +1986,9 @@ fn run(snapshot: &Snapshot, bytecode: &[u8], chunk: &str, mode: OpcodeMode) -> O
         notes.push("engine and Luau identity-8 context entered for user pcall".into());
     }
     let pcall_started = Instant::now();
-    let (status, fault, fault_address, fault_ip) = if let Some(scope) = identity_scope.as_mut() {
-        let _active = ActiveIdentityReset::new(scope);
-        call_direct_pcall(snapshot, function_slot)
-    } else {
-        call_direct_pcall(snapshot, function_slot)
-    };
+    let active_identity = identity_scope.as_mut().map(ActiveIdentityReset::new);
+    let (status, fault, fault_address, fault_ip) = call_direct_pcall(snapshot, function_slot);
+    drop(active_identity);
     notes.push(format!("timing guest_pcall_ms={} elapsed_ms={}",
         pcall_started.elapsed().as_millis(), run_started.elapsed().as_millis()));
                                                                           
@@ -2142,230 +2107,31 @@ fn run(snapshot: &Snapshot, bytecode: &[u8], chunk: &str, mode: OpcodeMode) -> O
                                                                                  
                                                                                 
                                                 
-#[allow(dead_code)]
-fn run_on_coroutine(
-    snapshot: &Snapshot,
-    bytecode: &[u8],
-    chunk: &str,
-    mode: OpcodeMode,
-) -> Option<Outcome> {
-    let mut notes: Vec<String> = Vec::new();
-    let lua_state = snapshot.lua_state;
-
-    let mut thread_fault: u32 = 0;
-    let thread = guard::guarded(
-        || unsafe {
-            let function: NewThreadFn = core::mem::transmute(snapshot.new_thread);
-            function(lua_state)
-        },
-        |code| {
-            thread_fault = code;
-            0usize
-        },
-    );
-    let mut thread = thread;
-    let mut used = "lua_newthread";
-    if !plausible_ptr(thread) {
-        let mut alt_fault: u32 = 0;
-        thread = guard::guarded(
-            || unsafe {
-                let function: NewThreadFn = core::mem::transmute(snapshot.new_thread_alt);
-                function(lua_state)
-            },
-            |code| {
-                alt_fault = code;
-                0usize
-            },
-        );
-        used = "luaE_newthread";
-        notes.push(format!(
-            "lua_newthread gave {thread:#x} (fault {thread_fault:#x}); luaE_newthread fault {alt_fault:#x}"
-        ));
-        if !plausible_ptr(thread) {
-            return Some(Outcome {
-                ok: false,
-                faulted: thread_fault != 0 || alt_fault != 0,
-                diagnostic: format!(
-                    "could not create a coroutine: lua_newthread fault {thread_fault:#x}, luaE_newthread fault {alt_fault:#x}"
-                ),
-                returned: String::new(),
-                notes,
-            });
-        }
-    }
-    notes.push(format!(
-        "coroutine {thread:#x} created via {used} (fault={thread_fault:#x})"
-    ));
-
-    if let Err(reason) = validate_thread(thread) {
-        notes.push(format!("coroutine state rejected: {reason}"));
-        return Some(Outcome {
-            ok: false,
-            faulted: false,
-            diagnostic: format!("coroutine state rejected: {reason}"),
-            returned: String::new(),
-            notes,
-        });
-    }
-
-    let mut name: Vec<u8> = Vec::with_capacity(chunk.len() + 2);
-    name.push(b'=');
-    name.extend_from_slice(chunk.as_bytes());
-    name.push(0);
-
-    let attempts: Vec<OpcodeMode> = match mode {
-        OpcodeMode::Auto => vec![OpcodeMode::Wire, OpcodeMode::Raw],
-        other => vec![other],
-    };
-
-    let mut loaded = false;
-    let mut saw_fault = false;
-    let mut last_status = 0i32;
-
-    for attempt in attempts {
-        let forum = read_ptr_or(thread + LS_TOP, 0);
-        let mut buffer = bytecode.to_vec();
-        match attempt {
-            OpcodeMode::Raw => notes.push("encoding=raw".into()),
-            OpcodeMode::Wire => match bytecode::remap_opcodes(&mut buffer) {
-                Ok(stats) => notes.push(format!(
-                    "encoding=wire protos={} instructions={} highest_op={}",
-                    stats.prototypes, stats.instructions, stats.highest_opcode
-                )),
-                Err(reason) => {
-                    notes.push(format!("encoding=wire failed: {reason}"));
-                    continue;
-                }
-            },
-            OpcodeMode::Auto => unreachable!("auto expands to concrete attempts"),
-        }
-
-        let (status, fault, address, ip) = call_load(
-            snapshot.load,
-            snapshot.image_base,
-            thread,
-            name.as_ptr() as usize,
-            buffer.as_mut_ptr() as usize,
-            buffer.len(),
-        );
-        if status == FAULT_IN_LOAD {
-            saw_fault = true;
-            notes.push(format!(
-                "luau_load faulted ({}, data={address:#x}, at {}, fs_base={:#x})",
-                hex(fault),
-                describe_ip(ip, snapshot.image_base),
-                guard::last_fault_fs_base()
-            ));
-            let _ = write_ptr(thread + LS_TOP, forum);
-            continue;
-        }
-        if status == 0 {
-            let top = read_ptr_or(thread + LS_TOP, 0);
-            let pushed = top.wrapping_sub(forum);
-            let tag = value_tag(forum);
-            notes.push(format!(
-                "luau_load=0 pushed={pushed:#x} slot={forum:#x} tag={tag}"
-            ));
-            if pushed == TVALUE_STRIDE {
-                loaded = true;
-                break;
-            }
-            let _ = write_ptr(thread + LS_TOP, forum);
-            break;
-        }
-        last_status = status;
-        notes.push(format!("luau_load={status}"));
-        let _ = write_ptr(thread + LS_TOP, forum);
-    }
-
-    if !loaded {
-        return Some(Outcome {
-            ok: false,
-            faulted: saw_fault,
-            diagnostic: format!("guest rejected the chunk (loader status {last_status})"),
-            returned: String::new(),
-            notes,
-        });
-    }
-
-    let slot = read_ptr_or(thread + LS_TOP, 0).wrapping_sub(TVALUE_STRIDE);
-                                                                                  
-                                                  
-    let (mut status, mut fault, mut address, mut ip) = call_pcall(snapshot.lua_pcall, thread, 1);
-    notes.push(format!(
-        "luaB_pcall on the coroutine: status={status} fault={} data={address:#x} at {}",
-        hex(fault),
-        describe_ip(ip, snapshot.image_base)
-    ));
-    if status == FAULT_IN_CALL {
-        let (status2, fault2, address2, ip2) = call_resume(snapshot.resume, thread, lua_state);
-        notes.push(format!(
-            "resume fallback: status={status2} fault={} data={address2:#x} at {}",
-            hex(fault2),
-            describe_ip(ip2, snapshot.image_base)
-        ));
-        status = status2;
-        fault = fault2;
-        address = address2;
-        ip = ip2;
-    }
-    if status == FAULT_IN_CALL {
-        notes.push(format!(
-            "resume faulted ({}, data={address:#x}, at {})",
-            hex(fault),
-            describe_ip(ip, snapshot.image_base)
-        ));
-        return Some(Outcome {
-            ok: false,
-            faulted: true,
-            diagnostic: format!(
-                "fault while resuming the chunk: {} reading {address:#x} at {}",
-                hex(fault),
-                describe_ip(ip, snapshot.image_base)
-            ),
-            returned: String::new(),
-            notes,
-        });
-    }
-
-    let returned = describe_value(slot);
-    notes.push(format!("resume={status} returned={returned:?}"));
-
-    if status != 0 {
-        return Some(Outcome {
-            ok: false,
-            faulted: false,
-            diagnostic: format!("chunk raised (resume status {status}): {returned}"),
-            returned,
-            notes,
-        });
-    }
-
-    Some(Outcome {
-        ok: true,
-        faulted: false,
-        diagnostic: returned.clone(),
-        returned,
-        notes,
-    })
-}
 
                                                                
-#[allow(dead_code)]
-fn call_resume(thunk: usize, thread: usize, from: usize) -> (i32, u32, usize, usize) {
-    let mut fault: u32 = 0;
-    let status = guard::guarded(
-        || unsafe {
-            let function: ResumeFn = core::mem::transmute(thunk);
-            function(thread, from, 0)
-        },
-        |code| {
-            fault = code;
-            FAULT_IN_CALL
-        },
-    );
-    let (_, address, instruction) = if fault != 0 { guard::last_fault_detail() } else { (0, 0, 0) };
-    (status, fault, address, instruction)
+
+struct TopRestore {
+    state: usize,
+    offset: usize,
+    active: bool,
+}
+
+impl TopRestore {
+    fn new(state: usize, offset: usize) -> Self {
+        Self { state, offset, active: true }
+    }
+
+    fn disarm(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TopRestore {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = restore_top(self.state, self.offset);
+        }
+    }
 }
 
                                                                        
@@ -2439,10 +2205,7 @@ pub fn probe_load(bytecode: &[u8], chunk: &str) -> String {
     let lua_state = snapshot.lua_state;
     let mut report = String::new();
 
-    let mut name: Vec<u8> = Vec::with_capacity(chunk.len() + 2);
-    name.push(b'=');
-    name.extend_from_slice(chunk.as_bytes());
-    name.push(0);
+    let name = chunk_name(chunk, true);
 
     for attempt in [OpcodeMode::Wire, OpcodeMode::Raw] {
         let mut buffer = bytecode.to_vec();
@@ -2510,7 +2273,7 @@ pub fn probe_load(bytecode: &[u8], chunk: &str) -> String {
             report.push_str(&format!(
                 "  tag@+8={:?} tag@+0xc={:?}\n",
                 read_u32(slot + 0x08),
-                read_u32(slot + 0x0C)
+                read_u32(slot + TVALUE_TAG)
             ));
             if status == 0 {
                 let closure = read_ptr_or(slot, 0);

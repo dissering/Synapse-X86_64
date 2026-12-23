@@ -111,6 +111,21 @@ pub(crate) struct SchedulerItem {
     pub(crate) wait_started: f64,
 }
 
+impl SchedulerItem {
+    fn new(sequence: u64) -> Self {
+        Self {
+            sequence,
+            thread_id: 0,
+            co: None,
+            args_root_key: 0,
+            args_count: 0,
+            co_root_key: 0,
+            task_wait: false,
+            wait_started: 0.0,
+        }
+    }
+}
+
 pub(crate) struct Timer {
     pub(crate) due: f64,
     pub(crate) item: SchedulerItem,
@@ -135,8 +150,7 @@ impl Ord for Timer {
         // Reversed: BinaryHeap is a max-heap but the earliest deadline wins.
         other
             .due
-            .partial_cmp(&self.due)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&self.due)
             .then_with(|| other.item.sequence.cmp(&self.item.sequence))
     }
 }
@@ -179,6 +193,14 @@ impl SchedulerImpl {
         self.timers.push(Timer { due, item });
     }
 
+    pub(crate) fn queue(&mut self, now: f64, delay: f64, item: SchedulerItem) {
+        if delay <= 0.0 {
+            self.push_ready(item);
+        } else {
+            self.push_timer(now + delay, item);
+        }
+    }
+
     pub(crate) fn move_due_timers(&mut self, now: f64) {
         while self.timers.peek().is_some_and(|t| t.due <= now) {
             if let Some(timer) = self.timers.pop() {
@@ -203,6 +225,7 @@ pub(crate) struct BridgeState {
     pub(crate) active_root_keys: HashSet<u64>,
     pub(crate) next_root_key: u64,
     pub(crate) root_count: usize,
+    pub(crate) instance_members: HashSet<String>,
     pub(crate) instance_metatable: Option<GcRef>,
     pub(crate) signal_metatable: Option<GcRef>,
     pub(crate) connection_metatable: Option<GcRef>,
@@ -254,6 +277,7 @@ impl BridgeState {
             active_root_keys: HashSet::new(),
             next_root_key: 1,
             root_count: 0,
+            instance_members: HashSet::new(),
             instance_metatable: None,
             signal_metatable: None,
             connection_metatable: None,
@@ -397,10 +421,6 @@ fn build_class_hierarchy() -> HashMap<String, String> {
 // Small text and validation helpers
 // ---------------------------------------------------------------------------
 
-pub(crate) fn lower_ascii(text: &str) -> String {
-    text.to_ascii_lowercase()
-}
-
 pub(crate) fn is_valid_class_name(text: &str) -> bool {
     if text.is_empty() || text.len() > MAX_CLASS_LENGTH {
         return false;
@@ -459,7 +479,7 @@ pub(crate) fn escape_quoted_name(name: &str) -> String {
 }
 
 pub(crate) fn find_named_in_subtree(root: &Instance, wanted: &str) -> Option<Instance> {
-    if root.name() == wanted {
+    if root.name_is(wanted) {
         return Some(root.clone());
     }
     let mut queue: Vec<Instance> = root.children();
@@ -467,7 +487,7 @@ pub(crate) fn find_named_in_subtree(root: &Instance, wanted: &str) -> Option<Ins
     while index < queue.len() {
         let node = queue[index].clone();
         index += 1;
-        if node.name() == wanted {
+        if node.name_is(wanted) {
             return Some(node);
         }
         queue.extend(node.children());
@@ -481,14 +501,17 @@ pub(crate) fn find_named_in_subtree(root: &Instance, wanted: &str) -> Option<Ins
 
 pub(crate) fn log(shared: &Shared, line: impl Into<String>) {
     let line = line.into();
-    let mut state = shared.borrow_mut();
+    let mut borrowed = shared.borrow_mut();
+    let state = &mut *borrowed;
     if state.logs.len() >= state.log_limit {
         let drop_count = state.log_limit / 4;
         state.logs.drain(0..drop_count);
     }
-    state.logs.push(line.clone());
+    state.logs.push(line);
     if let Some(handler) = state.log_handler.as_mut() {
-        handler(&line);
+        if let Some(last) = state.logs.last() {
+            handler(last);
+        }
     }
 }
 
@@ -496,15 +519,19 @@ pub(crate) fn log(shared: &Shared, line: impl Into<String>) {
 // GC roots
 // ---------------------------------------------------------------------------
 
+fn store_root(vm: &mut VMState, roots: GcRef, key: u64, value: Value) {
+    if let Some(table) = vm.table_mut(roots) {
+        table.raw_set(Value::Number(key as f64), value);
+    }
+}
+
 pub(crate) fn root_value(shared: &Shared, vm: &mut VMState, value: Value) -> u64 {
     let mut state = shared.borrow_mut();
     let key = state.next_root_key;
     state.next_root_key += 1;
     state.active_root_keys.insert(key);
     let roots = state.roots;
-    if let Some(table) = vm.table_mut(roots) {
-        table.raw_set(Value::Number(key as f64), value);
-    }
+    store_root(vm, roots, key, value);
     vm.write_barrier_val(roots, value);
     state.root_count += 1;
     key
@@ -519,9 +546,7 @@ pub(crate) fn update_root(shared: &Shared, vm: &mut VMState, key: u64, value: Va
         return;
     }
     let roots = state.roots;
-    if let Some(table) = vm.table_mut(roots) {
-        table.raw_set(Value::Number(key as f64), value);
-    }
+    store_root(vm, roots, key, value);
     vm.write_barrier_val(roots, value);
 }
 
@@ -544,9 +569,7 @@ pub(crate) fn release_root(shared: &Shared, vm: &mut VMState, key: u64) {
     let mut state = shared.borrow_mut();
     if state.active_root_keys.remove(&key) {
         let roots = state.roots;
-        if let Some(table) = vm.table_mut(roots) {
-            table.raw_set(Value::Number(key as f64), Value::Nil);
-        }
+        store_root(vm, roots, key, Value::Nil);
         state.root_count = state.root_count.saturating_sub(1);
     }
 }
@@ -571,7 +594,11 @@ fn encode_payload(values: &[u64]) -> UserdataPayload {
     UserdataPayload::Bytes(bytes)
 }
 
-pub(crate) fn decode_payload(vm: &VMState, userdata: GcRef, tag: i32) -> Option<Vec<u64>> {
+pub(crate) fn decode_payload<const N: usize>(
+    vm: &VMState,
+    userdata: GcRef,
+    tag: i32,
+) -> Option<[u64; N]> {
     let object = vm.userdata(userdata)?;
     if object.tag != tag {
         return None;
@@ -579,14 +606,14 @@ pub(crate) fn decode_payload(vm: &VMState, userdata: GcRef, tag: i32) -> Option<
     let UserdataPayload::Bytes(bytes) = &object.payload else {
         return None;
     };
-    if bytes.len() % 8 != 0 || bytes.is_empty() {
+    if bytes.len() != N * 8 {
         return None;
     }
-    let mut out = Vec::with_capacity(bytes.len() / 8);
-    for chunk in bytes.chunks_exact(8) {
+    let mut out = [0u64; N];
+    for (slot, chunk) in out.iter_mut().zip(bytes.chunks_exact(8)) {
         let mut raw = [0u8; 8];
         raw.copy_from_slice(chunk);
-        out.push(u64::from_le_bytes(raw));
+        *slot = u64::from_le_bytes(raw);
     }
     Some(out)
 }
@@ -596,6 +623,16 @@ fn userdata_of(value: Value) -> Option<GcRef> {
         Value::Userdata(r) => Some(r),
         _ => None,
     }
+}
+
+/// Build a tagged userdata handle with its metatable installed.
+fn new_handle(vm: &mut VMState, metatable: GcRef, tag: i32, payload: &[u64]) -> GcRef {
+    let userdata = vm.new_userdata(encode_payload(payload), 0, tag);
+    if let Some(object) = vm.userdata_mut(userdata) {
+        object.metatable = Some(metatable);
+    }
+    vm.write_barrier(userdata, metatable);
+    userdata
 }
 
 // ---------------------------------------------------------------------------
@@ -695,44 +732,19 @@ pub(crate) fn instance_value(shared: &Shared, vm: &mut VMState, instance: &Insta
     if let Some(userdata) = instance.0.userdata.get() {
         return Value::Userdata(userdata);
     }
-    let mut state = shared.borrow_mut();
-    let owner = state.bridge_id;
-    let id = instance.id();
-    let metatable = state.meta_instance();
-    let encoded = encode_payload(&[owner, id]);
-    let userdata = vm.new_userdata(encoded, 0, TAG_INSTANCE);
-    if let Some(object) = vm.userdata_mut(userdata) {
-        object.metatable = Some(metatable);
-    }
-    vm.write_barrier(userdata, metatable);
-    instance.0.userdata.set(Some(userdata));
-    let root = {
-        let key = state.next_root_key;
-        state.next_root_key += 1;
-        state.active_root_keys.insert(key);
-        let roots = state.roots;
-        if let Some(table) = vm.table_mut(roots) {
-            table.raw_set(Value::Number(key as f64), Value::Userdata(userdata));
-        }
-        vm.write_barrier_val(roots, Value::Userdata(userdata));
-        state.root_count += 1;
-        key
+    let (metatable, owner, id) = {
+        let state = shared.borrow();
+        (state.meta_instance(), state.bridge_id, instance.id())
     };
+    let userdata = new_handle(vm, metatable, TAG_INSTANCE, &[owner, id]);
+    instance.0.userdata.set(Some(userdata));
+    let root = root_value(shared, vm, Value::Userdata(userdata));
     instance.0.userdata_root_key.set(root);
     Value::Userdata(userdata)
 }
 
 pub(crate) fn instance_from_value(shared: &Shared, vm: &VMState, value: Value) -> Option<Instance> {
-    let userdata = userdata_of(value)?;
-    let payload = decode_payload(vm, userdata, TAG_INSTANCE)?;
-    let [owner, id] = payload.as_slice() else {
-        return None;
-    };
-    let state = shared.borrow();
-    if *owner != state.bridge_id {
-        return None;
-    }
-    let instance = state.instances.get(id)?.clone();
+    let instance = instance_from_handle(shared, vm, value)?;
     if instance.is_destroyed() {
         return None;
     }
@@ -745,15 +757,12 @@ pub(crate) fn instance_from_handle(
     value: Value,
 ) -> Option<Instance> {
     let userdata = userdata_of(value)?;
-    let payload = decode_payload(vm, userdata, TAG_INSTANCE)?;
-    let [owner, id] = payload.as_slice() else {
-        return None;
-    };
+    let [owner, id] = decode_payload::<2>(vm, userdata, TAG_INSTANCE)?;
     let state = shared.borrow();
-    if *owner != state.bridge_id {
+    if owner != state.bridge_id {
         return None;
     }
-    state.instances.get(id).cloned()
+    state.instances.get(&id).cloned()
 }
 
 pub(crate) fn signal_value(shared: &Shared, vm: &mut VMState, signal: &Signal) -> Value {
@@ -763,44 +772,25 @@ pub(crate) fn signal_value(shared: &Shared, vm: &mut VMState, signal: &Signal) -
     if let Some(userdata) = signal.0.userdata.get() {
         return Value::Userdata(userdata);
     }
-    let mut state = shared.borrow_mut();
-    let owner = state.bridge_id;
-    let id = signal.id();
-    let metatable = state.meta_signal();
-    let encoded = encode_payload(&[owner, id]);
-    let userdata = vm.new_userdata(encoded, 0, TAG_SIGNAL);
-    if let Some(object) = vm.userdata_mut(userdata) {
-        object.metatable = Some(metatable);
-    }
-    vm.write_barrier(userdata, metatable);
-    signal.0.userdata.set(Some(userdata));
-    let root = {
-        let key = state.next_root_key;
-        state.next_root_key += 1;
-        state.active_root_keys.insert(key);
-        let roots = state.roots;
-        if let Some(table) = vm.table_mut(roots) {
-            table.raw_set(Value::Number(key as f64), Value::Userdata(userdata));
-        }
-        vm.write_barrier_val(roots, Value::Userdata(userdata));
-        state.root_count += 1;
-        key
+    let (metatable, owner, id) = {
+        let state = shared.borrow();
+        (state.meta_signal(), state.bridge_id, signal.id())
     };
+    let userdata = new_handle(vm, metatable, TAG_SIGNAL, &[owner, id]);
+    signal.0.userdata.set(Some(userdata));
+    let root = root_value(shared, vm, Value::Userdata(userdata));
     signal.0.userdata_root_key.set(root);
     Value::Userdata(userdata)
 }
 
 pub(crate) fn signal_from_value(shared: &Shared, vm: &VMState, value: Value) -> Option<Signal> {
     let userdata = userdata_of(value)?;
-    let payload = decode_payload(vm, userdata, TAG_SIGNAL)?;
-    let [owner, id] = payload.as_slice() else {
-        return None;
-    };
+    let [owner, id] = decode_payload::<2>(vm, userdata, TAG_SIGNAL)?;
     let state = shared.borrow();
-    if *owner != state.bridge_id {
+    if owner != state.bridge_id {
         return None;
     }
-    state.signals.get(id).cloned()
+    state.signals.get(&id).cloned()
 }
 
 pub(crate) fn connection_value(
@@ -811,35 +801,24 @@ pub(crate) fn connection_value(
     if let Some(userdata) = connection.0.userdata.get() {
         return Value::Userdata(userdata);
     }
-    let signal = connection.signal();
-    let Some(signal) = signal else {
+    let Some(signal) = connection.signal() else {
         return Value::Nil;
     };
     if signal.owner_id() != shared.borrow().bridge_id {
         return Value::Nil;
     }
-    let mut state = shared.borrow_mut();
-    let owner = state.bridge_id;
-    let metatable = state.meta_connection();
-    let encoded = encode_payload(&[owner, signal.id(), connection.id()]);
-    let userdata = vm.new_userdata(encoded, 0, TAG_CONNECTION);
-    if let Some(object) = vm.userdata_mut(userdata) {
-        object.metatable = Some(metatable);
-    }
-    vm.write_barrier(userdata, metatable);
-    connection.0.userdata.set(Some(userdata));
-    let root = {
-        let key = state.next_root_key;
-        state.next_root_key += 1;
-        state.active_root_keys.insert(key);
-        let roots = state.roots;
-        if let Some(table) = vm.table_mut(roots) {
-            table.raw_set(Value::Number(key as f64), Value::Userdata(userdata));
-        }
-        vm.write_barrier_val(roots, Value::Userdata(userdata));
-        state.root_count += 1;
-        key
+    let (metatable, owner) = {
+        let state = shared.borrow();
+        (state.meta_connection(), state.bridge_id)
     };
+    let userdata = new_handle(
+        vm,
+        metatable,
+        TAG_CONNECTION,
+        &[owner, signal.id(), connection.id()],
+    );
+    connection.0.userdata.set(Some(userdata));
+    let root = root_value(shared, vm, Value::Userdata(userdata));
     connection.0.userdata_root_key.set(root);
     Value::Userdata(userdata)
 }
@@ -850,45 +829,34 @@ pub(crate) fn connection_from_value(
     value: Value,
 ) -> Option<Connection> {
     let userdata = userdata_of(value)?;
-    let payload = decode_payload(vm, userdata, TAG_CONNECTION)?;
-    let [owner, signal_id, connection_id] = payload.as_slice() else {
-        return None;
-    };
+    let [owner, signal_id, connection_id] = decode_payload::<3>(vm, userdata, TAG_CONNECTION)?;
     let state = shared.borrow();
-    if *owner != state.bridge_id {
+    if owner != state.bridge_id {
         return None;
     }
     state
         .signals
-        .get(signal_id)?
-        .find_connection(*connection_id)
+        .get(&signal_id)?
+        .find_connection(connection_id)
 }
 
 pub(crate) fn drawing_value(shared: &Shared, vm: &mut VMState, drawing_id: u64) -> Value {
-    let state = shared.borrow();
-    let metatable = state.meta_drawing();
-    let owner = state.bridge_id;
-    drop(state);
-    let encoded = encode_payload(&[owner, drawing_id]);
-    let userdata = vm.new_userdata(encoded, 0, TAG_DRAWING);
-    if let Some(object) = vm.userdata_mut(userdata) {
-        object.metatable = Some(metatable);
-    }
-    vm.write_barrier(userdata, metatable);
+    let (metatable, owner) = {
+        let state = shared.borrow();
+        (state.meta_drawing(), state.bridge_id)
+    };
+    let userdata = new_handle(vm, metatable, TAG_DRAWING, &[owner, drawing_id]);
     Value::Userdata(userdata)
 }
 
 pub(crate) fn drawing_from_value(shared: &Shared, vm: &VMState, value: Value) -> Option<u64> {
     let userdata = userdata_of(value)?;
-    let payload = decode_payload(vm, userdata, TAG_DRAWING)?;
-    let [owner, drawing_id] = payload.as_slice() else {
-        return None;
-    };
+    let [owner, drawing_id] = decode_payload::<2>(vm, userdata, TAG_DRAWING)?;
     let state = shared.borrow();
-    if *owner != state.bridge_id {
+    if owner != state.bridge_id {
         return None;
     }
-    state.drawing.objects.get(drawing_id).map(|d| d.id)
+    state.drawing.objects.get(&drawing_id).map(|d| d.id)
 }
 
 // ---------------------------------------------------------------------------
@@ -938,16 +906,10 @@ pub(crate) fn is_public_signal_name(name: &str) -> bool {
     )
 }
 
-pub(crate) fn is_reserved_member_name(shared: &Shared, vm: &mut VMState, name: &str) -> bool {
-    if name == "ClassName" {
-        return true;
-    }
-    if is_public_signal_name(name) {
-        return true;
-    }
-    let methods = shared.borrow().methods;
-    let key = vm.intern_str(&format!("instance:{name}"));
-    !vm.table_get(methods, Value::String(key)).is_nil()
+pub(crate) fn is_reserved_member_name(shared: &Shared, name: &str) -> bool {
+    name == "ClassName"
+        || is_public_signal_name(name)
+        || shared.borrow().instance_members.contains(name)
 }
 
 pub(crate) fn default_value_for_class(
@@ -965,9 +927,8 @@ pub(crate) fn default_value_for_class(
         }
     }
 
-    let mut current = class_name.to_string();
+    let mut class = class_name;
     for _ in 0..64 {
-        let class = current.as_str();
         if class == "Instance" {
             if property == "Archivable" {
                 return Some(ReflectionVariant::make_bool(true));
@@ -1145,7 +1106,7 @@ pub(crate) fn default_value_for_class(
             return found;
         }
         match parents.get(class) {
-            Some(parent) => current = parent.clone(),
+            Some(parent) => class = parent,
             None => break,
         }
     }
@@ -1171,7 +1132,7 @@ pub(crate) fn get_property(
     if let Some(value) = instance.0.properties.borrow().get(name) {
         return Some(value.clone());
     }
-    default_value_for_class(shared, &instance.class_name(), name)
+    default_value_for_class(shared, instance.class_name_str(), name)
 }
 
 pub(crate) fn fire_property_changed(
@@ -1220,7 +1181,7 @@ pub(crate) fn set_property(
         if value.string_value.len() > MAX_NAME_LENGTH {
             return Err(Error::new(format!("Name exceeds {MAX_NAME_LENGTH} bytes")));
         }
-        if instance.name() != value.string_value {
+        if !instance.name_is(&value.string_value) {
             *instance.0.name.borrow_mut() = value.string_value.clone();
             notify_child_waiters(shared, vm, instance);
             fire_property_changed(shared, vm, instance, "Name", caller);
@@ -1237,7 +1198,7 @@ pub(crate) fn set_property(
             _ => Err(Error::new("Parent must be an Instance or nil")),
         };
     }
-    if is_reserved_member_name(shared, vm, name) {
+    if is_reserved_member_name(shared, name) {
         return Err(Error::new(format!("property '{name}' is read-only")));
     }
     if value.kind == crate::variant::VariantKind::Nil {
@@ -1566,7 +1527,7 @@ pub(crate) fn signal_fire(
     let main = vm.main_thread();
     let caller = caller.unwrap_or(main);
     let order = signal.0.connection_order.borrow().clone();
-    let label = format!("signal '{}' callback error: ", signal.name());
+    let mut label: Option<String> = None;
     for connection_id in order {
         let Some(connection) = signal.find_connection(connection_id) else {
             continue;
@@ -1600,22 +1561,26 @@ pub(crate) fn signal_fire(
             );
             continue;
         }
-        invoke_callback_detached(shared, vm, Some(caller), callback, args, &label);
+        invoke_callback_detached(
+            shared,
+            vm,
+            Some(caller),
+            callback,
+            args,
+            label.get_or_insert_with(|| format!("signal '{}' callback error: ", signal.name())),
+        );
     }
+    let connections = signal.0.connections.borrow();
     signal.0.connection_order.borrow_mut().retain(|id| {
-        signal
-            .find_connection(*id)
+        connections
+            .get(id)
             .is_some_and(|connection| connection.connected())
     });
+    drop(connections);
 
     let waiters = std::mem::take(&mut *signal.0.waiters.borrow_mut());
     for waiter in waiters {
-        let coroutine_value = get_root(shared, vm, waiter.coroutine_root_key);
-        let waiting = match coroutine_value {
-            Value::Coroutine(r) => Some(r),
-            _ => None,
-        };
-        if let Some(target) = waiting {
+        if let Value::Coroutine(target) = get_root(shared, vm, waiter.coroutine_root_key) {
             let suspended = vm
                 .coroutine(target)
                 .is_some_and(|c| c.status == CoStatus::Suspended);
@@ -1795,18 +1760,11 @@ pub(crate) fn schedule_callable(
         }
     }
     let delay = sanitize_wait_seconds(delay_seconds);
-    let current = shared.borrow().scheduler.now();
-    let sequence = shared.borrow_mut().scheduler.reserve_sequence();
-    let mut item = SchedulerItem {
-        sequence,
-        thread_id: 0,
-        co: None,
-        args_root_key: 0,
-        args_count: 0,
-        co_root_key: 0,
-        task_wait: false,
-        wait_started: 0.0,
+    let (current, sequence) = {
+        let mut state = shared.borrow_mut();
+        (state.scheduler.now(), state.scheduler.reserve_sequence())
     };
+    let mut item = SchedulerItem::new(sequence);
     match callable {
         Value::Coroutine(co) => {
             let suspended = vm
@@ -1838,14 +1796,7 @@ pub(crate) fn schedule_callable(
     item.args_root_key = args_root;
     item.args_count = args_count;
     let thread_id = item.thread_id;
-    {
-        let mut state = shared.borrow_mut();
-        if delay <= 0.0 {
-            state.scheduler.push_ready(item);
-        } else {
-            state.scheduler.push_timer(current + delay, item);
-        }
-    }
+    shared.borrow_mut().scheduler.queue(current, delay, item);
     vm.pop_temp_root(rooted);
     Some(thread_id)
 }
@@ -1871,17 +1822,13 @@ pub(crate) fn schedule_resume(
         }
     }
     let thread_id = shared.borrow().co_threads.get(&co).copied().unwrap_or(0);
-    let sequence = shared.borrow_mut().scheduler.reserve_sequence();
-    let mut item = SchedulerItem {
-        sequence,
-        thread_id,
-        co: Some(co),
-        args_root_key: 0,
-        args_count: 0,
-        co_root_key: 0,
-        task_wait: false,
-        wait_started: 0.0,
+    let (current, sequence) = {
+        let mut state = shared.borrow_mut();
+        (state.scheduler.now(), state.scheduler.reserve_sequence())
     };
+    let mut item = SchedulerItem::new(sequence);
+    item.thread_id = thread_id;
+    item.co = Some(co);
     if thread_id == 0 {
         item.co_root_key = root_value(shared, vm, Value::Coroutine(co));
     }
@@ -1889,15 +1836,7 @@ pub(crate) fn schedule_resume(
     item.args_root_key = args_root;
     item.args_count = args_count;
     let delay = sanitize_wait_seconds(delay_seconds);
-    let current = shared.borrow().scheduler.now();
-    {
-        let mut state = shared.borrow_mut();
-        if delay <= 0.0 {
-            state.scheduler.push_ready(item);
-        } else {
-            state.scheduler.push_timer(current + delay, item);
-        }
-    }
+    shared.borrow_mut().scheduler.queue(current, delay, item);
     vm.pop_temp_root(rooted);
     true
 }
@@ -1907,19 +1846,16 @@ pub(crate) fn schedule_wait(shared: &Shared, vm: &mut VMState, co: GcRef, second
         return 0;
     }
     let wait_seconds = sanitize_wait_seconds(seconds);
-    let current = shared.borrow().scheduler.now();
     let thread_id = shared.borrow().co_threads.get(&co).copied().unwrap_or(0);
-    let sequence = shared.borrow_mut().scheduler.reserve_sequence();
-    let mut item = SchedulerItem {
-        sequence,
-        thread_id,
-        co: Some(co),
-        args_root_key: 0,
-        args_count: 0,
-        co_root_key: 0,
-        task_wait: true,
-        wait_started: current,
+    let (current, sequence) = {
+        let mut state = shared.borrow_mut();
+        (state.scheduler.now(), state.scheduler.reserve_sequence())
     };
+    let mut item = SchedulerItem::new(sequence);
+    item.thread_id = thread_id;
+    item.co = Some(co);
+    item.task_wait = true;
+    item.wait_started = current;
     if thread_id == 0 {
         item.co_root_key = root_value(shared, vm, Value::Coroutine(co));
     }
@@ -2136,10 +2072,6 @@ pub(crate) fn resume_thread_record(
 pub(crate) fn pump(shared: &Shared, vm: &mut VMState) -> bool {
     let mut did_work = false;
     let mut processed = 0usize;
-    {
-        let now = shared.borrow().scheduler.now();
-        process_child_waiters(shared, vm, now);
-    }
     while processed < MAX_READY_PER_PUMP {
         let now = shared.borrow().scheduler.now();
         process_child_waiters(shared, vm, now);
@@ -2155,50 +2087,47 @@ pub(crate) fn pump(shared: &Shared, vm: &mut VMState) -> bool {
         shared.borrow_mut().scheduler.processed_count += 1;
         did_work = true;
 
-        let Some(co) = item.co else {
-            release_item_roots(shared, vm, &item);
-            continue;
-        };
-
-        let args = if item.task_wait {
-            let elapsed = (shared.borrow().scheduler.now() - item.wait_started).max(0.0);
-            vec![Value::Number(elapsed)]
-        } else if item.args_root_key != 0 {
-            unpack_rooted_args(shared, vm, item.args_root_key, item.args_count)
-        } else {
-            Vec::new()
-        };
-
-        if item.thread_id != 0 {
-            let valid = {
-                let state = shared.borrow();
-                state
-                    .threads
-                    .get(&item.thread_id)
-                    .is_some_and(|thread| !thread.completed && thread.co == Some(co))
-            };
-            if valid && vm.coroutine(co).map(|c| c.status) == Some(CoStatus::Suspended) {
-                let main = vm.main_thread();
-                resume_thread_record(shared, vm, item.thread_id, &args, Some(main));
-            }
-            release_item_roots(shared, vm, &item);
-        } else {
-            let held = if item.co_root_key != 0 {
-                get_root(shared, vm, item.co_root_key)
+        if let Some(co) = item.co {
+            let args = if item.task_wait {
+                let elapsed = (shared.borrow().scheduler.now() - item.wait_started).max(0.0);
+                vec![Value::Number(elapsed)]
+            } else if item.args_root_key != 0 {
+                unpack_rooted_args(shared, vm, item.args_root_key, item.args_count)
             } else {
-                Value::Coroutine(co)
+                Vec::new()
             };
-            let target = match held {
-                Value::Coroutine(target) => Some(target),
-                _ => None,
-            };
-            if target == Some(co) && vm.coroutine(co).map(|c| c.status) == Some(CoStatus::Suspended)
-            {
-                let main = vm.main_thread();
-                resume_coroutine_untracked(shared, vm, co, &args, Some(main));
+
+            if item.thread_id != 0 {
+                let valid = {
+                    let state = shared.borrow();
+                    state
+                        .threads
+                        .get(&item.thread_id)
+                        .is_some_and(|thread| !thread.completed && thread.co == Some(co))
+                };
+                if valid && vm.coroutine(co).map(|c| c.status) == Some(CoStatus::Suspended) {
+                    let main = vm.main_thread();
+                    resume_thread_record(shared, vm, item.thread_id, &args, Some(main));
+                }
+            } else {
+                let held = if item.co_root_key != 0 {
+                    get_root(shared, vm, item.co_root_key)
+                } else {
+                    Value::Coroutine(co)
+                };
+                let target = match held {
+                    Value::Coroutine(target) => Some(target),
+                    _ => None,
+                };
+                if target == Some(co)
+                    && vm.coroutine(co).map(|c| c.status) == Some(CoStatus::Suspended)
+                {
+                    let main = vm.main_thread();
+                    resume_coroutine_untracked(shared, vm, co, &args, Some(main));
+                }
             }
-            release_item_roots(shared, vm, &item);
         }
+        release_item_roots(shared, vm, &item);
     }
     did_work
 }
@@ -2291,53 +2220,49 @@ pub(crate) fn next_due_time(shared: &Shared, vm: &VMState) -> f64 {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn notify_child_waiters(shared: &Shared, vm: &mut VMState, added: &Instance) {
-    let waiters = shared.borrow().child_waiters.clone();
-    if waiters.is_empty() {
+    if shared.borrow().child_waiters.is_empty() {
         return;
     }
     let new_parent = added.parent();
-    let mut matches: Vec<(u64, Instance)> = Vec::new();
-    for waiter in &waiters {
-        if waiter.parent.is_destroyed() {
-            continue;
-        }
-        let alive = vm
-            .coroutine(waiter.co)
-            .is_some_and(|c| c.status != CoStatus::Dead);
-        if !alive {
-            continue;
-        }
-        let found = if waiter.recursive {
-            if added.is_descendant_of(&waiter.parent) {
-                find_named_in_subtree(added, &waiter.name)
+    let mut matches: Vec<(u64, GcRef, u64, Instance)> = Vec::new();
+    {
+        let state = shared.borrow();
+        for waiter in &state.child_waiters {
+            if waiter.parent.is_destroyed() {
+                continue;
+            }
+            if !vm
+                .coroutine(waiter.co)
+                .is_some_and(|c| c.status != CoStatus::Dead)
+            {
+                continue;
+            }
+            let found = if waiter.recursive {
+                if added.is_descendant_of(&waiter.parent) {
+                    find_named_in_subtree(added, &waiter.name)
+                } else {
+                    None
+                }
+            } else if new_parent.as_ref() == Some(&waiter.parent) && added.name_is(&waiter.name) {
+                Some(added.clone())
             } else {
                 None
+            };
+            if let Some(found) = found {
+                matches.push((waiter.id, waiter.co, waiter.coroutine_root_key, found));
             }
-        } else if new_parent.as_ref() == Some(&waiter.parent) && added.name() == waiter.name {
-            Some(added.clone())
-        } else {
-            None
-        };
-        if let Some(found) = found {
-            matches.push((waiter.id, found));
         }
     }
     if matches.is_empty() {
         return;
     }
-    let ids: HashSet<u64> = matches.iter().map(|(id, _)| *id).collect();
-    let mut resumes: Vec<(GcRef, u64, Value)> = Vec::new();
-    for (id, found) in &matches {
-        let child = instance_value(shared, vm, found);
-        if let Some(waiter) = waiters.iter().find(|w| w.id == *id) {
-            resumes.push((waiter.co, waiter.coroutine_root_key, child));
-        }
-    }
+    let ids: HashSet<u64> = matches.iter().map(|(id, ..)| *id).collect();
     shared
         .borrow_mut()
         .child_waiters
         .retain(|waiter| !ids.contains(&waiter.id));
-    for (co, root_key, child) in resumes {
+    for (_, co, root_key, found) in matches {
+        let child = instance_value(shared, vm, &found);
         let suspended = vm
             .coroutine(co)
             .is_some_and(|c| c.status == CoStatus::Suspended);
@@ -2350,27 +2275,47 @@ pub(crate) fn notify_child_waiters(shared: &Shared, vm: &mut VMState, added: &In
     }
 }
 
+fn resume_waiters(
+    shared: &Shared,
+    vm: &mut VMState,
+    resumes: Vec<(GcRef, u64)>,
+    silent_roots: Vec<u64>,
+) {
+    for root in silent_roots {
+        release_root(shared, vm, root);
+    }
+    for (co, root_key) in resumes {
+        schedule_resume(shared, vm, co, &[], 0.0);
+        if root_key != 0 {
+            release_root(shared, vm, root_key);
+        }
+    }
+}
+
 pub(crate) fn process_child_waiters(shared: &Shared, vm: &mut VMState, now: f64) {
-    let mut dead_ids: HashSet<u64> = HashSet::new();
-    let mut expire_ids: HashSet<u64> = HashSet::new();
     let mut warnings: Vec<String> = Vec::new();
+    let mut resumes: Vec<(GcRef, u64)> = Vec::new();
+    let mut silent_roots: Vec<u64> = Vec::new();
     {
         let mut state = shared.borrow_mut();
         if state.child_waiters.is_empty() {
             return;
         }
-        for waiter in &mut state.child_waiters {
-            if vm
-                .coroutine(waiter.co)
-                .map(|c| c.status == CoStatus::Dead)
-                .unwrap_or(true)
-            {
-                dead_ids.insert(waiter.id);
-                continue;
+        state.child_waiters.retain_mut(|waiter| {
+            let status = vm.coroutine(waiter.co).map(|c| c.status);
+            if status.is_none() || status == Some(CoStatus::Dead) {
+                if waiter.coroutine_root_key != 0 {
+                    silent_roots.push(waiter.coroutine_root_key);
+                }
+                return false;
             }
             if waiter.deadline > 0.0 && now >= waiter.deadline {
-                expire_ids.insert(waiter.id);
-                continue;
+                if status == Some(CoStatus::Suspended) {
+                    resumes.push((waiter.co, waiter.coroutine_root_key));
+                } else if waiter.coroutine_root_key != 0 {
+                    silent_roots.push(waiter.coroutine_root_key);
+                }
+                return false;
             }
             if !waiter.warned && waiter.warn_at > 0.0 && now >= waiter.warn_at {
                 waiter.warned = true;
@@ -2380,98 +2325,39 @@ pub(crate) fn process_child_waiters(shared: &Shared, vm: &mut VMState, now: f64)
                     escape_quoted_name(&waiter.name)
                 ));
             }
-        }
+            true
+        });
     }
     for warning in warnings {
         log(shared, warning);
     }
-    if dead_ids.is_empty() && expire_ids.is_empty() {
-        return;
-    }
-
-    struct Resume {
-        co: GcRef,
-        root_key: u64,
-    }
-    let mut resumes: Vec<Resume> = Vec::new();
-    let mut silent_roots: Vec<u64> = Vec::new();
-    let waiters = shared.borrow().child_waiters.clone();
-    for waiter in &waiters {
-        if expire_ids.contains(&waiter.id) {
-            let suspended = vm
-                .coroutine(waiter.co)
-                .is_some_and(|c| c.status == CoStatus::Suspended);
-            if suspended {
-                resumes.push(Resume {
-                    co: waiter.co,
-                    root_key: waiter.coroutine_root_key,
-                });
-            } else if waiter.coroutine_root_key != 0 {
-                silent_roots.push(waiter.coroutine_root_key);
-            }
-        } else if dead_ids.contains(&waiter.id) && waiter.coroutine_root_key != 0 {
-            silent_roots.push(waiter.coroutine_root_key);
-        }
-    }
-    shared
-        .borrow_mut()
-        .child_waiters
-        .retain(|waiter| !dead_ids.contains(&waiter.id) && !expire_ids.contains(&waiter.id));
-    for root in silent_roots {
-        release_root(shared, vm, root);
-    }
-    for resume in resumes {
-        schedule_resume(shared, vm, resume.co, &[], 0.0);
-        if resume.root_key != 0 {
-            release_root(shared, vm, resume.root_key);
-        }
-    }
+    resume_waiters(shared, vm, resumes, silent_roots);
 }
 
 pub(crate) fn remove_waiters_for_instance(shared: &Shared, vm: &mut VMState, root: &Instance) {
-    let waiters = shared.borrow().child_waiters.clone();
-    if waiters.is_empty() {
-        return;
-    }
-    let mut remove_ids: HashSet<u64> = HashSet::new();
-    struct Resume {
-        co: GcRef,
-        root_key: u64,
-    }
-    let mut resumes: Vec<Resume> = Vec::new();
-    let mut roots: Vec<u64> = Vec::new();
-    for waiter in &waiters {
-        if waiter.parent == *root || waiter.parent.is_descendant_of(root) {
-            remove_ids.insert(waiter.id);
+    let mut resumes: Vec<(GcRef, u64)> = Vec::new();
+    let mut silent_roots: Vec<u64> = Vec::new();
+    {
+        let mut state = shared.borrow_mut();
+        if state.child_waiters.is_empty() {
+            return;
+        }
+        state.child_waiters.retain(|waiter| {
+            if waiter.parent != *root && !waiter.parent.is_descendant_of(root) {
+                return true;
+            }
             let suspended = vm
                 .coroutine(waiter.co)
                 .is_some_and(|c| c.status == CoStatus::Suspended);
             if suspended {
-                resumes.push(Resume {
-                    co: waiter.co,
-                    root_key: waiter.coroutine_root_key,
-                });
+                resumes.push((waiter.co, waiter.coroutine_root_key));
             } else if waiter.coroutine_root_key != 0 {
-                roots.push(waiter.coroutine_root_key);
+                silent_roots.push(waiter.coroutine_root_key);
             }
-        }
+            false
+        });
     }
-    if remove_ids.is_empty() {
-        return;
-    }
-    shared
-        .borrow_mut()
-        .child_waiters
-        .retain(|waiter| !remove_ids.contains(&waiter.id));
-    for root_key in roots {
-        release_root(shared, vm, root_key);
-    }
-    for resume in resumes {
-        schedule_resume(shared, vm, resume.co, &[], 0.0);
-        if resume.root_key != 0 {
-            release_root(shared, vm, resume.root_key);
-        }
-    }
+    resume_waiters(shared, vm, resumes, silent_roots);
 }
 
 pub(crate) fn child_waiter_count(shared: &Shared) -> usize {

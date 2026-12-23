@@ -63,23 +63,7 @@ impl VM<'_> {
                 rets.push(Value::Boolean(true));
                 rets.extend(self.collect_values(co, base, ret_count));
                 let dst = boundary.ret_base;
-                if boundary.num_wanted < 0 {
-                    self.ensure(co, dst + rets.len() + 8);
-                    self.write_values(co, dst, &rets);
-                    self.set_top(co, dst + rets.len());
-                } else {
-                    let wanted = boundary.num_wanted as usize;
-                    self.ensure(co, dst + wanted + 8);
-                    for i in 0..wanted {
-                        self.set(co, dst + i, rets.get(i).copied().unwrap_or(Value::Nil));
-                    }
-                    self.set_top(co, dst + wanted);
-                    if let Some(min_top) = self.caller_min_top(co) {
-                        if self.top(co) < min_top {
-                            self.set_top(co, min_top);
-                        }
-                    }
-                }
+                self.write_results(co, dst, &rets, boundary.num_wanted);
                 return Ok(());
             }
             self.co_mut(co).frames.pop();
@@ -164,29 +148,17 @@ impl VM<'_> {
                 relay.relay_saved_top = hook_top;
                 relay.base = hook_top;
                 self.co_mut(co).frames.push(relay);
-                match self.protected_call(Some(co), hook_fn, &hook_args, None) {
-                    Ok(_) => {
-                        let still_relay = self.frame(co).is_some_and(|f| {
-                            f.is_relay_boundary && f.relay_kind == RelayKind::HookDone
-                        });
-                        if still_relay {
-                            self.co_mut(co).frames.pop();
-                        }
-                        self.set_top(co, hook_top);
-                        return Ok(());
+                let result = self.protected_call(Some(co), hook_fn, &hook_args, None);
+                if !matches!(result, Err(VmSignal::Yield(_))) {
+                    let still_relay = self.frame(co).is_some_and(|f| {
+                        f.is_relay_boundary && f.relay_kind == RelayKind::HookDone
+                    });
+                    if still_relay {
+                        self.co_mut(co).frames.pop();
                     }
-                    Err(VmSignal::Yield(y)) => return Err(VmSignal::Yield(y)),
-                    Err(VmSignal::Error(e)) => {
-                        let still_relay = self.frame(co).is_some_and(|f| {
-                            f.is_relay_boundary && f.relay_kind == RelayKind::HookDone
-                        });
-                        if still_relay {
-                            self.co_mut(co).frames.pop();
-                        }
-                        self.set_top(co, hook_top);
-                        return Err(VmSignal::Error(e));
-                    }
+                    self.set_top(co, hook_top);
                 }
+                return result.map(|_| ());
             }
         }
 

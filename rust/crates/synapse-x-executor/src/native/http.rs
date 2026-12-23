@@ -8,10 +8,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use guest::layout::{LS_BASE, LS_TOP, TAG_NUMBER, TAG_STRING, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
+use guest::layout::{LS_BASE, LS_TOP, TAG_BOOLEAN, TAG_FUNCTION, TAG_NIL, TAG_NUMBER, TAG_STRING,
+    TAG_TABLE, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
 use guest::memory::{read_ptr, read_u32, read_window, write_ptr, write_raw};
 
 use crate::logging::trace;
+use crate::native::support;
 
 use super::last_winhttp_error;
 
@@ -500,6 +502,202 @@ unsafe extern "sysv64" fn cancel_callback(lua_state: usize) -> i32 {
     0
 }
 
+fn raise(lua_state: usize, message: &str) -> usize {
+    let _ = support::push_text(lua_state, message);
+    0
+}
+
+fn field_cell(table: usize, name: &str) -> Option<support::Cell> {
+    support::lookup_string_field(table, name)
+        .map(|(value, tag)| support::cell_from(value, tag))
+}
+
+fn set_field_cell(lua_state: usize, table: usize, name: &str, value: &support::Cell) -> bool {
+    support::set_field_value(lua_state, table, name, value)
+}
+
+fn set_field_text(lua_state: usize, table: usize, name: &str, text: &str) -> bool {
+    let Some(top) = read_ptr(lua_state + LS_TOP) else { return false; };
+    let Some(value) = support::push_text(lua_state, text) else { return false; };
+    let ok = support::set_field_value(lua_state, table, name, &value);
+    let _ = write_ptr(lua_state + LS_TOP, top);
+    ok
+}
+
+fn tostring_value(lua_state: usize, cell: &support::Cell) -> Result<String, usize> {
+    if let Some(text) = support::string_value(cell) { return Ok(text); }
+    let Some(tostring) = support::global_function(lua_state, "tostring") else {
+        return Ok("nil".into());
+    };
+    let count = support::call_lua(lua_state, tostring, &[*cell])?;
+    Ok(if count >= 1 {
+        support::result_cell(lua_state, 0).and_then(|cell| support::string_value(&cell))
+            .unwrap_or_else(|| "nil".into())
+    } else { "nil".into() })
+}
+
+fn table_or_create(lua_state: usize, name: &str) -> Option<usize> {
+    if let Some(cell) = support::global_value(lua_state, name) {
+        if support::cell_tag(&cell) == TAG_TABLE {
+            return Some(support::cell_address(&cell));
+        }
+    }
+    let table = support::create_table(lua_state, 0, 8)?;
+    let cell = support::table_cell(table);
+    let top = read_ptr(lua_state + LS_TOP)?;
+    let _ = write_ptr(lua_state + LS_TOP, top - TVALUE_STRIDE);
+    if !support::publish_value(lua_state, name, &cell) { return None; }
+    Some(table)
+}
+
+fn request_response(lua_state: usize, operation: &str,
+    options: usize) -> Result<usize, usize> {
+    let Some(request) = support::global_function(lua_state, "request") else { return Ok(0); };
+    let count = support::call_lua(lua_state, request, &[support::table_cell(options)])?;
+    if count < 1 { return Ok(0); }
+    let Some(response) = support::result_cell(lua_state, 0).filter(|cell| support::cell_tag(cell) == TAG_TABLE)
+        else { return Ok(0); };
+    let response = support::cell_address(&response);
+    if !support::truthy(field_cell(response, "Success")) {
+        let status = field_cell(response, "StatusCode").unwrap_or_else(support::nil_cell);
+        let text = tostring_value(lua_state, &status)?;
+        return Err(raise(lua_state, &format!("{operation} failed: HTTP {text}")));
+    }
+    match field_cell(response, "Body") {
+        Some(body) => Ok(if support::push_cell(lua_state, &body) { 1 } else { 0 }),
+        None => Ok(support::push_nil(lua_state) as usize),
+    }
+}
+
+fn http_get(lua_state: usize) -> Result<usize, usize> {
+    let first = support::argument_cell(lua_state, 1);
+    let second = support::argument_cell(lua_state, 2);
+    let third = support::argument_cell(lua_state, 3);
+    let (url, no_cache) = if first.as_ref().is_some_and(|cell| support::cell_tag(cell) == TAG_STRING) {
+        (first, second)
+    } else { (second, third) };
+    let Some(url) = url.filter(|cell| support::cell_tag(cell) == TAG_STRING) else {
+        return Err(raise(lua_state, "HttpGet expects a URL string"));
+    };
+    if let Some(no_cache) = no_cache.as_ref() {
+        let tag = support::cell_tag(no_cache);
+        if tag != TAG_BOOLEAN && tag != TAG_NIL {
+            return Err(raise(lua_state, "HttpGet NoCache flag must be a boolean"));
+        }
+    }
+    // The pcall overwrites the argument slots, so keep the URL alive first.
+    let Some(url_keep) = support::Keep::store(lua_state, &url) else { return Ok(0); };
+    let no_cache_keep = no_cache.as_ref().and_then(|cell| support::Keep::store(lua_state, cell));
+    let Some(game) = support::global_value(lua_state, "game") else { return Ok(0); };
+    let Some(pcall) = support::global_function(lua_state, "pcall") else { return Ok(0); };
+    let Some(method) = support::index_object(lua_state, &game, "HttpGet")? else { return Ok(0); };
+    if support::cell_tag(&method) != TAG_FUNCTION { return Ok(0); }
+    let url = url_keep.get().unwrap_or(url);
+    let no_cache = no_cache_keep.as_ref().and_then(|keep| keep.get())
+        .unwrap_or_else(support::nil_cell);
+    let count = support::call_lua(lua_state, pcall,
+        &[method, game, url, no_cache])?;
+    let ok = count >= 1 && support::truthy(support::result_cell(lua_state, 0));
+    if ok {
+        return match support::result_cell(lua_state, 1) {
+            Some(cell) => Ok(if support::push_cell(lua_state, &cell) { 1 } else { 0 }),
+            None => Ok(support::push_nil(lua_state) as usize),
+        };
+    }
+    let Some(options) = support::create_table(lua_state, 0, 2) else { return Ok(0); };
+    set_field_cell(lua_state, options, "Url", &url);
+    set_field_text(lua_state, options, "Method", "GET");
+    request_response(lua_state, "HttpGet", options)
+}
+
+fn is_http_url(text: &str) -> bool {
+    text.starts_with("http://") || text.starts_with("https://")
+}
+
+fn content_type_name(index: f64) -> &'static str {
+    match index as i64 {
+        0 => "application/json",
+        1 => "application/xml",
+        2 => "application/x-www-form-urlencoded",
+        3 => "text/plain",
+        4 => "text/xml",
+        _ => "application/json",
+    }
+}
+
+fn http_post(lua_state: usize) -> Result<usize, usize> {
+    let first = support::argument_cell(lua_state, 1);
+    let second = support::argument_cell(lua_state, 2);
+    let third = support::argument_cell(lua_state, 3);
+    let fourth = support::argument_cell(lua_state, 4);
+    let (url, body, content_type) =
+        if first.as_ref().is_some_and(|cell| support::cell_tag(cell) == TAG_STRING) {
+            (first, second, third)
+        } else { (second, third, fourth) };
+    let Some(url) = url.filter(|cell| support::cell_tag(cell) == TAG_STRING) else {
+        return Err(raise(lua_state, "HttpPost expects a URL string"));
+    };
+    let Some(url_text) = support::string_value(&url) else {
+        return Err(raise(lua_state, "HttpPost expects a URL string"));
+    };
+    if !is_http_url(&url_text) {
+        return Err(raise(lua_state, "invalid protocol (expected 'http' or 'https')"));
+    }
+    let content_type = match content_type {
+        Some(cell) if support::cell_tag(&cell) == TAG_NUMBER => {
+            let index = f64::from_bits(u64::from_le_bytes(cell[..8].try_into().unwrap())).floor();
+            content_type_name(index).to_string()
+        }
+        Some(cell) if support::cell_tag(&cell) == TAG_STRING =>
+            support::string_value(&cell).unwrap_or_else(|| "application/json".into()),
+        _ => "application/json".into(),
+    };
+    let payload = body.filter(|cell| support::cell_tag(cell) == TAG_STRING)
+        .unwrap_or_else(support::nil_cell);
+    let Some(options) = support::create_table(lua_state, 0, 4) else { return Ok(0); };
+    set_field_cell(lua_state, options, "Url", &url);
+    set_field_text(lua_state, options, "Method", "POST");
+    let payload = if support::cell_tag(&payload) == TAG_STRING {
+        payload
+    } else {
+        support::push_text(lua_state, "").unwrap_or_else(support::nil_cell)
+    };
+    set_field_cell(lua_state, options, "Body", &payload);
+    let Some(headers) = support::create_table(lua_state, 0, 1) else { return Ok(0); };
+    set_field_text(lua_state, headers, "Content-Type", &content_type);
+    set_field_cell(lua_state, options, "Headers", &support::table_cell(headers));
+    request_response(lua_state, "HttpPost", options)
+}
+
+unsafe extern "sysv64" fn http_get_native(lua_state: usize) -> i32 {
+    support::finish(http_get(lua_state))
+}
+unsafe extern "sysv64" fn http_post_native(lua_state: usize) -> i32 {
+    support::finish(http_post(lua_state))
+}
+
+unsafe extern "sysv64" fn install_http_aliases_native(lua_state: usize) -> i32 {
+    let Some(httpget) = support::global_function(lua_state, "HttpGet") else { return 0; };
+    let Some(httppost) = support::global_function(lua_state, "HttpPost") else { return 0; };
+    for name in ["httpget", "HttpGetAsync", "httpgetasync", "syn_httpget", "gethttp", "httpGet"] {
+        if !support::publish_function(lua_state, name, httpget) { return 0; }
+    }
+    for name in ["httppost", "HttpPostAsync", "httppostasync", "syn_httppost", "posthttp", "httpPost"] {
+        if !support::publish_function(lua_state, name, httppost) { return 0; }
+    }
+    let Some(request) = support::global_function(lua_state, "request") else { return 0; };
+    let Some(http) = table_or_create(lua_state, "http") else { return 0; };
+    for name in ["request", "Request", "http_request"] {
+        if !support::set_field_value(lua_state, http, name, &support::function_cell(request)) {
+            return 0;
+        }
+    }
+    for name in ["http_request", "httprequest", "syn_request", "krnl_request", "webrequest"] {
+        if !support::publish_function(lua_state, name, request) { return 0; }
+    }
+    0
+}
+
 pub fn register() -> Result<(), String> {
     let snapshot = guest::exec::ready_snapshot()?;
     pin_executor_module()?;
@@ -524,6 +722,17 @@ pub fn register() -> Result<(), String> {
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());
         }
     });
+    support::install(snapshot.image_base, snapshot.lua_state)?;
+    let mut callbacks = support::Callbacks::new()
+        .ok_or("http callback thunk is unavailable")?;
+    for (name, callback) in [
+        ("HttpGet", http_get_native as unsafe extern "sysv64" fn(usize) -> i32),
+        ("HttpPost", http_post_native),
+        ("__synx_install_http_aliases_raw", install_http_aliases_native),
+    ] {
+        callbacks.publish(snapshot.lua_state, name, callback)
+            .ok_or_else(|| format!("http helper {name} could not be installed"))?;
+    }
     Ok(())
 }
 
@@ -533,7 +742,22 @@ pub fn stop() {
 
 #[cfg(test)]
 mod tests {
-    use super::check_body_length;
+    use super::{check_body_length, content_type_name, is_http_url};
+
+    #[test]
+    fn legacy_http_protocol_and_content_types_match_the_lua_tables() {
+        assert!(is_http_url("http://example.com"));
+        assert!(is_http_url("https://example.com"));
+        assert!(!is_http_url("ftp://example.com"));
+        assert!(!is_http_url("example.com"));
+        assert_eq!(content_type_name(0.0), "application/json");
+        assert_eq!(content_type_name(1.0), "application/xml");
+        assert_eq!(content_type_name(2.0), "application/x-www-form-urlencoded");
+        assert_eq!(content_type_name(3.0), "text/plain");
+        assert_eq!(content_type_name(4.0), "text/xml");
+        assert_eq!(content_type_name(5.0), "application/json");
+        assert_eq!(content_type_name(-1.0), "application/json");
+    }
 
     #[test]
     fn body_length_check_refuses_short_bodies() {

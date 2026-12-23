@@ -8,7 +8,7 @@
 use crate::bytecode::has_aux_word;
 use crate::capability_probe::{game_mask_witness, loaded_proto_details, LoadedProto,
     LoadedProtoWalker, ProgressiveGameMaskWitness};
-use crate::layout::{lua::OPCODE_CANONICAL_COUNT, TAG_STRING};
+use crate::layout::{lua::OPCODE_CANONICAL_COUNT, TAG_STRING, TVALUE_STRIDE, TVALUE_TAG};
 use crate::memory::{plausible_ptr, read_raw, read_u32, read_u8, target, write_raw};
 use std::time::{Duration, Instant};
 
@@ -84,18 +84,19 @@ fn parse_direct_namecalls(code: &[u8], map: &[u8; 256]) -> Result<Vec<ParsedCall
     Ok(result)
 }
 
-fn original_call_bytes(call: ParsedCall) -> [u8; 8] {
+fn call_bytes(instruction: u32, aux: u32) -> [u8; 8] {
     let mut bytes = [0u8; 8];
-    bytes[..4].copy_from_slice(&call.original_instruction.to_le_bytes());
-    bytes[4..].copy_from_slice(&call.original_aux.to_le_bytes());
+    bytes[..4].copy_from_slice(&instruction.to_le_bytes());
+    bytes[4..].copy_from_slice(&aux.to_le_bytes());
     bytes
 }
 
+fn original_call_bytes(call: ParsedCall) -> [u8; 8] {
+    call_bytes(call.original_instruction, call.original_aux)
+}
+
 fn lowered_call_bytes(call: ParsedCall) -> [u8; 8] {
-    let mut bytes = [0u8; 8];
-    bytes[..4].copy_from_slice(&((call.original_instruction & !0xff) | 0x55).to_le_bytes());
-    bytes[4..].copy_from_slice(&(call.original_aux & 0xffff).to_le_bytes());
-    bytes
+    call_bytes((call.original_instruction & !0xff) | 0x55, call.original_aux & 0xffff)
 }
 
 fn call_address(patch: &ProtoPatch, call: ParsedCall) -> Option<usize> {
@@ -164,10 +165,10 @@ fn validate_method_constants(calls: &[ParsedCall], sizek: usize,
     for call in calls {
         let index = (call.original_aux & 0xffff) as usize;
         let tag = if let Some(bytes) = &packed {
-            let offset = (index - first) * 16 + 12;
+            let offset = (index - first) * TVALUE_STRIDE + TVALUE_TAG;
             Some(u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()))
         } else {
-            constants.checked_add(index * 16 + 12).and_then(read_u32)
+            constants.checked_add(index * TVALUE_STRIDE + TVALUE_TAG).and_then(read_u32)
         };
         if tag != Some(TAG_STRING) { return Err(invalid()); }
     }

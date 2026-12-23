@@ -77,16 +77,16 @@ pub(crate) fn record(level: OutputLevel, text: &str) -> OutputRecord {
     let id = log.next_id;
     log.next_id = log.next_id.saturating_add(1);
     let record = OutputRecord { id, level, text };
-    while log.records.len() >= MAX_OUTPUT_HISTORY {
+    if log.records.len() >= MAX_OUTPUT_HISTORY {
         log.records.pop_front();
     }
     log.records.push_back(record.clone());
     record
 }
 
-pub(crate) fn output_since(after_id: u64) -> Vec<OutputRecord> {
+pub(crate) fn output_since(after_id: u64, limit: usize) -> Vec<OutputRecord> {
     let log = log().lock().unwrap_or_else(|poison| poison.into_inner());
-    log.records.iter().filter(|record| record.id > after_id).cloned().collect()
+    log.records.iter().filter(|record| record.id > after_id).take(limit).cloned().collect()
 }
 
 #[cfg(test)]
@@ -108,12 +108,12 @@ mod tests {
         for index in 0..(MAX_OUTPUT_HISTORY + 5) {
             record(OutputLevel::Warning, &format!("warning {index}"));
         }
-        let all = output_since(0);
+        let all = output_since(0, MAX_OUTPUT_HISTORY);
         assert_eq!(all.len(), MAX_OUTPUT_HISTORY);
         assert!(all.windows(2).all(|pair| pair[0].id < pair[1].id));
         let newest = all.last().expect("newest output").id;
-        assert_eq!(output_since(newest - 1).len(), 1);
-        assert!(output_since(newest).is_empty());
+        assert_eq!(output_since(newest - 1, MAX_OUTPUT_HISTORY).len(), 1);
+        assert!(output_since(newest, MAX_OUTPUT_HISTORY).is_empty());
         clear();
     }
 }

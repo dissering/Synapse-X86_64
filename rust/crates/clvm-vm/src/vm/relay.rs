@@ -1,9 +1,10 @@
 //! Relay continuations: yield-safe nested metamethod and debug-hook calls,
 //! mirroring the relay methods of `VM` in `vm.cpp`.
 
+use clvm_core::numeric::{floor_div, luau_mod};
 use clvm_core::{CallFrame, GcRef, RelayKind, Value};
 
-use crate::vm::ops::{floor_div, luau_mod, vector_property};
+use crate::vm::ops::vector_property;
 use crate::vm::{VmResult, MAX_META_CHAIN, VM};
 
 /// How a relayed operation finished.
@@ -79,27 +80,7 @@ impl VM<'_> {
             let lhs_prim = matches!(lhs, Value::String(_) | Value::Number(_));
             let acc_prim = matches!(acc, Value::String(_) | Value::Number(_));
             if lhs_prim && acc_prim {
-                let mut bytes: Vec<u8> = Vec::new();
-                match lhs {
-                    Value::String(s) => {
-                        if let Some(b) = self.state.string_bytes(s) {
-                            bytes.extend_from_slice(b);
-                        }
-                    }
-                    Value::Number(n) => bytes.extend_from_slice(Self::format_number(n).as_bytes()),
-                    _ => {}
-                }
-                match acc {
-                    Value::String(s) => {
-                        if let Some(b) = self.state.string_bytes(s) {
-                            bytes.extend_from_slice(b);
-                        }
-                    }
-                    Value::Number(n) => bytes.extend_from_slice(Self::format_number(n).as_bytes()),
-                    _ => {}
-                }
-                let s = self.state.intern_string(&bytes);
-                relay.relay_acc = Value::String(s);
+                relay.relay_acc = self.concat_pair(lhs, acc);
                 relay.relay_index = idx - 1;
                 continue;
             }
@@ -487,22 +468,7 @@ impl VM<'_> {
         let all_primitive = (first_abs..=last_abs)
             .all(|i| matches!(self.get(co, i), Value::String(_) | Value::Number(_)));
         if all_primitive {
-            let mut combined: Vec<u8> = Vec::new();
-            for i in first_abs..=last_abs {
-                match self.get(co, i) {
-                    Value::String(s) => {
-                        if let Some(b) = self.state.string_bytes(s) {
-                            combined.extend_from_slice(b);
-                        }
-                    }
-                    Value::Number(n) => {
-                        combined.extend_from_slice(Self::format_number(n).as_bytes())
-                    }
-                    _ => {}
-                }
-            }
-            let s = self.state.intern_string(&combined);
-            return Ok(Value::String(s));
+            return Ok(self.concat_range_primitive(co, first_abs, last_abs));
         }
 
         let mut relay = CallFrame::default();
@@ -572,14 +538,11 @@ impl VM<'_> {
         dest_abs: usize,
         saved_top: usize,
     ) -> VmResult<bool> {
-        match (a, b) {
-            (Value::Number(x), Value::Number(y)) => return Ok(x < y),
-            (Value::String(x), Value::String(y)) => {
-                let xb = self.state.string_bytes(x).unwrap_or(&[]).to_vec();
-                let yb = self.state.string_bytes(y).unwrap_or(&[]).to_vec();
-                return Ok(xb < yb);
-            }
-            _ => {}
+        if let (Value::Number(x), Value::Number(y)) = (a, b) {
+            return Ok(x < y);
+        }
+        if let Some((x, y)) = self.string_pair(a, b) {
+            return Ok(x < y);
         }
         let mut mm = self
             .state
@@ -620,14 +583,11 @@ impl VM<'_> {
         dest_abs: usize,
         saved_top: usize,
     ) -> VmResult<bool> {
-        match (a, b) {
-            (Value::Number(x), Value::Number(y)) => return Ok(x <= y),
-            (Value::String(x), Value::String(y)) => {
-                let xb = self.state.string_bytes(x).unwrap_or(&[]).to_vec();
-                let yb = self.state.string_bytes(y).unwrap_or(&[]).to_vec();
-                return Ok(xb <= yb);
-            }
-            _ => {}
+        if let (Value::Number(x), Value::Number(y)) = (a, b) {
+            return Ok(x <= y);
+        }
+        if let Some((x, y)) = self.string_pair(a, b) {
+            return Ok(x <= y);
         }
         let mut mm = self
             .state
@@ -691,7 +651,7 @@ impl VM<'_> {
         saved_top: usize,
     ) -> VmResult<Value> {
         if lhs.is_vec() || rhs.is_vec() {
-            if let Some(v) = Self::vector_arith_relay(op, lhs, rhs) {
+            if let Some(v) = Self::vector_arith(op, lhs, rhs) {
                 return Ok(v);
             }
         }
@@ -731,83 +691,6 @@ impl VM<'_> {
             ),
             1,
         )
-    }
-
-    fn vector_arith_relay(op: clvm_core::Op, lhs: Value, rhs: Value) -> Option<Value> {
-        // Same table as the plain path; kept separate to mirror the C++ pair.
-        match (lhs, rhs) {
-            (Value::Vector(a), Value::Vector(b)) => match op {
-                clvm_core::Op::Add => Some(Value::Vector(clvm_core::Vec3::new(
-                    a.x + b.x,
-                    a.y + b.y,
-                    a.z + b.z,
-                ))),
-                clvm_core::Op::Sub => Some(Value::Vector(clvm_core::Vec3::new(
-                    a.x - b.x,
-                    a.y - b.y,
-                    a.z - b.z,
-                ))),
-                clvm_core::Op::Mul => Some(Value::Vector(clvm_core::Vec3::new(
-                    a.x * b.x,
-                    a.y * b.y,
-                    a.z * b.z,
-                ))),
-                clvm_core::Op::Div => Some(Value::Vector(clvm_core::Vec3::new(
-                    a.x / b.x,
-                    a.y / b.y,
-                    a.z / b.z,
-                ))),
-                clvm_core::Op::IDiv => Some(Value::Vector(clvm_core::Vec3::new(
-                    (a.x / b.x).floor(),
-                    (a.y / b.y).floor(),
-                    (a.z / b.z).floor(),
-                ))),
-                _ => None,
-            },
-            (Value::Vector(a), Value::Number(n)) => {
-                let s = n as f32;
-                match op {
-                    clvm_core::Op::Mul => Some(Value::Vector(clvm_core::Vec3::new(
-                        a.x * s,
-                        a.y * s,
-                        a.z * s,
-                    ))),
-                    clvm_core::Op::Div => Some(Value::Vector(clvm_core::Vec3::new(
-                        a.x / s,
-                        a.y / s,
-                        a.z / s,
-                    ))),
-                    clvm_core::Op::IDiv => Some(Value::Vector(clvm_core::Vec3::new(
-                        (a.x / s).floor(),
-                        (a.y / s).floor(),
-                        (a.z / s).floor(),
-                    ))),
-                    _ => None,
-                }
-            }
-            (Value::Number(n), Value::Vector(b)) => {
-                let s = n as f32;
-                match op {
-                    clvm_core::Op::Mul => Some(Value::Vector(clvm_core::Vec3::new(
-                        s * b.x,
-                        s * b.y,
-                        s * b.z,
-                    ))),
-                    clvm_core::Op::Div => Some(Value::Vector(clvm_core::Vec3::new(
-                        s / b.x,
-                        s / b.y,
-                        s / b.z,
-                    ))),
-                    clvm_core::Op::IDiv => Some(Value::Vector(clvm_core::Vec3::new(
-                        (s / b.x).floor(),
-                        (s / b.y).floor(),
-                        (s / b.z).floor(),
-                    ))),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
     }
 
     /// `VM::evalUnaryMinusRelay`.

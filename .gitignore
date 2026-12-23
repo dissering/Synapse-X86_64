@@ -2,7 +2,12 @@
 release/
 rust/target/
 rust/target-*/
-*.user
-*.log
+ui-tauri/node_modules/
+ui-tauri/dist/
+ui-tauri/src-tauri/target/
+full_clvm.zip
+*.i64
+libroblox.so
+libroblox.so.i64*
+scratch/
 *.obj
-*.pdb

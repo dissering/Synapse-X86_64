@@ -8,12 +8,10 @@ use core::{arch::asm, ffi::c_char, ptr, sync::atomic::{AtomicUsize, Ordering}};
 use elixir_win::guard;
 
 use crate::exec::with_guest_fs;
-use crate::layout::{LS_BASE, LS_BASE_CI, LS_CALL_INFO, LS_CI_LIMIT, LS_GLOBAL, LS_GLOBALS, LS_TOP, TAG_FUNCTION, TAG_NIL,
-    TAG_NUMBER, TAG_STRING, TAG_TABLE, TAG_THREAD, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
+use crate::layout::{lua::{GLOBALS_INDEX, PUSH_VALUE, REGISTRY_INDEX}, CALLINFO_STRIDE, CLOSURE_ENV, CLOSURE_IS_C, LS_BASE, LS_BASE_CI, LS_CALL_INFO, LS_CI_LIMIT, LS_GLOBAL, LS_GLOBALS, LS_TOP, TAG_FUNCTION, TAG_NIL,
+    TAG_NUMBER, TAG_STRING, TAG_TABLE, TAG_THREAD, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE, TVALUE_TAG};
 use crate::memory::{plausible_ptr, read_ptr, read_raw, read_u8, read_u32, read_window, write_ptr, write_raw, write_u8};
 
-const LUA_GLOBALSINDEX: i32 = -10002;
-const LUA_REGISTRYINDEX: i32 = -10000;
 const LUA_L_WHERE_RVA: usize = 0x354_652a;
 const LUA_PUSHSTRING_RVA: usize = 0x236_603f;
 const LUA_CONCAT_RVA: usize = 0x352_fb1b;
@@ -29,16 +27,12 @@ const LUA_CONCAT_BYTES: [u8; 17] = [
 ];
 const LUA_ERROR_BYTES: [u8; 9] = [0x55, 0x48, 0x89, 0xe5, 0xbe, 0x02, 0x00, 0x00, 0x00];
 const LUA_CALLBACK_ERROR: i32 = -4;
-const CALL_INFO_STRIDE: usize = 0x30;
 const CALL_INFO_FUNCTION: usize = 0x10;
 // Luau allocates CallInfo up to ci_limit, so derive the depth from the live
 // stack bounds instead of capping at a small fixed frame count. Deep
 // recursion probes (for example Luraph's stack check) call getfenv() well
 // beyond 1024 frames before Lua's own stack limit fires.
 const CALL_INFO_MAX_SPAN_BYTES: usize = 48 * 65536;
-const CLOSURE_ENV_OFFSET: usize = 0x10;
-const CLOSURE_IS_C_OFFSET: usize = 3;
-const LUA_PUSHVALUE_RVA: usize = 0x236_45cc;
 const LUA_PUSHCLOSUREK_RVA: usize = 0x236_554f;
 const LUA_SETFIELD_RVA: usize = 0x236_4694;
 const LUA_CREATETABLE_RVA: usize = 0x236_5184;
@@ -129,7 +123,7 @@ fn disable_direct_userdata_access(lua_state: usize, image_base: usize) {
     for tag in 0..130usize {
         let entry = array.saturating_add(tag.saturating_mul(0x48));
         for (tm_offset, fn_offset) in [(0x00usize, 0x30usize), (0x10, 0x38), (0x20, 0x40)] {
-            let tag_ok = read_u32(entry + tm_offset + 0x0c) == Some(TAG_FUNCTION);
+            let tag_ok = read_u32(entry + tm_offset + TVALUE_TAG) == Some(TAG_FUNCTION);
             let callback = read_ptr(entry + fn_offset).unwrap_or(0);
             if tag_ok && callback >= low && callback < high {
                 let _ = write_ptr(entry + fn_offset, 0);
@@ -142,19 +136,24 @@ fn is_table_object(pointer: usize) -> bool {
     plausible_ptr(pointer) && read_u8(pointer + 1) == Some(TAG_TABLE as u8)
 }
 
-fn scan_string_fields(table: usize, mut visit: impl FnMut(&[u8], usize, u32)) {
+fn table_nodes(table: usize) -> Option<(usize, usize)> {
     if !is_table_object(table) {
-        return;
+        return None;
     }
-    let Some(lsizenode) = read_u8(table + TABLE_LSIZENODE_OFFSET) else { return; };
+    let lsizenode = read_u8(table + TABLE_LSIZENODE_OFFSET)?;
     if lsizenode > 20 {
-        return;
+        return None;
     }
     let node_count = 1usize << lsizenode;
     if node_count > MAX_NODE_SCAN {
-        return;
+        return None;
     }
-    let Some(nodes) = read_ptr(table + TABLE_NODE_OFFSET).filter(|&p| plausible_ptr(p)) else { return; };
+    let nodes = read_ptr(table + TABLE_NODE_OFFSET).filter(|&p| plausible_ptr(p))?;
+    Some((nodes, node_count))
+}
+
+fn scan_string_fields(table: usize, mut visit: impl FnMut(&[u8], usize, u32)) {
+    let Some((nodes, node_count)) = table_nodes(table) else { return; };
     let mut bytes = [0u8; MAX_FIELD_KEY_LEN];
     for index in 0..node_count {
         let Some(entry) = index
@@ -240,7 +239,7 @@ pub fn prepare(lua_state: usize, image_base: usize) -> Result<(), String> {
         .filter(|&ptr| plausible_ptr(ptr))
         .ok_or("guest stack top is unreadable")?;
     let create: CreateTable = unsafe { core::mem::transmute(image_base + LUA_CREATETABLE_RVA) };
-    let push: PushValue = unsafe { core::mem::transmute(image_base + LUA_PUSHVALUE_RVA) };
+    let push: PushValue = unsafe { core::mem::transmute(image_base + PUSH_VALUE) };
     let set_field: SetField = unsafe { core::mem::transmute(image_base + LUA_SETFIELD_RVA) };
     let set_metatable: SetMetatable = unsafe { core::mem::transmute(image_base + LUA_SETMETATABLE_RVA) };
     let set_readonly: unsafe extern "sysv64" fn(usize, usize, i32) =
@@ -258,7 +257,7 @@ pub fn prepare(lua_state: usize, image_base: usize) -> Result<(), String> {
             // Shared executor globals (getgenv), falling through to game env.
             create(lua_state, 0, 16);
             create(lua_state, 0, 1);
-            push(lua_state, LUA_GLOBALSINDEX);
+            push(lua_state, GLOBALS_INDEX);
             set_field(lua_state, -2, c"__index".as_ptr().cast());
             set_metatable(lua_state, -2);
             push(lua_state, -1);
@@ -272,7 +271,7 @@ pub fn prepare(lua_state: usize, image_base: usize) -> Result<(), String> {
             set_metatable(lua_state, -2);
             // The per-script environment is kept alive through the VM registry.
             push(lua_state, -1);
-            set_field(lua_state, LUA_REGISTRYINDEX, c"__synx_script_environment".as_ptr().cast());
+            set_field(lua_state, REGISTRY_INDEX, c"__synx_script_environment".as_ptr().cast());
 
             // Executor shared table distinct from the game's shared table.
             create(lua_state, 0, 0);
@@ -287,8 +286,8 @@ pub fn prepare(lua_state: usize, image_base: usize) -> Result<(), String> {
     }
     let top_after = read_ptr(lua_state + LS_TOP).unwrap_or(0);
     if top_after != top_before + 2 * TVALUE_STRIDE
-        || read_u32(top_before + 12) != Some(TAG_TABLE)
-        || read_u32(top_before + TVALUE_STRIDE + 12) != Some(TAG_TABLE) {
+        || read_u32(top_before + TVALUE_TAG) != Some(TAG_TABLE)
+        || read_u32(top_before + TVALUE_STRIDE + TVALUE_TAG) != Some(TAG_TABLE) {
         let _ = write_ptr(lua_state + LS_TOP, top_before);
         return Err("guest executor environment returned an invalid table".into());
     }
@@ -356,20 +355,20 @@ fn push_saved_environment(lua_state: usize, environment: usize, push: PushValue)
                                                                               
                                                                            
                                                                
-    with_guest_fs(|| unsafe { push(lua_state, LUA_GLOBALSINDEX) });
+    with_guest_fs(|| unsafe { push(lua_state, GLOBALS_INDEX) });
     let Some(top) = read_ptr(lua_state + LS_TOP) else { return 0; };
     let Some(result) = top.checked_sub(TVALUE_STRIDE) else { return 0; };
-    if read_u32(result + 12) != Some(TAG_TABLE) { return 0; }
+    if read_u32(result + TVALUE_TAG) != Some(TAG_TABLE) { return 0; }
     i32::from(write_ptr(result, environment))
 }
 
 fn environment_from_closure(closure: usize) -> Option<usize> {
-    let env = read_ptr(closure.checked_add(CLOSURE_ENV_OFFSET)?)?;
+    let env = read_ptr(closure.checked_add(CLOSURE_ENV)?)?;
     (plausible_ptr(env) && read_u8(env + 1) == Some(TAG_TABLE as u8)).then_some(env)
 }
 
 fn closure_is_c(closure: usize) -> bool {
-    read_u8(closure + CLOSURE_IS_C_OFFSET) == Some(1)
+    read_u8(closure + CLOSURE_IS_C) == Some(1)
 }
 
 fn table_string_field(table: usize, key: &str) -> Option<(usize, u32)> {
@@ -379,12 +378,7 @@ fn table_string_field(table: usize, key: &str) -> Option<(usize, u32)> {
 }
 
 fn table_thread_field(table: usize, thread: usize) -> Option<(usize, u32)> {
-    if !is_table_object(table) { return None; }
-    let lsizenode = read_u8(table + TABLE_LSIZENODE_OFFSET)?;
-    if lsizenode > 20 { return None; }
-    let node_count = 1usize << lsizenode;
-    if node_count > MAX_NODE_SCAN { return None; }
-    let nodes = read_ptr(table + TABLE_NODE_OFFSET).filter(|&p| plausible_ptr(p))?;
+    let (nodes, node_count) = table_nodes(table)?;
     for index in 0..node_count {
         let entry = index
             .checked_mul(TABLE_NODE_STRIDE)
@@ -405,15 +399,11 @@ fn table_numeric_field(table: usize, index: usize) -> Option<(usize, u32)> {
     if index <= count {
         let array = read_ptr(table + TABLE_ARRAY_POINTER_OFFSET).filter(|&p| plausible_ptr(p))?;
         let cell = array.checked_add((index - 1).checked_mul(TVALUE_STRIDE)?)?;
-        let tag = read_u32(cell + 12)?;
+        let tag = read_u32(cell + TVALUE_TAG)?;
         if tag == TAG_NIL { return None; }
         return Some((read_ptr(cell).unwrap_or(0), tag));
     }
-    let lsizenode = read_u8(table + TABLE_LSIZENODE_OFFSET)?;
-    if lsizenode > 20 { return None; }
-    let node_count = 1usize << lsizenode;
-    if node_count > MAX_NODE_SCAN { return None; }
-    let nodes = read_ptr(table + TABLE_NODE_OFFSET).filter(|&p| plausible_ptr(p))?;
+    let (nodes, node_count) = table_nodes(table)?;
     let wanted = (index as f64).to_bits();
     for node in 0..node_count {
         let entry = node
@@ -440,13 +430,13 @@ fn frame_closure(lua_state: usize, level: usize) -> Option<usize> {
     }
     let distance = ci - base_ci;
     let span = ci_limit - base_ci;
-    if distance % CALL_INFO_STRIDE != 0 || span % CALL_INFO_STRIDE != 0
+    if distance % CALLINFO_STRIDE != 0 || span % CALLINFO_STRIDE != 0
         || span > CALL_INFO_MAX_SPAN_BYTES {
         return None;
     }
-    let depth = distance / CALL_INFO_STRIDE;
+    let depth = distance / CALLINFO_STRIDE;
     if level >= depth { return None; }
-    let frame = ci.checked_sub(level.checked_mul(CALL_INFO_STRIDE)?)?;
+    let frame = ci.checked_sub(level.checked_mul(CALLINFO_STRIDE)?)?;
     if frame <= base_ci { return None; }
     let slot = read_ptr(frame + CALL_INFO_FUNCTION).filter(|&p| plausible_ptr(p))?;
     let closure = read_ptr(slot).filter(|&p| plausible_ptr(p))?;
@@ -504,21 +494,20 @@ fn numeric_string_argument(cell: usize) -> Option<f64> {
         bytes.truncate(nul);
     }
     if bytes.is_empty() { return None; }
-    let mut buffer = Vec::with_capacity(bytes.len() + 1);
-    buffer.extend_from_slice(&bytes);
-    buffer.push(0);
-    let start = buffer.as_ptr().cast::<c_char>();
+    let text_len = bytes.len();
+    bytes.push(0);
+    let start = bytes.as_ptr().cast::<c_char>();
     let mut end: *mut c_char = ptr::null_mut();
     let mut value = unsafe { strtod(start, &mut end) };
     let mut consumed = (end as usize).checked_sub(start as usize)?;
-    if consumed == 0 || consumed > bytes.len() { return None; }
-    if consumed < bytes.len() && matches!(bytes[consumed], b'x' | b'X') {
+    if consumed == 0 || consumed > text_len { return None; }
+    if consumed < text_len && matches!(bytes[consumed], b'x' | b'X') {
         let mut hex_end: *mut c_char = ptr::null_mut();
         value = unsafe { strtoull(start, &mut hex_end, 16) } as f64;
         consumed = (hex_end as usize).checked_sub(start as usize)?;
-        if consumed == 0 || consumed > bytes.len() { return None; }
+        if consumed == 0 || consumed > text_len { return None; }
     }
-    bytes[consumed..].iter().all(|byte| byte.is_ascii_whitespace()).then_some(value)
+    bytes[consumed..text_len].iter().all(|byte| byte.is_ascii_whitespace()).then_some(value)
 }
 
 fn integer_argument(value: f64) -> i32 {
@@ -589,7 +578,7 @@ unsafe extern "sysv64" fn getfenv_inner(lua_state: usize) -> i32 {
     let Some(base) = read_ptr(lua_state + LS_BASE).filter(|&p| plausible_ptr(p)) else { return 0; };
     let Some(top) = read_ptr(lua_state + LS_TOP) else { return 0; };
     let has_argument = top >= base.saturating_add(TVALUE_STRIDE);
-    let tag = if has_argument { read_u32(base + 12).unwrap_or(TAG_NIL) } else { TAG_NIL };
+    let tag = if has_argument { read_u32(base + TVALUE_TAG).unwrap_or(TAG_NIL) } else { TAG_NIL };
     if tag == TAG_FUNCTION {
         let Some(closure) = read_ptr(base).filter(|&p| plausible_ptr(p)) else { return 0; };
         if let Some(environment) = active_trampoline(lua_state)
@@ -601,7 +590,7 @@ unsafe extern "sysv64" fn getfenv_inner(lua_state: usize) -> i32 {
         } else {
             environment_from_closure(closure).unwrap_or_else(script_environment)
         };
-        return if plausible_ptr(environment) { push_table(lua_state, environment) } else { 0 };
+        return push_environment_if_valid(lua_state, environment);
     }
     let level = match tag {
         TAG_NIL => 1usize,
@@ -629,7 +618,7 @@ unsafe extern "sysv64" fn getfenv_inner(lua_state: usize) -> i32 {
     };
     if level == 0 {
         let environment = script_environment();
-        return if plausible_ptr(environment) { push_table(lua_state, environment) } else { 0 };
+        return push_environment_if_valid(lua_state, environment);
     }
     let active = active_trampoline(lua_state);
     if let Some(active) = active {
@@ -637,7 +626,7 @@ unsafe extern "sysv64" fn getfenv_inner(lua_state: usize) -> i32 {
             let caller = frame_closure(lua_state, 1);
             if caller.is_some_and(|closure| active_target(active) == Some(closure)) {
                 if let Some(environment) = active_callstack_environment(active, level - 1) {
-                    return if plausible_ptr(environment) { push_table(lua_state, environment) } else { 0 };
+                    return push_environment_if_valid(lua_state, environment);
                 }
             }
         }
@@ -654,8 +643,7 @@ unsafe extern "sysv64" fn getfenv_inner(lua_state: usize) -> i32 {
     } else {
         environment_from_closure(target).unwrap_or_else(script_environment)
     };
-    if !plausible_ptr(environment) { return 0; }
-    push_table(lua_state, environment)
+    push_environment_if_valid(lua_state, environment)
 }
 
 unsafe extern "sysv64" fn bind_trampoline(lua_state: usize) -> i32 {
@@ -664,7 +652,7 @@ unsafe extern "sysv64" fn bind_trampoline(lua_state: usize) -> i32 {
         let base = read_ptr(lua_state + LS_BASE).filter(|&p| plausible_ptr(p))?;
         let top = read_ptr(lua_state + LS_TOP)?;
         if top < base.saturating_add(TVALUE_STRIDE) { return Some(0); }
-        if read_u32(base + 12) != Some(TAG_TABLE) { return Some(0); }
+        if read_u32(base + TVALUE_TAG) != Some(TAG_TABLE) { return Some(0); }
         let table = read_ptr(base).filter(|&p| is_table_object(p))?;
         Some(table)
     })().unwrap_or(0);
@@ -676,18 +664,24 @@ pub fn push_environment_cell(lua_state: usize, environment: usize) -> bool {
     push_table(lua_state, environment) == 1
 }
 
-fn push_table(lua_state: usize, table: usize) -> i32 {
+fn push_cell(lua_state: usize, cell: &[u8; TVALUE_STRIDE]) -> i32 {
     let Some(top) = read_ptr(lua_state + LS_TOP).filter(|&p| plausible_ptr(p)) else { return 0; };
+    if write_raw(top, cell) && write_ptr(lua_state + LS_TOP, top + TVALUE_STRIDE) { 1 } else { 0 }
+}
+
+fn push_table(lua_state: usize, table: usize) -> i32 {
     let mut cell = [0u8; TVALUE_STRIDE];
     cell[..8].copy_from_slice(&table.to_le_bytes());
-    cell[12..16].copy_from_slice(&TAG_TABLE.to_le_bytes());
-    if write_raw(top, &cell) && write_ptr(lua_state + LS_TOP, top + TVALUE_STRIDE) { 1 } else { 0 }
+    cell[TVALUE_TAG..TVALUE_TAG + 4].copy_from_slice(&TAG_TABLE.to_le_bytes());
+    push_cell(lua_state, &cell)
 }
 
 fn push_nil(lua_state: usize) -> i32 {
-    let Some(top) = read_ptr(lua_state + LS_TOP).filter(|&p| plausible_ptr(p)) else { return 0; };
-    if write_raw(top, &[0u8; TVALUE_STRIDE])
-        && write_ptr(lua_state + LS_TOP, top + TVALUE_STRIDE) { 1 } else { 0 }
+    push_cell(lua_state, &[0u8; TVALUE_STRIDE])
+}
+
+fn push_environment_if_valid(lua_state: usize, environment: usize) -> i32 {
+    if plausible_ptr(environment) { push_table(lua_state, environment) } else { 0 }
 }
 
 unsafe extern "sysv64" fn gettenv_raw(lua_state: usize) -> i32 {
@@ -697,8 +691,8 @@ unsafe extern "sysv64" fn gettenv_raw(lua_state: usize) -> i32 {
     };
     let Some(top) = read_ptr(lua_state + LS_TOP) else { return push_nil(lua_state); };
     let state = if top >= base.saturating_add(TVALUE_STRIDE)
-        && read_u32(base + 12) != Some(TAG_NIL) {
-        if read_u32(base + 12) != Some(TAG_THREAD) { return push_nil(lua_state); }
+        && read_u32(base + TVALUE_TAG) != Some(TAG_NIL) {
+        if read_u32(base + TVALUE_TAG) != Some(TAG_THREAD) { return push_nil(lua_state); }
         let Some(thread) = read_ptr(base).filter(|&p| plausible_ptr(p)
             && read_u8(p + 1) == Some(TAG_THREAD as u8)) else { return push_nil(lua_state); };
         thread
@@ -777,7 +771,7 @@ pub fn register(lua_state: usize, image_base: usize) -> Result<(), String> {
         LUA_CALLBACK_ERROR,
     ).ok_or("guest getfenv callback thunk could not be emitted")?;
     let getfenv_callback: unsafe extern "sysv64" fn(usize) -> i32 = unsafe { core::mem::transmute(thunk) };
-    PUSH_VALUE_ADDRESS.store(image_base + LUA_PUSHVALUE_RVA, Ordering::Release);
+    PUSH_VALUE_ADDRESS.store(image_base + PUSH_VALUE, Ordering::Release);
     IMAGE_BASE_ADDRESS.store(image_base, Ordering::Release);
     let push_closure: PushClosure = unsafe { core::mem::transmute(image_base + LUA_PUSHCLOSUREK_RVA) };
     let set_field: SetField = unsafe { core::mem::transmute(image_base + LUA_SETFIELD_RVA) };
@@ -798,11 +792,11 @@ pub fn register(lua_state: usize, image_base: usize) -> Result<(), String> {
                 if script_env != 0 {
                     if let Some(top) = read_ptr(lua_state + LS_TOP) {
                         if let Some(closure) = read_ptr(top.wrapping_sub(TVALUE_STRIDE)) {
-                            let _ = write_ptr(closure + CLOSURE_ENV_OFFSET, script_env);
+                            let _ = write_ptr(closure + CLOSURE_ENV, script_env);
                         }
                     }
                 }
-                set_field(lua_state, LUA_GLOBALSINDEX, name.as_ptr().cast());
+                set_field(lua_state, GLOBALS_INDEX, name.as_ptr().cast());
             }
         },
         |code| fault = code,

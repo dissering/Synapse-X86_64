@@ -36,14 +36,7 @@ static PERSISTENT_ENV_GENERATION: Mutex<Option<u64>> = Mutex::new(None);
 static ENVIRONMENT_PREPARE_LOCK: Mutex<()> = Mutex::new(());
 
 fn pipe_name() -> Vec<u16> {
-    let tag = crate::pipe_tag();
-    let pid = k32::process_id();
-    let name = if tag.is_empty() {
-        format!("\\\\.\\pipe\\elixir_lua_{pid}")
-    } else {
-        format!("\\\\.\\pipe\\elixir_lua_{tag}_{pid}")
-    };
-    string_to_wide(&name)
+    string_to_wide(&pipe_name_text())
 }
 
 fn pipe_name_text() -> String {
@@ -196,26 +189,27 @@ fn write_exact(pipe: Handle, buffer: &[u8]) -> bool {
     true
 }
 
-fn write_bounded_blob(pipe: Handle, text: &str, limit: usize) -> bool {
-    let bytes = utf8_prefix(text, limit).as_bytes();
-    let length = bytes.len() as u32;
-    if !write_exact(pipe, &length.to_le_bytes()) {
-        return false;
+fn read_flag(pipe: Handle) -> Option<bool> {
+    let mut flag = [0u8; 1];
+    if !read_exact(pipe, &mut flag) {
+        return None;
     }
-    bytes.is_empty() || write_exact(pipe, bytes)
+    Some(flag[0] != 0)
+}
+
+// Blob framing shared by the poll replies: u32 LE length, then the bounded
+// UTF-8 prefix. Pushing into one buffer lets serve() write a whole batch with
+// a single WriteFile instead of one syscall per field.
+fn push_bounded_blob(buffer: &mut Vec<u8>, text: &str, limit: usize) {
+    let bytes = utf8_prefix(text, limit).as_bytes();
+    buffer.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    buffer.extend_from_slice(bytes);
 }
 
 fn write_blob(pipe: Handle, text: &str) {
-    let _ = write_bounded_blob(pipe, text, MAX_DIAGNOSTIC);
-}
-
-fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
-    if let Some(text) = payload.downcast_ref::<&str>() {
-        (*text).to_string()
-    } else if let Some(text) = payload.downcast_ref::<String>() {
-        text.clone()
-    } else {
-        "non-string panic payload".to_string()
+    let bytes = utf8_prefix(text, MAX_DIAGNOSTIC).as_bytes();
+    if write_exact(pipe, &(bytes.len() as u32).to_le_bytes()) && !bytes.is_empty() {
+        let _ = write_exact(pipe, bytes);
     }
 }
 
@@ -250,25 +244,22 @@ fn truncate(mut text: String) -> String {
 }
 
 fn identity8_user_probe(source: &str) -> bool {
-    source.starts_with("-- @identity8-user-probe\n")
-        || source.starts_with("-- @identity8-user-probe\r\n")
+    starts_with_line(source, "-- @identity8-user-probe")
+}
+
+// Probe markers are matched as a whole first line, tolerating CRLF.
+fn starts_with_line(source: &str, marker: &str) -> bool {
+    let Some(rest) = source.strip_prefix(marker) else { return false };
+    rest.starts_with('\n') || rest.starts_with("\r\n")
 }
 
 fn user_chunk(source: &str, persistent: bool) -> &'static str {
-    let identity_probe = source.starts_with("-- @capability-probe-identity2\n")
-        || source.starts_with("-- @capability-probe-identity2\r\n");
-    let tls_probe = source.starts_with("-- @capability-probe-tls8\n")
-        || source.starts_with("-- @capability-probe-tls8\r\n");
-    let probe = source.starts_with("-- @capability-probe\n")
-        || source.starts_with("-- @capability-probe\r\n");
-    let namecall_generic_probe = source.starts_with("-- @namecall-generic-probe\n")
-        || source.starts_with("-- @namecall-generic-probe\r\n");
     if identity8_user_probe(source) { "external_ui_identity8_probe" }
-    else if namecall_generic_probe { "synx_namecall_generic_probe" }
+    else if starts_with_line(source, "-- @namecall-generic-probe") { "synx_namecall_generic_probe" }
     else if persistent { "Synapse X User Script" }
-    else if identity_probe { "synx_capability_probe_identity2" }
-    else if tls_probe { "synx_capability_probe_tls8" }
-    else if probe { "synx_capability_probe" }
+    else if starts_with_line(source, "-- @capability-probe-identity2") { "synx_capability_probe_identity2" }
+    else if starts_with_line(source, "-- @capability-probe-tls8") { "synx_capability_probe_tls8" }
+    else if starts_with_line(source, "-- @capability-probe") { "synx_capability_probe" }
     else { "external_ui" }
 }
 
@@ -302,7 +293,7 @@ fn execute_on_vm_with_bytecode(source: &str, bytecode: Option<&[u8]>) -> (bool, 
     match catch_unwind(AssertUnwindSafe(|| execute_on_vm_with_bytecode_inner(source, bytecode))) {
         Ok(result) => result,
         Err(payload) => {
-            let detail = panic_text(payload);
+            let detail = trace::panic_payload_text(payload.as_ref());
             trace::error(&format!("execution panicked: {detail}"));
             (false, truncate(error::format_internal_error("script execution", &detail)))
         }
@@ -310,18 +301,13 @@ fn execute_on_vm_with_bytecode(source: &str, bytecode: Option<&[u8]>) -> (bool, 
 }
 
 fn execute_on_vm_with_bytecode_inner(source: &str, bytecode: Option<&[u8]>) -> (bool, String) {
-                                                                           
-                                                                       
-    let bounded_probe = source.starts_with("-- @capability-probe\n")
-        || source.starts_with("-- @capability-probe\r\n")
-        || source.starts_with("-- @capability-probe-identity2\n")
-        || source.starts_with("-- @capability-probe-identity2\r\n")
-        || source.starts_with("-- @capability-probe-tls8\n")
-        || source.starts_with("-- @capability-probe-tls8\r\n");
+    // Capability probes run against the stock environment, so they are never
+    // treated as persistent user scripts.
+    let bounded_probe = starts_with_line(source, "-- @capability-probe")
+        || starts_with_line(source, "-- @capability-probe-identity2")
+        || starts_with_line(source, "-- @capability-probe-tls8");
     let persistent = !bounded_probe && !crate::environment_skipped();
-    let namecall_generic_probe = source.starts_with("-- @namecall-generic-probe\n")
-        || source.starts_with("-- @namecall-generic-probe\r\n");
-    if namecall_generic_probe && !persistent {
+    if starts_with_line(source, "-- @namecall-generic-probe") && !persistent {
         return (false, "generic NAMECALL probe requires a fresh executor environment".into());
     }
     if identity8_user_probe(source) && !persistent {
@@ -381,13 +367,8 @@ fn execute(source: String) -> (bool, String) {
         Ok(chunk) => chunk,
         Err(error) => return (false, error),
     };
-    if !crate::environment_skipped() {
-        if let Err(reason) = crate::prewarm_environment_bytecode() {
-            return (false, truncate(format!("environment bytecode preparation failed: {reason}")));
-        }
-        if let Err(reason) = prepare_environment_on_vm() {
-            return (false, truncate(format!("environment prelude failed: {reason}")));
-        }
+    if let Err(reason) = prepare_environment_for_execution() {
+        return (false, truncate(reason));
     }
     match crate::scheduler::submit(move || execute_on_vm_with_bytecode(&source, Some(&bytecode))) {
         Ok(result) => result,
@@ -409,12 +390,7 @@ pub(crate) fn execute_queued(source: &str) -> Result<(bool, String), String> {
         Ok(chunk) => chunk,
         Err(error) => return Ok((false, error)),
     };
-    if !crate::environment_skipped() {
-        crate::prewarm_environment_bytecode()
-            .map_err(|reason| truncate(format!("environment bytecode preparation failed: {reason}")))?;
-        prepare_environment_on_vm()
-            .map_err(|reason| truncate(format!("environment prelude failed: {reason}")))?;
-    }
+    prepare_environment_for_execution().map_err(truncate)?;
     let result = crate::scheduler::submit(move || {
         execute_on_vm_with_bytecode(&wrapped, Some(&bytecode))
     })?;
@@ -428,13 +404,21 @@ fn prepare() -> (bool, String) {
     if crate::environment_skipped() {
         return (false, "executor environment is disabled".into());
     }
-    if let Err(reason) = crate::prewarm_environment_bytecode() {
-        return (false, truncate(format!("environment bytecode preparation failed: {reason}")));
-    }
-    match prepare_environment_on_vm() {
+    match prepare_environment_for_execution() {
         Ok(()) => (true, "environment installed".into()),
         Err(reason) => (false, truncate(reason)),
     }
+}
+
+// Warms the environment bytecode and installs every stage on the VM thread,
+// with the error text both execute paths report verbatim.
+fn prepare_environment_for_execution() -> Result<(), String> {
+    if crate::environment_skipped() {
+        return Ok(());
+    }
+    crate::prewarm_environment_bytecode()
+        .map_err(|reason| format!("environment bytecode preparation failed: {reason}"))?;
+    prepare_environment_on_vm().map_err(|reason| format!("environment prelude failed: {reason}"))
 }
 
 fn prepare_environment_on_vm() -> Result<(), String> {
@@ -710,9 +694,7 @@ fn serve(pipe: Handle) {
             }
         }
         b'C' => {
-            let mut flag = [0u8; 1];
-            if read_exact(pipe, &mut flag) {
-                let enabled = flag[0] != 0;
+            if let Some(enabled) = read_flag(pipe) {
                 console_log::set_enabled(enabled);
                 trace::info(&format!("console output enabled set to {enabled}"));
                 let _ = write_exact(pipe, b"1");
@@ -723,39 +705,35 @@ fn serve(pipe: Handle) {
             if !read_exact(pipe, &mut request) {
                 return;
             }
-            let after_id = u64::from_le_bytes(request);
-            let batch = error::batch_since(after_id, MAX_ERROR_BATCH);
-            if !write_exact(pipe, &(batch.len() as u32).to_le_bytes()) {
-                return;
-            }
+            let batch = error::errors_since(u64::from_le_bytes(request), MAX_ERROR_BATCH);
+            let mut reply = Vec::with_capacity(4 + batch.len() * 96);
+            reply.extend_from_slice(&(batch.len() as u32).to_le_bytes());
             for record in batch {
-                if !write_exact(pipe, &record.id.to_le_bytes())
-                    || !write_exact(pipe, &[record.kind.code()])
-                    || !write_bounded_blob(pipe, &record.source, error::MAX_ERROR_SOURCE)
-                    || !write_bounded_blob(pipe, &record.message, error::MAX_ERROR_MESSAGE)
-                    || !write_bounded_blob(pipe, &record.traceback, error::MAX_ERROR_TRACEBACK) {
-                    return;
-                }
+                reply.extend_from_slice(&record.id.to_le_bytes());
+                reply.push(record.kind.code());
+                push_bounded_blob(&mut reply, &record.source, error::MAX_ERROR_SOURCE);
+                push_bounded_blob(&mut reply, &record.message, error::MAX_ERROR_MESSAGE);
+                push_bounded_blob(&mut reply, &record.traceback, error::MAX_ERROR_TRACEBACK);
             }
+            let _ = write_exact(pipe, &reply);
         }
         b'O' => {
             let mut request = [0u8; 8];
             if !read_exact(pipe, &mut request) {
                 return;
             }
-            let after_id = u64::from_le_bytes(request);
-            let batch: Vec<_> = console_log::output_since(after_id)
-                .into_iter().take(console_log::MAX_OUTPUT_BATCH).collect();
-            if !write_exact(pipe, &(batch.len() as u32).to_le_bytes()) {
-                return;
-            }
+            let batch = console_log::output_since(
+                u64::from_le_bytes(request),
+                console_log::MAX_OUTPUT_BATCH,
+            );
+            let mut reply = Vec::with_capacity(4 + batch.len() * 96);
+            reply.extend_from_slice(&(batch.len() as u32).to_le_bytes());
             for record in batch {
-                if !write_exact(pipe, &record.id.to_le_bytes())
-                    || !write_exact(pipe, &[record.level.code()])
-                    || !write_bounded_blob(pipe, &record.text, console_log::MAX_OUTPUT_TEXT) {
-                    return;
-                }
+                reply.extend_from_slice(&record.id.to_le_bytes());
+                reply.push(record.level.code());
+                push_bounded_blob(&mut reply, &record.text, console_log::MAX_OUTPUT_TEXT);
             }
+            let _ = write_exact(pipe, &reply);
         }
         b'T' => {
             let text = crate::probe_layout();
@@ -763,19 +741,16 @@ fn serve(pipe: Handle) {
             write_blob(pipe, &text);
         }
         b'L' => {
-            let mut flag = [0u8; 1];
-            if read_exact(pipe, &mut flag) {
-                let enabled = flag[0] != 0;
+            if let Some(enabled) = read_flag(pipe) {
                 guest_exec::set_lift_identity(enabled);
                 trace::info(&format!("identity lift set to {enabled}"));
                 let _ = write_exact(pipe, b"1");
             }
         }
         b'B' => {
-            let mut flag = [0u8; 1];
-            if read_exact(pipe, &mut flag) {
-                crate::set_skip_environment(flag[0] != 0);
-                trace::info(&format!("skip environment set to {}", flag[0] != 0));
+            if let Some(skipped) = read_flag(pipe) {
+                crate::set_skip_environment(skipped);
+                trace::info(&format!("skip environment set to {skipped}"));
                 let _ = write_exact(pipe, b"1");
             }
         }

@@ -48,12 +48,6 @@ impl CompileOptions {
     }
 }
 
-impl Default for CompileOptions {
-    fn default() -> Self {
-        Self::zeroed()
-    }
-}
-
                                                                              
 const _: () = assert!(core::mem::size_of::<CompileOptions>() == 96);
 const _: () = assert!(core::mem::offset_of!(CompileOptions, vector_lib) == 0x10);
@@ -104,7 +98,6 @@ fn compile_with_options(source: &str, optimization_level: i32, debug_level: i32)
     let mut options = CompileOptions::zeroed();
     options.optimization_level = optimization_level;
     options.debug_level = debug_level;
-    options.type_info_level = 0;
 
     let mut size: usize = 0;
     let pointer = unsafe { luau_compile(source.as_ptr(), source.len(), &mut options, &mut size) };
@@ -267,7 +260,7 @@ mod tests {
             rest = &tail[end..];
             if rest.is_empty() { break; }
         }
-        assert_eq!(count, 28, "runtime wrapper count changed");
+        assert_eq!(count, 26, "runtime wrapper count changed");
     }
 }
 

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use guest::layout::{LS_BASE, LS_GLOBAL, LS_GLOBALS, LS_TOP, TAG_FUNCTION, TAG_NIL, TAG_NUMBER, TAG_STRING, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
 use guest::memory::{plausible_ptr, read_ptr, read_u32, read_u64, write_ptr, write_raw};
-use crate::{logging::trace, scripts::luau};
+use crate::{logging::trace, native::support, scripts::luau};
 
 const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
 const SET_FIELD_RVA: usize = 0x236_4694;
@@ -656,35 +656,47 @@ unsafe extern "sysv64" fn movefile(lua_state: usize) -> i32 {
     rename_callback(lua_state, "movefile")
 }
 
+fn copy_paths(lua_state: usize) -> Result<(), String> {
+    let source = checked_path_arg_at(lua_state, 1, false)?;
+    let dest = checked_path_arg_at(lua_state, 2, false)?;
+    if blocked_program_path(&dest) {
+        return Err("copyfile: writing executable or program files is blocked".into());
+    }
+    let source_info = fs::metadata(&source).map_err(|error| io_error("copyfile", error))?;
+    if !source_info.is_file() { return Err("copyfile: source path is not a file".into()); }
+    if source == dest {
+        return Err("copyfile: source and destination paths are identical".into());
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|error| io_error("copyfile", error))?;
+    }
+    match fs::symlink_metadata(&dest) {
+        Ok(info) if info.is_dir() => return Err("copyfile: destination path is a folder".into()),
+        Ok(info) if info.file_type().is_symlink() =>
+            return Err("copyfile: destination path is a symlink".into()),
+        Ok(_) => {},
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) => return Err(io_error("copyfile", error)),
+    }
+    fs::copy(&source, &dest).map_err(|error| io_error("copyfile", error))?;
+    Ok(())
+}
+
 unsafe extern "sysv64" fn copyfile(lua_state: usize) -> i32 {
     let fs_base = GuestFsRestore::new();
-    let result = (|| -> Result<(), String> {
-        let source = checked_path_arg_at(lua_state, 1, false)?;
-        let dest = checked_path_arg_at(lua_state, 2, false)?;
-        if blocked_program_path(&dest) {
-            return Err("copyfile: writing executable or program files is blocked".into());
-        }
-        let source_info = fs::metadata(&source).map_err(|error| io_error("copyfile", error))?;
-        if !source_info.is_file() { return Err("copyfile: source path is not a file".into()); }
-        if source == dest {
-            return Err("copyfile: source and destination paths are identical".into());
-        }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|error| io_error("copyfile", error))?;
-        }
-        match fs::symlink_metadata(&dest) {
-            Ok(info) if info.is_dir() => return Err("copyfile: destination path is a folder".into()),
-            Ok(info) if info.file_type().is_symlink() =>
-                return Err("copyfile: destination path is a symlink".into()),
-            Ok(_) => {},
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-            Err(error) => return Err(io_error("copyfile", error)),
-        }
-        fs::copy(&source, &dest).map_err(|error| io_error("copyfile", error))?;
-        Ok(())
-    })();
+    let result = copy_paths(lua_state);
     fs_base.restore();
     push_unit_result(lua_state, result)
+}
+
+unsafe extern "sysv64" fn copyfile_api(lua_state: usize) -> i32 {
+    let fs_base = GuestFsRestore::new();
+    let result = copy_paths(lua_state);
+    fs_base.restore();
+    match result {
+        Ok(()) => 0,
+        Err(reason) => support::fail(lua_state, &reason),
+    }
 }
 
 unsafe extern "sysv64" fn readfile(lua_state: usize) -> i32 {
@@ -1092,6 +1104,11 @@ pub fn register() -> Result<(), String> {
         }
         Ok::<(), String>(())
     })?;
+    support::install(snapshot.image_base, snapshot.lua_state)?;
+    let mut callbacks = support::Callbacks::new()
+        .ok_or("filesystem callback thunk is unavailable")?;
+    callbacks.publish(snapshot.lua_state, "copyfile", copyfile_api)
+        .ok_or("copyfile callback could not be installed")?;
                                                                                
     compile_jobs().lock().unwrap_or_else(|poison| poison.into_inner()).entries.clear();
     *LOADER_SESSION.lock().unwrap_or_else(|poison| poison.into_inner()) =

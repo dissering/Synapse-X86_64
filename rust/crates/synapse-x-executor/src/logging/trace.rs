@@ -31,6 +31,16 @@ fn now_millis() -> u128 {
         .unwrap_or(0)
 }
 
+pub fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
 pub fn install_panic_hook() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -39,13 +49,7 @@ pub fn install_panic_hook() {
                 .location()
                 .map(|location| format!("{}:{}:{}", location.file(), location.line(), location.column()))
                 .unwrap_or_else(|| "unknown".to_string());
-            let payload = if let Some(text) = info.payload().downcast_ref::<&str>() {
-                (*text).to_string()
-            } else if let Some(text) = info.payload().downcast_ref::<String>() {
-                text.clone()
-            } else {
-                "non-string panic payload".to_string()
-            };
+            let payload = panic_payload_text(info.payload());
             let start = *START.get_or_init(now_millis);
             let elapsed = now_millis().saturating_sub(start);
             let line = format!("[+{elapsed:>7}ms] panic {payload} at {location}\n");
@@ -88,8 +92,11 @@ pub fn write(level: &str, message: &str) {
     let elapsed = now_millis().saturating_sub(start);
     if let Ok(mut slot) = LOG.lock() {
         if let Some(handle) = slot.as_mut() {
-            let _ = writeln!(handle, "[+{elapsed:>7}ms] {level:<5} {message}");
-            let _ = handle.flush();
+            // Format first, then write once: writeln! straight to the File issues
+            // one WriteFile per format fragment, which dominates this call.
+            let mut line = String::with_capacity(level.len() + message.len() + 24);
+            let _ = writeln!(line, "[+{elapsed:>7}ms] {level:<5} {message}");
+            let _ = handle.write_all(line.as_bytes());
         }
     }
 }

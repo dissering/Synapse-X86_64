@@ -7,10 +7,11 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use guest::layout::{LS_BASE, LS_TOP, TAG_BOOLEAN, TAG_NUMBER, TAG_STRING, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
+use guest::layout::{LS_BASE, LS_TOP, TAG_BOOLEAN, TAG_FUNCTION, TAG_NIL, TAG_NUMBER, TAG_STRING,
+    TAG_TABLE, TAG_THREAD, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
 use guest::memory::{plausible_ptr, read_ptr, read_raw, read_u32, write_ptr, write_raw};
 
-use crate::native::fs;
+use crate::native::{fs, support};
 
 const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
 const SET_FIELD_RVA: usize = 0x236_4694;
@@ -380,6 +381,346 @@ unsafe extern "sysv64" fn os_getenv_raw(lua_state: usize) -> i32 {
     }
 }
 
+/// Field wiring installed by the codec alias bundle. Kept as data so the
+/// offline stub and the native installer cannot drift apart.
+const CRYPT_ALIASES: &[(&str, &str)] = &[
+    ("lz4compress", "lz4compress"),
+    ("lz4decompress", "lz4decompress"),
+    ("zstdcompress", "zstdcompress"),
+    ("zstddecompress", "zstddecompress"),
+];
+const CRYPT_BASE64_ALIASES: &[(&str, &str)] = &[
+    ("encode", "base64encode"),
+    ("decode", "base64decode"),
+    ("lz4compress", "lz4compress"),
+    ("lz4decompress", "lz4decompress"),
+    ("zstdcompress", "zstdcompress"),
+    ("zstddecompress", "zstddecompress"),
+];
+const BASE64_ALIASES: &[(&str, &str)] = &[("encode", "base64encode"), ("decode", "base64decode")];
+
+fn table_or_create(lua_state: usize, name: &str) -> Option<usize> {
+    if let Some(cell) = support::global_value(lua_state, name) {
+        if support::cell_tag(&cell) == TAG_TABLE {
+            return Some(support::cell_address(&cell));
+        }
+    }
+    let table = support::create_table(lua_state, 0, 8)?;
+    let cell = support::table_cell(table);
+    let top = read_ptr(lua_state + LS_TOP)?;
+    let _ = write_ptr(lua_state + LS_TOP, top - TVALUE_STRIDE);
+    if !support::publish_value(lua_state, name, &cell) { return None; }
+    Some(table)
+}
+
+fn assign_global_field(lua_state: usize, table: usize, target: &str, source: &str) -> bool {
+    let value = support::global_value(lua_state, source).unwrap_or_else(support::nil_cell);
+    support::set_field_value(lua_state, table, target, &value)
+}
+
+unsafe extern "sysv64" fn zstd_compress_native(lua_state: usize) -> i32 {
+    let Some(data) = support::argument_cell(lua_state, 1)
+        .filter(|cell| support::cell_tag(cell) == TAG_STRING) else {
+        return support::fail(lua_state, "zstdcompress expects a string");
+    };
+    let level = support::argument_cell(lua_state, 2);
+    if level.as_ref().is_some_and(|cell| support::cell_tag(cell) != TAG_NUMBER) {
+        return support::fail(lua_state, "zstdcompress level must be a number");
+    }
+    let Some(raw) = support::global_function(lua_state, "__synx_zstd_compress_raw") else {
+        return support::fail(lua_state, "native extension is unavailable: __synx_zstd_compress_raw");
+    };
+    let arguments = level.map_or_else(|| vec![data], |level| vec![data, level]);
+    match support::call_lua(lua_state, raw, &arguments) {
+        Ok(count) if count >= 1 && support::result_cell(lua_state, 0)
+            .is_some_and(|cell| support::cell_tag(&cell) != TAG_NIL) => 1,
+        Ok(count) => {
+            let reason = if count >= 2 { support::result_cell(lua_state, 1)
+                .and_then(|cell| support::string_value(&cell)) } else { None };
+            support::fail(lua_state, reason.as_deref().unwrap_or("zstdcompress failed"))
+        }
+        Err(address) => support::finish(Err(address)),
+    }
+}
+
+unsafe extern "sysv64" fn zstd_decompress_native(lua_state: usize) -> i32 {
+    let Some(data) = support::argument_cell(lua_state, 1)
+        .filter(|cell| support::cell_tag(cell) == TAG_STRING) else {
+        return support::fail(lua_state, "zstddecompress expects a string");
+    };
+    let Some(raw) = support::global_function(lua_state, "__synx_zstd_decompress_raw") else {
+        return support::fail(lua_state, "native extension is unavailable: __synx_zstd_decompress_raw");
+    };
+    match support::call_lua(lua_state, raw, &[data]) {
+        Ok(count) if count >= 1 && support::result_cell(lua_state, 0)
+            .is_some_and(|cell| support::cell_tag(&cell) != TAG_NIL) => 1,
+        Ok(count) => {
+            let reason = if count >= 2 { support::result_cell(lua_state, 1)
+                .and_then(|cell| support::string_value(&cell)) } else { None };
+            support::fail(lua_state, reason.as_deref().unwrap_or("zstddecompress failed"))
+        }
+        Err(address) => support::finish(Err(address)),
+    }
+}
+
+unsafe extern "sysv64" fn install_codec_aliases_native(lua_state: usize) -> i32 {
+    let Some(mut callbacks) = support::Callbacks::new() else { return 0; };
+    if callbacks.publish(lua_state, "zstdcompress", zstd_compress_native).is_none()
+        || callbacks.publish(lua_state, "zstddecompress", zstd_decompress_native).is_none() {
+        return 0;
+    }
+    let Some(crypt) = table_or_create(lua_state, "crypt") else { return 0; };
+    for (target, source) in CRYPT_ALIASES {
+        if !assign_global_field(lua_state, crypt, target, source) { return 0; }
+    }
+    let base64_ordered = match support::lookup_string_field(crypt, "base64") {
+        Some((value, tag)) if tag & support::TAG_MASK == TAG_TABLE => value,
+        _ => {
+            let Some(table) = support::create_table(lua_state, 0, 8) else { return 0; };
+            if !support::set_field_value(lua_state, crypt, "base64", &support::table_cell(table)) {
+                return 0;
+            }
+            let top = read_ptr(lua_state + LS_TOP).unwrap_or(0);
+            let _ = write_ptr(lua_state + LS_TOP, top - TVALUE_STRIDE);
+            table
+        }
+    };
+    for (target, source) in CRYPT_BASE64_ALIASES {
+        if !assign_global_field(lua_state, base64_ordered, target, source) { return 0; }
+    }
+    let Some(base64) = table_or_create(lua_state, "base64") else { return 0; };
+    for (target, source) in BASE64_ALIASES {
+        if !assign_global_field(lua_state, base64, target, source) { return 0; }
+    }
+    0
+}
+
+const MAX_BUNDLE_ITEMS: usize = 65536;
+
+fn pop_cells(lua_state: usize, count: usize) -> bool {
+    let Some(top) = read_ptr(lua_state + LS_TOP) else { return false; };
+    let Some(reduced) = top.checked_sub(count.saturating_mul(TVALUE_STRIDE)) else { return false; };
+    write_ptr(lua_state + LS_TOP, reduced)
+}
+
+fn raise(lua_state: usize, message: &str) -> usize {
+    let _ = support::push_text(lua_state, message);
+    0
+}
+
+unsafe extern "sysv64" fn getthreads_native(lua_state: usize) -> i32 {
+    support::finish(getthreads_api(lua_state))
+}
+unsafe extern "sysv64" fn getscriptglobals_native(lua_state: usize) -> i32 {
+    support::finish(getscriptglobals_api(lua_state))
+}
+unsafe extern "sysv64" fn getinstancesbyclass_native(lua_state: usize) -> i32 {
+    support::finish(getinstancesbyclass_api(lua_state))
+}
+unsafe extern "sysv64" fn getinstancecache_native(lua_state: usize) -> i32 {
+    support::finish(getinstancecache_api(lua_state))
+}
+
+fn push_or_nil(lua_state: usize, cell: Option<support::Cell>) -> usize {
+    match cell {
+        Some(cell) => if support::push_cell(lua_state, &cell) { 1 } else { 0 },
+        None => support::push_nil(lua_state) as usize,
+    }
+}
+
+fn typeof_text(lua_state: usize, value: &support::Cell) -> Result<Option<String>, usize> {
+    let Some(function) = support::global_function(lua_state, "typeof") else { return Ok(None); };
+    let count = support::call_lua(lua_state, function, &[*value])?;
+    Ok((count >= 1).then(|| support::result_cell(lua_state, 0)
+        .and_then(|cell| support::string_value(&cell))).flatten())
+}
+
+fn getthreads_api(lua_state: usize) -> Result<usize, usize> {
+    let current = match support::global_table(lua_state, "coroutine")
+        .and_then(|table| support::table_field_function(table, "running")) {
+        Some(running) => {
+            let count = support::call_lua(lua_state, running, &[])?;
+            if count >= 1 { support::result_cell(lua_state, 0) } else { None }
+        }
+        None => None,
+    };
+    let threads = match (support::global_function(lua_state, "pcall"),
+        support::global_function(lua_state, "getallthreads")) {
+        (Some(pcall), Some(all)) => {
+            let count = support::call_lua(lua_state, pcall, &[support::function_cell(all)])?;
+            if count >= 2 && support::result_boolean(lua_state, 0) {
+                support::result_cell(lua_state, 1).filter(|cell| support::cell_tag(cell) == TAG_TABLE)
+            } else { None }
+        }
+        _ => None,
+    };
+    let threads_keep = match threads.as_ref() {
+        Some(cell) => support::Keep::store(lua_state, cell),
+        None => None,
+    };
+    let Some(result) = support::create_table(lua_state, 0, 0) else { return Ok(0); };
+    let mut seen = std::collections::HashSet::new();
+    let mut written = 0usize;
+    if let Some(cell) = threads_keep.as_ref().and_then(|keep| keep.get()) {
+        for index in 1..=MAX_BUNDLE_ITEMS {
+            let Some((value, tag)) = support::lookup_number_field(support::cell_address(&cell), index)
+                else { break; };
+            if tag & support::TAG_MASK != TAG_THREAD { continue; }
+            if current.as_ref().is_some_and(|current| support::cell_address(current) == value) {
+                continue;
+            }
+            if !seen.insert(value) { continue; }
+            written += 1;
+            support::set_table_value(lua_state, &support::table_cell(result),
+                &support::number_cell(written as f64), &support::cell_from(value, tag));
+        }
+    }
+    Ok(1)
+}
+
+fn getscriptglobals_api(lua_state: usize) -> Result<usize, usize> {
+    let value = support::argument_cell(lua_state, 1);
+    match value {
+        None => match support::global_function(lua_state, "getgenv") {
+            Some(getgenv) => support::call_lua(lua_state, getgenv, &[]),
+            None => Ok(0),
+        },
+        Some(cell) if support::cell_tag(&cell) == TAG_THREAD => {
+            match support::global_function(lua_state, "gettenv") {
+                Some(gettenv) => support::call_lua(lua_state, gettenv, &[cell]),
+                None => Ok(0),
+            }
+        }
+        Some(cell) if support::cell_tag(&cell) == TAG_FUNCTION => {
+            let (Some(pcall), Some(getfenv)) = (support::global_function(lua_state, "pcall"),
+                support::global_function(lua_state, "getfenv")) else { return Ok(0); };
+            let count = support::call_lua(lua_state, pcall,
+                &[support::function_cell(getfenv), cell])?;
+            if count >= 1 && support::result_boolean(lua_state, 0) {
+                return Ok(1);
+            }
+            Err(raise(lua_state, "getscriptglobals could not read the function environment"))
+        }
+        Some(cell) => {
+            if typeof_text(lua_state, &cell)?.as_deref() != Some("Instance") {
+                return Err(raise(lua_state,
+                    "getscriptglobals expects script, thread, function, or nil"));
+            }
+            match support::global_function(lua_state, "getsenv") {
+                Some(getsenv) => support::call_lua(lua_state, getsenv, &[cell]),
+                None => Ok(0),
+            }
+        }
+    }
+}
+
+fn getinstancesbyclass_api(lua_state: usize) -> Result<usize, usize> {
+    let Some(class_name) = support::argument_cell(lua_state, 1)
+        .filter(|cell| support::cell_tag(cell) == TAG_STRING)
+        .and_then(|cell| support::string_value(&cell)) else {
+        return Err(raise(lua_state, "getinstancesbyclass expects a class name"));
+    };
+    let Some(result) = support::create_table(lua_state, 0, 0) else { return Ok(0); };
+    let Some(result_keep) = support::Keep::store(lua_state, &support::table_cell(result))
+        else { return Ok(0); };
+    let _ = pop_cells(lua_state, 1);
+    let descendants = (|| -> Result<Option<support::Cell>, usize> {
+        let Some(game) = support::global_value(lua_state, "game") else { return Ok(None); };
+        let (Some(pcall), Some(method)) = (support::global_function(lua_state, "pcall"),
+            support::index_object(lua_state, &game, "GetDescendants")?) else { return Ok(None); };
+        if support::cell_tag(&method) != TAG_FUNCTION { return Ok(None); }
+        let count = support::call_lua(lua_state, pcall, &[method, game])?;
+        if count < 2 || !support::result_boolean(lua_state, 0) { return Ok(None); }
+        Ok(support::result_cell(lua_state, 1).filter(|cell| support::cell_tag(cell) == TAG_TABLE))
+    })()?;
+    let descendants_keep = match descendants.as_ref() {
+        Some(cell) => support::Keep::store(lua_state, cell),
+        None => None,
+    };
+    let mut written = 0usize;
+    if let Some(descendants) = descendants_keep.as_ref().and_then(|keep| keep.get()) {
+        for index in 1..=MAX_BUNDLE_ITEMS {
+            let Some((value, tag)) = support::lookup_number_field(
+                support::cell_address(&descendants), index) else { break; };
+            let instance = support::cell_from(value, tag);
+            if typeof_text(lua_state, &instance)?.as_deref() != Some("Instance") { continue; }
+            let name = match support::index_object(lua_state, &instance, "ClassName") {
+                Ok(Some(cell)) => support::string_value(&cell),
+                Ok(None) => None,
+                Err(address) if address == usize::MAX => return Err(address),
+                Err(_) => { let _ = write_ptr(lua_state + LS_TOP, base(lua_state).unwrap_or(0)); None }
+            };
+            if name.as_deref() == Some(class_name.as_str()) {
+                written += 1;
+                support::set_table_value(lua_state, &support::table_cell(result),
+                    &support::number_cell(written as f64), &instance);
+            }
+        }
+    }
+    Ok(push_or_nil(lua_state, result_keep.get()))
+}
+
+fn getinstancecache_api(lua_state: usize) -> Result<usize, usize> {
+    let Some(result) = support::create_table(lua_state, 0, 0) else { return Ok(0); };
+    let Some(result_keep) = support::Keep::store(lua_state, &support::table_cell(result))
+        else { return Ok(0); };
+    let _ = pop_cells(lua_state, 1);
+    let registry = (|| -> Result<Option<support::Cell>, usize> {
+        let Some(getreg) = support::global_function(lua_state, "getreg") else { return Ok(None); };
+        let count = support::call_lua(lua_state, getreg, &[])?;
+        Ok((count >= 1).then(|| support::result_cell(lua_state, 0)
+            .filter(|cell| support::cell_tag(cell) == TAG_TABLE)).flatten())
+    })()?;
+    let Some(registry) = registry else { return Ok(push_or_nil(lua_state, result_keep.get())) };
+    let Some(registry_keep) = support::Keep::store(lua_state, &registry) else { return Ok(0); };
+    let key = (|| -> Result<Option<support::Cell>, usize> {
+        let Some(registry_key) = support::global_function(lua_state,
+            "__synapse_instance_cache_registry_key") else { return Ok(None); };
+        let count = support::call_lua(lua_state, registry_key, &[])?;
+        Ok((count >= 1).then(|| support::result_cell(lua_state, 0)
+            .filter(|cell| support::cell_tag(cell) != TAG_NIL)).flatten())
+    })()?;
+    let Some(key) = key else { return Ok(push_or_nil(lua_state, result_keep.get())) };
+    let Some(key_keep) = support::Keep::store(lua_state, &key) else { return Ok(0); };
+    let cache = support::lookup_object_field(support::cell_address(&registry),
+        support::cell_address(&key), support::cell_tag(&key))
+        .filter(|(_, tag)| tag & support::TAG_MASK == TAG_TABLE)
+        .map(|(value, tag)| support::cell_from(value, tag));
+    let Some(cache) = cache else { return Ok(push_or_nil(lua_state, result_keep.get())) };
+    let Some(cache_keep) = support::Keep::store(lua_state, &cache) else { return Ok(0); };
+    let Some(next) = support::global_function(lua_state, "next") else {
+        return Ok(push_or_nil(lua_state, result_keep.get()));
+    };
+    let Some(type_of) = support::global_function(lua_state, "typeof") else {
+        return Ok(push_or_nil(lua_state, result_keep.get()));
+    };
+    let cache = support::cell_address(&cache_keep.get().unwrap_or(cache));
+    let mut key = support::nil_cell();
+    for _ in 0..MAX_BUNDLE_ITEMS {
+        let count = support::call_lua(lua_state, next, &[support::table_cell(cache), key])?;
+        if count == 0 { break; }
+        let Some(entry_key) = support::result_cell(lua_state, 0)
+            .filter(|cell| support::cell_tag(cell) != TAG_NIL) else { break; };
+        let value = support::result_cell(lua_state, 1).unwrap_or_else(support::nil_cell);
+        let Some(key_keep) = support::Keep::store(lua_state, &entry_key) else { break; };
+        let Some(value_keep) = support::Keep::store(lua_state, &value) else { break; };
+        let count = support::call_lua(lua_state, type_of, &[value])?;
+        let is_instance = count >= 1 && support::result_cell(lua_state, 0)
+            .and_then(|cell| support::string_value(&cell)).as_deref() == Some("Instance");
+        if is_instance {
+            let entry_key = key_keep.get().unwrap_or_else(support::nil_cell);
+            let value = value_keep.get().unwrap_or_else(support::nil_cell);
+            support::set_table_value(lua_state, &support::table_cell(result), &entry_key, &value);
+        }
+        key = key_keep.get().unwrap_or_else(support::nil_cell);
+    }
+    Ok(push_or_nil(lua_state, result_keep.get()))
+}
+
+fn base(lua_state: usize) -> Option<usize> {
+    read_ptr(lua_state + LS_BASE)
+}
+
 pub fn register() -> Result<(), String> {
     let snapshot = guest::exec::ready_snapshot()?;
     guest::exec::with_guest_fs(|| unsafe {
@@ -400,12 +741,38 @@ pub fn register() -> Result<(), String> {
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());
         }
     });
+    support::install(snapshot.image_base, snapshot.lua_state)?;
+    let mut callbacks = support::Callbacks::new()
+        .ok_or("misc callback thunk is unavailable")?;
+    callbacks.publish(snapshot.lua_state, "__synx_install_codec_aliases_raw",
+        install_codec_aliases_native)
+        .ok_or("codec alias installer could not be installed")?;
+    for (name, callback) in [
+        ("getthreads", getthreads_native as unsafe extern "sysv64" fn(usize) -> i32),
+        ("getinstancesbyclass", getinstancesbyclass_native),
+        ("getinstancecache", getinstancecache_native),
+        ("getscriptglobals", getscriptglobals_native),
+    ] {
+        callbacks.publish(snapshot.lua_state, name, callback)
+            .ok_or_else(|| format!("extension helper {name} could not be installed"))?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::exposed_environment_name;
+    use super::{exposed_environment_name, BASE64_ALIASES, CRYPT_ALIASES, CRYPT_BASE64_ALIASES};
+
+    #[test]
+    fn codec_alias_tables_match_the_wrapper_contract() {
+        assert_eq!(CRYPT_ALIASES, &[("lz4compress", "lz4compress"),
+            ("lz4decompress", "lz4decompress"), ("zstdcompress", "zstdcompress"),
+            ("zstddecompress", "zstddecompress")]);
+        assert_eq!(CRYPT_BASE64_ALIASES.len(), 6);
+        assert!(CRYPT_BASE64_ALIASES.contains(&("encode", "base64encode")));
+        assert!(CRYPT_BASE64_ALIASES.contains(&("zstddecompress", "zstddecompress")));
+        assert_eq!(BASE64_ALIASES, &[("encode", "base64encode"), ("decode", "base64decode")]);
+    }
 
     #[test]
     fn environment_allowlist_is_case_insensitive_and_closed() {

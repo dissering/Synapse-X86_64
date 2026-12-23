@@ -1,7 +1,10 @@
 //! Table access, metamethod operations and arithmetic, mirroring the
 //! corresponding `VM` methods in `vm.cpp`.
 
-use clvm_core::{Op, Value, Vec3};
+use clvm_core::{
+    numeric::{floor_div, luau_mod},
+    Op, Value, Vec3,
+};
 
 use crate::vm::{VmResult, MAX_META_CHAIN, VM};
 
@@ -33,23 +36,6 @@ pub(crate) fn vector_property(vec: Vec3, prop: &[u8]) -> Option<Value> {
     }
 }
 
-/// Luau floor division.
-pub(crate) fn floor_div(a: f64, b: f64) -> f64 {
-    (a / b).floor()
-}
-
-/// Luau modulo (sign follows the divisor).
-pub(crate) fn luau_mod(a: f64, b: f64) -> f64 {
-    if b == 0.0 {
-        return f64::NAN;
-    }
-    let mut r = a % b;
-    if (r > 0.0 && b < 0.0) || (r < 0.0 && b > 0.0) {
-        r += b;
-    }
-    r
-}
-
 impl VM<'_> {
     /// Bytes of a string value, if it is one.
     pub(crate) fn string_value(&self, v: Value) -> Option<Vec<u8>> {
@@ -57,6 +43,52 @@ impl VM<'_> {
             Value::String(s) => self.state.string_bytes(s).map(|b| b.to_vec()),
             _ => None,
         }
+    }
+
+    /// Byte slices of two string operands, for ordering comparisons.
+    pub(crate) fn string_pair(&self, a: Value, b: Value) -> Option<(&[u8], &[u8])> {
+        match (a, b) {
+            (Value::String(x), Value::String(y)) => Some((
+                self.state.string_bytes(x).unwrap_or(&[]),
+                self.state.string_bytes(y).unwrap_or(&[]),
+            )),
+            _ => None,
+        }
+    }
+
+    /// Append the concatenation bytes of a string or number primitive.
+    fn concat_bytes(&self, v: Value, out: &mut Vec<u8>) {
+        match v {
+            Value::String(s) => {
+                if let Some(b) = self.state.string_bytes(s) {
+                    out.extend_from_slice(b);
+                }
+            }
+            Value::Number(n) => out.extend_from_slice(Self::format_number(n).as_bytes()),
+            _ => {}
+        }
+    }
+
+    /// Concatenate two primitives into one interned string.
+    pub(crate) fn concat_pair(&mut self, lhs: Value, rhs: Value) -> Value {
+        let mut bytes = Vec::new();
+        self.concat_bytes(lhs, &mut bytes);
+        self.concat_bytes(rhs, &mut bytes);
+        Value::String(self.state.intern_string(&bytes))
+    }
+
+    /// Concatenate a stack range of primitives into one interned string.
+    pub(crate) fn concat_range_primitive(
+        &mut self,
+        co: clvm_core::GcRef,
+        first_abs: usize,
+        last_abs: usize,
+    ) -> Value {
+        let mut bytes = Vec::new();
+        for i in first_abs..=last_abs {
+            self.concat_bytes(self.get(co, i), &mut bytes);
+        }
+        Value::String(self.state.intern_string(&bytes))
     }
 
     /// `VM::getTable`: index with `__index` chain support.
@@ -277,22 +309,7 @@ impl VM<'_> {
             .all(|i| matches!(self.get(co, i), Value::String(_) | Value::Number(_)));
 
         if all_primitive {
-            let mut combined: Vec<u8> = Vec::new();
-            for i in first_abs..=last_abs {
-                match self.get(co, i) {
-                    Value::String(s) => {
-                        if let Some(bytes) = self.state.string_bytes(s) {
-                            combined.extend_from_slice(bytes);
-                        }
-                    }
-                    Value::Number(n) => {
-                        combined.extend_from_slice(Self::format_number(n).as_bytes())
-                    }
-                    _ => {}
-                }
-            }
-            let s = self.state.intern_string(&combined);
-            return Ok(Value::String(s));
+            return Ok(self.concat_range_primitive(co, first_abs, last_abs));
         }
 
         // Right-to-left fold supporting __concat.
@@ -303,27 +320,7 @@ impl VM<'_> {
             let lhs_prim = matches!(lhs, Value::String(_) | Value::Number(_));
             let acc_prim = matches!(acc, Value::String(_) | Value::Number(_));
             if lhs_prim && acc_prim {
-                let mut bytes: Vec<u8> = Vec::new();
-                match lhs {
-                    Value::String(s) => {
-                        if let Some(b) = self.state.string_bytes(s) {
-                            bytes.extend_from_slice(b);
-                        }
-                    }
-                    Value::Number(n) => bytes.extend_from_slice(Self::format_number(n).as_bytes()),
-                    _ => {}
-                }
-                match acc {
-                    Value::String(s) => {
-                        if let Some(b) = self.state.string_bytes(s) {
-                            bytes.extend_from_slice(b);
-                        }
-                    }
-                    Value::Number(n) => bytes.extend_from_slice(Self::format_number(n).as_bytes()),
-                    _ => {}
-                }
-                let s = self.state.intern_string(&bytes);
-                acc = Value::String(s);
+                acc = self.concat_pair(lhs, acc);
                 idx -= 1;
                 continue;
             }
@@ -388,14 +385,11 @@ impl VM<'_> {
 
     /// `VM::lessThan`.
     pub fn less_than(&mut self, co: clvm_core::GcRef, a: Value, b: Value) -> VmResult<bool> {
-        match (a, b) {
-            (Value::Number(x), Value::Number(y)) => return Ok(x < y),
-            (Value::String(x), Value::String(y)) => {
-                let xb = self.state.string_bytes(x).unwrap_or(&[]).to_vec();
-                let yb = self.state.string_bytes(y).unwrap_or(&[]).to_vec();
-                return Ok(xb < yb);
-            }
-            _ => {}
+        if let (Value::Number(x), Value::Number(y)) = (a, b) {
+            return Ok(x < y);
+        }
+        if let Some((x, y)) = self.string_pair(a, b) {
+            return Ok(x < y);
         }
         let mut mm = self
             .state
@@ -426,14 +420,11 @@ impl VM<'_> {
 
     /// `VM::lessEqual`, with the `not (b < a)` fallback.
     pub fn less_equal(&mut self, co: clvm_core::GcRef, a: Value, b: Value) -> VmResult<bool> {
-        match (a, b) {
-            (Value::Number(x), Value::Number(y)) => return Ok(x <= y),
-            (Value::String(x), Value::String(y)) => {
-                let xb = self.state.string_bytes(x).unwrap_or(&[]).to_vec();
-                let yb = self.state.string_bytes(y).unwrap_or(&[]).to_vec();
-                return Ok(xb <= yb);
-            }
-            _ => {}
+        if let (Value::Number(x), Value::Number(y)) = (a, b) {
+            return Ok(x <= y);
+        }
+        if let Some((x, y)) = self.string_pair(a, b) {
+            return Ok(x <= y);
         }
         let mut mm = self
             .state
@@ -506,7 +497,7 @@ impl VM<'_> {
     }
 
     /// Vector arithmetic shared by the plain and relay paths.
-    fn vector_arith(op: Op, lhs: Value, rhs: Value) -> Option<Value> {
+    pub(crate) fn vector_arith(op: Op, lhs: Value, rhs: Value) -> Option<Value> {
         match (lhs, rhs) {
             (Value::Vector(a), Value::Vector(b)) => match op {
                 Op::Add => Some(Value::Vector(Vec3::new(a.x + b.x, a.y + b.y, a.z + b.z))),

@@ -1,24 +1,8 @@
 //! Constant folding, mirroring the `optimizeAstConstants` pass of
 //! `CLVM/Compiler/src/clvm_compiler.cpp`.
 
+use clvm_core::numeric::{floor_div, luau_mod};
 use clvm_parser::{BinOp, Block, Expr, ExprKind, FuncBody, Stmt, StmtKind, UnOp};
-
-/// Floor division used by Luau's `//`.
-fn luau_floor_div(a: f64, b: f64) -> f64 {
-    (a / b).floor()
-}
-
-/// Luau's `%`, which takes the sign of the divisor.
-fn luau_mod(a: f64, b: f64) -> f64 {
-    if b == 0.0 {
-        return f64::NAN;
-    }
-    let mut r = a % b;
-    if (r > 0.0 && b < 0.0) || (r < 0.0 && b > 0.0) {
-        r += b;
-    }
-    r
-}
 
 fn is_const_literal(expr: Option<&Expr>) -> bool {
     matches!(
@@ -243,7 +227,7 @@ pub fn fold_expr(slot: &mut Option<Box<Expr>>) {
                     }
                     BinOp::IDiv => {
                         if b != 0.0 {
-                            Some(number_expr(line, column, luau_floor_div(a, b)))
+                            Some(number_expr(line, column, floor_div(a, b)))
                         } else {
                             None
                         }

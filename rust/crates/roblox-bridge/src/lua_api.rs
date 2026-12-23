@@ -42,6 +42,38 @@ fn arg_string(ctx: &HostContext<'_>, index: i32) -> Option<String> {
     value_string(ctx.vm, ctx.arg(index))
 }
 
+fn collect_args(ctx: &HostContext<'_>, first: i32) -> Vec<Value> {
+    (first..ctx.nargs).map(|index| ctx.arg(index)).collect()
+}
+
+fn namecall_method(ctx: &mut HostContext<'_>, owner: &str) -> Result<String, VmSignal> {
+    let Some(name) = ctx.vm.coroutine(ctx.co).and_then(|c| c.namecall_method) else {
+        return Err(fail(ctx, format!("{owner} namecall without a method name")));
+    };
+    Ok(ctx
+        .vm
+        .string_bytes(name)
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default())
+}
+
+fn require_yieldable(ctx: &mut HostContext<'_>, member: &str) -> Result<(), VmSignal> {
+    let co = ctx.co;
+    let outside = co == ctx.vm.main_thread()
+        || ctx
+            .vm
+            .coroutine(co)
+            .map(|c| c.caller.is_none())
+            .unwrap_or(true);
+    if outside {
+        return Err(fail(
+            ctx,
+            format!("{member}: attempt to yield from outside a coroutine"),
+        ));
+    }
+    Ok(())
+}
+
 fn set_table_field(vm: &mut VMState, table: GcRef, key: &str, value: Value) {
     let interned = vm.intern_str(key);
     if let Some(object) = vm.table_mut(table) {
@@ -74,8 +106,12 @@ fn new_native(
 
 fn lookup_method(vm: &mut VMState, shared: &Shared, class: &str, key: &str) -> Value {
     let methods = shared.borrow().methods;
-    let interned = vm.intern_str(&format!("{class}:{key}"));
-    vm.table_get(methods, Value::String(interned))
+    let class_key = vm.intern_str(class);
+    let Value::Table(table) = vm.table_get(methods, Value::String(class_key)) else {
+        return Value::Nil;
+    };
+    let key = vm.intern_str(key);
+    vm.table_get(table, Value::String(key))
 }
 
 fn self_instance(
@@ -132,10 +168,6 @@ fn self_drawing(ctx: &mut HostContext<'_>, shared: &Shared, member: &str) -> Res
         Some(id) => Ok(id),
         None => Err(fail(ctx, format!("{member}: expected Drawing"))),
     }
-}
-
-fn join_class_member(prefix: &str, member: &str) -> String {
-    format!("{prefix}:{member}")
 }
 
 fn push_instance(ctx: &mut HostContext, shared: &Shared, instance: &Instance) {
@@ -266,6 +298,18 @@ pub(crate) fn install_metatables(vm: &mut VMState, shared: &Shared) {
         runtime::root_value(shared, vm, Value::Table(meta));
 
     // ---- cached dot-access methods ----
+    let instance_methods = vm.new_table(0, INSTANCE_METHODS.len());
+    let signal_methods = vm.new_table(0, SIGNAL_METHODS.len());
+    let connection_methods = vm.new_table(0, 1);
+    let drawing_methods = vm.new_table(0, 1);
+    for (class, table) in [
+        ("instance", instance_methods),
+        ("signal", signal_methods),
+        ("connection", connection_methods),
+        ("drawing", drawing_methods),
+    ] {
+        set_table_field(vm, shared.borrow().methods, class, Value::Table(table));
+    }
     for method in INSTANCE_METHODS {
         let name = method.to_string();
         let native = new_native(
@@ -274,37 +318,29 @@ pub(crate) fn install_metatables(vm: &mut VMState, shared: &Shared) {
             &format!("instance.{name}"),
             move |ctx, shared| instance_method_call(shared, &name, ctx),
         );
-        let key = join_class_member("instance", method);
-        set_table_field(vm, shared.borrow().methods, &key, Value::Native(native));
+        shared
+            .borrow_mut()
+            .instance_members
+            .insert(method.to_string());
+        set_table_field(vm, instance_methods, method, Value::Native(native));
     }
     for method in SIGNAL_METHODS {
         let name = method.to_string();
         let native = new_native(vm, shared, &format!("signal.{name}"), move |ctx, shared| {
             signal_method_call(shared, &name, ctx)
         });
-        let key = join_class_member("signal", method);
-        set_table_field(vm, shared.borrow().methods, &key, Value::Native(native));
+        set_table_field(vm, signal_methods, method, Value::Native(native));
     }
     let name = "Disconnect".to_string();
     let native = new_native(vm, shared, "connection.Disconnect", move |ctx, shared| {
         connection_method_call(shared, &name, ctx)
     });
-    set_table_field(
-        vm,
-        shared.borrow().methods,
-        &join_class_member("connection", "Disconnect"),
-        Value::Native(native),
-    );
+    set_table_field(vm, connection_methods, "Disconnect", Value::Native(native));
     let name = "Remove".to_string();
     let native = new_native(vm, shared, "drawing.Remove", move |ctx, shared| {
         drawing_method_call(shared, &name, ctx)
     });
-    set_table_field(
-        vm,
-        shared.borrow().methods,
-        &join_class_member("drawing", "Remove"),
-        Value::Native(native),
-    );
+    set_table_field(vm, drawing_methods, "Remove", Value::Native(native));
 }
 
 /// Install the script-visible globals and constructor libraries.
@@ -336,14 +372,11 @@ pub(crate) fn install_environment(vm: &mut VMState, shared: &Shared) {
 
 fn find_child(instance: &Instance, wanted: &str, recursive: bool) -> Option<Instance> {
     if !recursive {
-        return instance
-            .children()
-            .into_iter()
-            .find(|child| child.name() == wanted);
+        return instance.find_child(wanted);
     }
     let mut stack: Vec<Instance> = instance.children().into_iter().rev().collect();
     while let Some(node) = stack.pop() {
-        if node.name() == wanted {
+        if node.name_is(wanted) {
             return Some(node);
         }
         stack.extend(node.children().into_iter().rev());
@@ -412,6 +445,18 @@ fn clone_node(
     Some(copy)
 }
 
+fn find_service(shared: &Shared, instance: &Instance, service_name: &str) -> Option<Instance> {
+    if service_name == "Workspace" {
+        if let Some(workspace) = shared.borrow().workspace.clone() {
+            return Some(workspace);
+        }
+    }
+    instance
+        .children()
+        .into_iter()
+        .find(|child| child.class_name_is(service_name) || child.name_is(service_name))
+}
+
 fn instance_index(ctx: &mut HostContext<'_>, shared: &Shared) -> Result<(), VmSignal> {
     let instance = self_instance(ctx, shared, "__index", true)?;
     let Some(key) = arg_string(ctx, 1) else {
@@ -435,7 +480,7 @@ fn instance_index(ctx: &mut HostContext<'_>, shared: &Shared) -> Result<(), VmSi
         return Ok(());
     }
     for child in instance.children() {
-        if child.name() == key {
+        if child.name_is(&key) {
             push_instance(ctx, shared, &child);
             return Ok(());
         }
@@ -473,14 +518,7 @@ fn instance_new_index(ctx: &mut HostContext<'_>, shared: &Shared) -> Result<(), 
 
 fn instance_namecall(ctx: &mut HostContext<'_>, shared: &Shared) -> Result<(), VmSignal> {
     let instance = self_instance(ctx, shared, "__namecall", true)?;
-    let method = match ctx.vm.coroutine(ctx.co).and_then(|c| c.namecall_method) {
-        Some(name) => ctx
-            .vm
-            .string_bytes(name)
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default(),
-        None => return Err(fail(ctx, "instance namecall without a method name")),
-    };
+    let method = namecall_method(ctx, "instance")?;
     instance_method_call_for(shared, &method, ctx, instance)
 }
 
@@ -530,7 +568,7 @@ fn instance_method_call_for(
         match instance
             .children()
             .into_iter()
-            .find(|child| child.class_name() == wanted)
+            .find(|child| child.class_name_is(&wanted))
         {
             Some(found) => push_instance(ctx, shared, &found),
             None => ctx.push_nil(),
@@ -599,20 +637,8 @@ fn instance_method_call_for(
             ctx.push_nil();
             return Ok(());
         }
+        require_yieldable(ctx, "WaitForChild")?;
         let co = ctx.co;
-        let main = ctx.vm.main_thread();
-        let outside = co == main
-            || ctx
-                .vm
-                .coroutine(co)
-                .map(|c| c.caller.is_none())
-                .unwrap_or(true);
-        if outside {
-            return Err(fail(
-                ctx,
-                "WaitForChild: attempt to yield from outside a coroutine",
-            ));
-        }
         let now = shared.borrow().scheduler.now();
         let id = {
             let mut state = shared.borrow_mut();
@@ -651,17 +677,9 @@ fn instance_method_call_for(
         let Some(service_name) = arg_string(ctx, 1) else {
             return Err(fail(ctx, "GetService: name must be a string"));
         };
-        if service_name == "Workspace" {
-            if let Some(workspace) = shared.borrow().workspace.clone() {
-                push_instance(ctx, shared, &workspace);
-                return Ok(());
-            }
-        }
-        for child in instance.children() {
-            if child.class_name() == service_name || child.name() == service_name {
-                push_instance(ctx, shared, &child);
-                return Ok(());
-            }
+        if let Some(service) = find_service(shared, &instance, &service_name) {
+            push_instance(ctx, shared, &service);
+            return Ok(());
         }
         if !is_valid_class_name(&service_name) {
             return Err(fail(
@@ -697,17 +715,9 @@ fn instance_method_call_for(
         let Some(service_name) = arg_string(ctx, 1) else {
             return Err(fail(ctx, "FindService: name must be a string"));
         };
-        if service_name == "Workspace" {
-            if let Some(workspace) = shared.borrow().workspace.clone() {
-                push_instance(ctx, shared, &workspace);
-                return Ok(());
-            }
-        }
-        for child in instance.children() {
-            if child.class_name() == service_name || child.name() == service_name {
-                push_instance(ctx, shared, &child);
-                return Ok(());
-            }
+        if let Some(service) = find_service(shared, &instance, &service_name) {
+            push_instance(ctx, shared, &service);
+            return Ok(());
         }
         ctx.push_nil();
         Ok(())
@@ -947,7 +957,7 @@ fn instance_method_call_for(
 
 fn instance_to_string(ctx: &mut HostContext<'_>, shared: &Shared) -> Result<(), VmSignal> {
     let instance = self_instance(ctx, shared, "__tostring", true)?;
-    ctx.push_string(instance.name().as_bytes());
+    ctx.push_string(instance.name_ref().as_bytes());
     Ok(())
 }
 
@@ -989,14 +999,7 @@ fn signal_new_index(ctx: &mut HostContext<'_>, _shared: &Shared) -> Result<(), V
 
 fn signal_namecall(ctx: &mut HostContext<'_>, shared: &Shared) -> Result<(), VmSignal> {
     let _signal = self_signal(ctx, shared, "__namecall")?;
-    let method = match ctx.vm.coroutine(ctx.co).and_then(|c| c.namecall_method) {
-        Some(name) => ctx
-            .vm
-            .string_bytes(name)
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default(),
-        None => return Err(fail(ctx, "signal namecall without a method name")),
-    };
+    let method = namecall_method(ctx, "signal")?;
     signal_method_call(shared, &method, ctx)
 }
 
@@ -1020,10 +1023,7 @@ fn signal_method_call(
         if (ctx.nargs - 1).max(0) as usize > MAX_TASK_ARGS {
             return Err(fail(ctx, "Fire: too many arguments"));
         }
-        let mut args = Vec::new();
-        for index in 1..ctx.nargs {
-            args.push(ctx.arg(index));
-        }
+        let args = collect_args(ctx, 1);
         runtime::signal_fire(shared, ctx.vm, &signal, &args, Some(ctx.co));
         return Ok(());
     }
@@ -1067,14 +1067,7 @@ fn connection_new_index(ctx: &mut HostContext<'_>, _shared: &Shared) -> Result<(
 
 fn connection_namecall(ctx: &mut HostContext<'_>, shared: &Shared) -> Result<(), VmSignal> {
     let _connection = self_connection(ctx, shared, "__namecall")?;
-    let method = match ctx.vm.coroutine(ctx.co).and_then(|c| c.namecall_method) {
-        Some(name) => ctx
-            .vm
-            .string_bytes(name)
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default(),
-        None => return Err(fail(ctx, "connection namecall without a method name")),
-    };
+    let method = namecall_method(ctx, "connection")?;
     connection_method_call(shared, &method, ctx)
 }
 
@@ -1199,14 +1192,7 @@ fn drawing_new_index(ctx: &mut HostContext<'_>, shared: &Shared) -> Result<(), V
 
 fn drawing_namecall(ctx: &mut HostContext<'_>, shared: &Shared) -> Result<(), VmSignal> {
     let _id = self_drawing(ctx, shared, "__namecall")?;
-    let method = match ctx.vm.coroutine(ctx.co).and_then(|c| c.namecall_method) {
-        Some(name) => ctx
-            .vm
-            .string_bytes(name)
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default(),
-        None => return Err(fail(ctx, "Drawing namecall without a method name")),
-    };
+    let method = namecall_method(ctx, "Drawing")?;
     drawing_method_call(shared, &method, ctx)
 }
 
@@ -1541,20 +1527,8 @@ fn install_task_library(vm: &mut VMState, shared: &Shared) {
     let task_lib = vm.new_table(0, 8);
 
     let native = new_native(vm, shared, "task.wait", |ctx, shared| {
+        require_yieldable(ctx, "task.wait")?;
         let co = ctx.co;
-        let main = ctx.vm.main_thread();
-        let outside = co == main
-            || ctx
-                .vm
-                .coroutine(co)
-                .map(|c| c.caller.is_none())
-                .unwrap_or(true);
-        if outside {
-            return Err(fail(
-                ctx,
-                "task.wait: attempt to yield from outside a coroutine",
-            ));
-        }
         let requested = if ctx.arg(0).is_nil() {
             0.0
         } else {
@@ -1579,10 +1553,7 @@ fn install_task_library(vm: &mut VMState, shared: &Shared) {
         if (ctx.nargs - 1).max(0) as usize > MAX_TASK_ARGS {
             return Err(fail(ctx, "task.spawn: too many arguments"));
         }
-        let mut args = Vec::new();
-        for index in 1..ctx.nargs {
-            args.push(ctx.arg(index));
-        }
+        let args = collect_args(ctx, 1);
         if !runtime::resume_now_lua(shared, ctx.vm, Some(ctx.co), callable, &args) {
             return Err(fail(ctx, "task.spawn: target thread is not suspended"));
         }
@@ -1598,10 +1569,7 @@ fn install_task_library(vm: &mut VMState, shared: &Shared) {
         if (ctx.nargs - 1).max(0) as usize > MAX_TASK_ARGS {
             return Err(fail(ctx, "task.defer: too many arguments"));
         }
-        let mut args = Vec::new();
-        for index in 1..ctx.nargs {
-            args.push(ctx.arg(index));
-        }
+        let args = collect_args(ctx, 1);
         if runtime::schedule_callable(shared, ctx.vm, 0.0, callable, &args).is_none() {
             return Err(fail(ctx, "task.defer: target thread is not suspended"));
         }
@@ -1625,10 +1593,7 @@ fn install_task_library(vm: &mut VMState, shared: &Shared) {
         if (ctx.nargs - 2).max(0) as usize > MAX_TASK_ARGS {
             return Err(fail(ctx, "task.delay: too many arguments"));
         }
-        let mut args = Vec::new();
-        for index in 2..ctx.nargs {
-            args.push(ctx.arg(index));
-        }
+        let args = collect_args(ctx, 2);
         if runtime::schedule_callable(shared, ctx.vm, seconds, callable, &args).is_none() {
             return Err(fail(ctx, "task.delay: target thread is not suspended"));
         }
@@ -1747,8 +1712,7 @@ fn global_typeof(ctx: &mut HostContext<'_>, shared: &Shared) -> Result<(), VmSig
         match tag {
             runtime::TAG_INSTANCE => {
                 if let Some(instance) = instance_from_handle(shared, ctx.vm, value) {
-                    let class_name = instance.class_name();
-                    ctx.push_string(class_name.as_bytes());
+                    ctx.push_string(instance.class_name_str().as_bytes());
                     return Ok(());
                 }
             }

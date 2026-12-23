@@ -38,7 +38,7 @@ impl Pipe {
             if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
                 return Some(Self { handle });
             }
-            let error = unsafe { k32::GetLastError() };
+            let error = k32::last_error();
             if !matches!(error, 2 | 231) || attempt == 7 {
                 break;
             }
@@ -117,8 +117,14 @@ impl Drop for Pipe {
     }
 }
 
-fn with_pipe<T>(pid: u32, body: impl FnOnce(&Pipe) -> T) -> Option<T> {
-    Pipe::open(pid).map(|pipe| body(&pipe))
+fn with_pipe<T>(
+    pid: u32,
+    body: impl FnOnce(&Pipe) -> Result<T, String>,
+) -> Result<T, String> {
+    match Pipe::open(pid) {
+        Some(pipe) => body(&pipe),
+        None => Err(format!("pipe {} is not connectable", pipe_name(pid))),
+    }
 }
 
                                                                            
@@ -147,7 +153,7 @@ pub fn wait_for_pipe(pid: u32, timeout_ms: u64) -> bool {
 
 pub fn probe(pid: u32) -> Result<bool, String> {
     with_pipe(pid, |pipe| {
-        if !pipe.write_all(&[b'P']) {
+        if !pipe.write_all(b"P") {
             return Err("write of the probe byte failed".to_string());
         }
         let mut answer = [0u8; 1];
@@ -156,12 +162,11 @@ pub fn probe(pid: u32) -> Result<bool, String> {
         }
         Ok(answer[0] == b'1')
     })
-    .unwrap_or_else(|| Err(format!("pipe {} is not connectable", pipe_name(pid))))
 }
 
 pub fn version(pid: u32) -> Result<u8, String> {
     with_pipe(pid, |pipe| {
-        if !pipe.write_all(&[b'V']) {
+        if !pipe.write_all(b"V") {
             return Err("write of the version byte failed".to_string());
         }
         let mut answer = [0u8; 1];
@@ -173,29 +178,26 @@ pub fn version(pid: u32) -> Result<u8, String> {
         }
         Ok(answer[0] - b'0')
     })
-    .unwrap_or_else(|| Err(format!("pipe {} is not connectable", pipe_name(pid))))
 }
 
 pub fn identity(pid: u32) -> Result<String, String> {
     with_pipe(pid, |pipe| {
-        if !pipe.write_all(&[b'I']) {
+        if !pipe.write_all(b"I") {
             return Err("write of the identity byte failed".to_string());
         }
         pipe.read_blob()
             .ok_or_else(|| "identity blob was truncated".to_string())
     })
-    .unwrap_or_else(|| Err(format!("pipe {} is not connectable", pipe_name(pid))))
 }
 
 pub fn diagnostic(pid: u32) -> Result<String, String> {
     with_pipe(pid, |pipe| {
-        if !pipe.write_all(&[b'D']) {
+        if !pipe.write_all(b"D") {
             return Err("write of the diagnostic byte failed".to_string());
         }
         pipe.read_blob()
             .ok_or_else(|| "diagnostic blob was truncated".to_string())
     })
-    .unwrap_or_else(|| Err(format!("pipe {} is not connectable", pipe_name(pid))))
 }
 
 pub fn execute(pid: u32, source: &str) -> Result<(bool, String), String> {
@@ -220,5 +222,4 @@ pub fn execute(pid: u32, source: &str) -> Result<(bool, String), String> {
             .ok_or_else(|| "diagnostic blob was truncated".to_string())?;
         Ok((status[0] == b'1', diagnostic))
     })
-    .unwrap_or_else(|| Err(format!("pipe {} is not connectable", pipe_name(pid))))
 }

@@ -93,7 +93,7 @@ impl Walker {
     fn varint(&mut self, data: &[u8]) -> Option<u32> {
         let mut value: u32 = 0;
         let mut shift: u32 = 0;
-        while self.position < data.len() {
+        while self.remaining() > 0 {
             let byte = self.byte(data)?;
             value |= u32::from(byte & 0x7F) << shift;
             shift += 7;

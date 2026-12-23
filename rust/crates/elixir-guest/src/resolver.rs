@@ -81,26 +81,18 @@ impl Guest {
         self.last_scan
     }
 
-                                                                        
-                                                                           
-    pub fn attach(&mut self) -> bool {
+    fn reset(&mut self) -> usize {
         let previous_data_model = self.data_model;
         self.image_base = 0;
         self.visual_engine = 0;
         self.fake_data_model = 0;
         self.data_model = 0;
+        previous_data_model
+    }
 
-        let images = self.scan_elf_images();
-        let count = images.len();
-        let mut chosen = 0usize;
-        for base in images {
-            if self.resolve_chain(base) {
-                chosen = base;
-                break;
-            }
-        }
+    fn settle(&mut self, previous_data_model: usize, images: usize, chosen: usize) -> bool {
         self.last_scan = Some(ScanResult {
-            images: count,
+            images,
             chosen,
         });
         if chosen != 0 && self.data_model != previous_data_model {
@@ -109,23 +101,28 @@ impl Guest {
         chosen != 0
     }
 
-                                                                               
+                                                                        
                                                                             
-                                                                    
+    pub fn attach(&mut self) -> bool {
+        let previous_data_model = self.reset();
+        let images = self.scan_elf_images();
+        let count = images.len();
+        let chosen = images
+            .into_iter()
+            .find(|&base| self.resolve_chain(base))
+            .unwrap_or(0);
+        self.settle(previous_data_model, count, chosen)
+    }
+
+                                                                                
+                                                                             
+                                                                     
     pub fn attach_at(&mut self, image_base: usize) -> bool {
-        let previous_data_model = self.data_model;
-        self.image_base = 0;
-        self.visual_engine = 0;
-        self.fake_data_model = 0;
-        self.data_model = 0;
+        let previous_data_model = self.reset();
         let chosen = if plausible_ptr(image_base) && self.resolve_chain(image_base) {
             image_base
         } else { 0 };
-        self.last_scan = Some(ScanResult { images: 1, chosen });
-        if chosen != 0 && self.data_model != previous_data_model {
-            self.session_generation += 1;
-        }
-        chosen != 0
+        self.settle(previous_data_model, 1, chosen)
     }
 
                                                                             
@@ -144,6 +141,22 @@ impl Guest {
         true
     }
 
+    fn walk_chain(&self, image_base: usize) -> Option<(usize, usize, usize)> {
+        let ve = read_ptr_or(image_base + RVA_VISUAL_ENGINE_POINTER, 0);
+        if ve == 0 {
+            return None;
+        }
+        let fdm = read_ptr_or(ve + VISUAL_ENGINE_FAKE_DATA_MODEL, 0);
+        if fdm == 0 || fdm > USER_MAX_ADDRESS.saturating_sub(FAKE_DATA_MODEL_REAL_DATA_MODEL) {
+            return None;
+        }
+        let dm = fdm + FAKE_DATA_MODEL_REAL_DATA_MODEL;
+        if dm == 0 || !self.is_instance(dm) {
+            return None;
+        }
+        Some((ve, fdm, dm))
+    }
+
                                                                                
     pub fn refresh(&mut self) -> bool {
         if self.image_base == 0 {
@@ -159,18 +172,9 @@ impl Guest {
             false
         };
 
-        let ve = read_ptr_or(self.image_base + RVA_VISUAL_ENGINE_POINTER, 0);
-        if ve == 0 {
+        let Some((ve, fdm, dm)) = self.walk_chain(self.image_base) else {
             return invalidate(self);
-        }
-        let fdm = read_ptr_or(ve + VISUAL_ENGINE_FAKE_DATA_MODEL, 0);
-        if fdm == 0 || fdm > USER_MAX_ADDRESS.saturating_sub(FAKE_DATA_MODEL_REAL_DATA_MODEL) {
-            return invalidate(self);
-        }
-        let dm = fdm + FAKE_DATA_MODEL_REAL_DATA_MODEL;
-        if dm == 0 || !self.is_instance(dm) {
-            return invalidate(self);
-        }
+        };
         if dm != self.data_model {
             self.session_generation += 1;
         }
@@ -228,18 +232,9 @@ impl Guest {
     }
 
     fn resolve_chain(&mut self, image_base: usize) -> bool {
-        let ve = read_ptr_or(image_base + RVA_VISUAL_ENGINE_POINTER, 0);
-        if ve == 0 {
+        let Some((ve, fdm, dm)) = self.walk_chain(image_base) else {
             return false;
-        }
-        let fdm = read_ptr_or(ve + VISUAL_ENGINE_FAKE_DATA_MODEL, 0);
-        if fdm == 0 || fdm > USER_MAX_ADDRESS.saturating_sub(FAKE_DATA_MODEL_REAL_DATA_MODEL) {
-            return false;
-        }
-        let dm = fdm + FAKE_DATA_MODEL_REAL_DATA_MODEL;
-        if dm == 0 || !self.is_instance(dm) {
-            return false;
-        }
+        };
         let mut dm_name = String::new();
         if !self.name(dm, &mut dm_name) || dm_name.is_empty() || dm_name.len() > NAME_MAX_LENGTH {
             return false;

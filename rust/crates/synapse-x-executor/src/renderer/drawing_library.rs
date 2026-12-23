@@ -71,15 +71,21 @@ fn guarded_source() -> String {
 }
 
 pub fn preflight(generation: u64) -> Result<(), String> {
-    *PREFLIGHT_RESULT.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
-    let preflight = run_chunk(&luau::compile(PREFLIGHT)?, "synx_drawing_library_preflight")?;
-    let ready = preflight.trim_matches('"') == "DRAWING_GUI_READY";
-    if !ready {
-        trace::info(&format!("upstream Drawing.luau inactive: {preflight}; native renderer retained"));
-    }
-    *PREFLIGHT_RESULT.lock().unwrap_or_else(|poison| poison.into_inner()) =
-        Some((generation, ready));
-    Ok(())
+    let compiled = luau::compile(PREFLIGHT);
+    let result = compiled
+        .and_then(|bytecode| run_chunk(&bytecode, "synx_drawing_library_preflight"));
+    let stored = match &result {
+        Ok(preflight) => {
+            let ready = preflight.trim_matches('"') == "DRAWING_GUI_READY";
+            if !ready {
+                trace::info(&format!("upstream Drawing.luau inactive: {preflight}; native renderer retained"));
+            }
+            Some((generation, ready))
+        }
+        Err(_) => None,
+    };
+    *PREFLIGHT_RESULT.lock().unwrap_or_else(|poison| poison.into_inner()) = stored;
+    result.map(|_| ())
 }
 
 pub fn install_after_preflight(generation: u64) -> Result<(), String> {

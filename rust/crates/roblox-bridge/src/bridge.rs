@@ -409,8 +409,9 @@ impl Bridge {
         let found = self.process().find_module_base(module_name);
         match found {
             Ok(base) => {
-                self.shared.borrow_mut().module_base = base;
-                self.shared.borrow_mut().mode = BridgeMode::Attached;
+                let mut state = self.shared.borrow_mut();
+                state.module_base = base;
+                state.mode = BridgeMode::Attached;
                 Ok(())
             }
             Err(error) => {

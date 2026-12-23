@@ -471,6 +471,17 @@ impl<'a> BytecodeCompiler<'a> {
         Ok(())
     }
 
+    /// Append `child` to the current prototype's child list and return its
+    /// index, keeping the parent's write barrier in one place.
+    fn add_child_proto(&mut self, child: clvm_core::GcRef) -> i32 {
+        let proto = self.fc_ref().proto;
+        let p = self.vm.proto_mut(proto).expect("proto slot");
+        let idx = p.protos.len() as i32;
+        p.protos.push(child);
+        self.vm.write_barrier(proto, child);
+        idx
+    }
+
     fn compile_local_decl(&mut self, st: &Stmt) -> Result<(), CompileError> {
         let n_vars = st.vars.len() as i32;
         let base_reg = self.fc_ref().free_reg;
@@ -495,15 +506,7 @@ impl<'a> BytecodeCompiler<'a> {
 
         let fb = self.need(st.func_body.as_ref(), st.line)?;
         let child = self.compile_function_body(fb)?;
-        let proto_idx = {
-            let proto = self.fc_ref().proto;
-            let p = self.vm.proto_mut(proto).expect("proto slot");
-            let idx = p.protos.len() as i32;
-            p.protos.push(child);
-            idx
-        };
-        let proto = self.fc_ref().proto;
-        self.vm.write_barrier(proto, child);
+        let proto_idx = self.add_child_proto(child);
         self.emit(Op::Closure, func_reg, proto_idx, 0, st.line);
         Ok(())
     }
@@ -511,15 +514,7 @@ impl<'a> BytecodeCompiler<'a> {
     fn compile_func_decl(&mut self, st: &Stmt) -> Result<(), CompileError> {
         let fb = self.need(st.func_body.as_ref(), st.line)?;
         let child = self.compile_function_body(fb)?;
-        let proto_idx = {
-            let proto = self.fc_ref().proto;
-            let p = self.vm.proto_mut(proto).expect("proto slot");
-            let idx = p.protos.len() as i32;
-            p.protos.push(child);
-            idx
-        };
-        let proto = self.fc_ref().proto;
-        self.vm.write_barrier(proto, child);
+        let proto_idx = self.add_child_proto(child);
 
         let closure_reg = self.alloc_reg();
         self.emit(Op::Closure, closure_reg, proto_idx, 0, st.line);
@@ -683,38 +678,38 @@ impl<'a> BytecodeCompiler<'a> {
         Ok(())
     }
 
+    /// Bytecode opcode for a binary operator that maps one-to-one.
+    fn binop_op(op: BinOp) -> Option<Op> {
+        Some(match op {
+            BinOp::Add => Op::Add,
+            BinOp::Sub => Op::Sub,
+            BinOp::Mul => Op::Mul,
+            BinOp::Div => Op::Div,
+            BinOp::IDiv => Op::IDiv,
+            BinOp::Mod => Op::Mod,
+            BinOp::Pow => Op::Pow,
+            BinOp::Eq => Op::Eq,
+            BinOp::Neq => Op::Neq,
+            BinOp::Lt => Op::Lt,
+            BinOp::Le => Op::Le,
+            BinOp::Gt => Op::Gt,
+            BinOp::Ge => Op::Ge,
+            _ => return None,
+        })
+    }
+
     fn emit_compound_binop(&mut self, op: BinOp, dst: i32, lhs: i32, rhs: i32, line: i32) {
-        match op {
-            BinOp::Add => {
-                self.emit(Op::Add, dst, lhs, rhs, line);
-            }
-            BinOp::Sub => {
-                self.emit(Op::Sub, dst, lhs, rhs, line);
-            }
-            BinOp::Mul => {
-                self.emit(Op::Mul, dst, lhs, rhs, line);
-            }
-            BinOp::Div => {
-                self.emit(Op::Div, dst, lhs, rhs, line);
-            }
-            BinOp::IDiv => {
-                self.emit(Op::IDiv, dst, lhs, rhs, line);
-            }
-            BinOp::Mod => {
-                self.emit(Op::Mod, dst, lhs, rhs, line);
-            }
-            BinOp::Pow => {
-                self.emit(Op::Pow, dst, lhs, rhs, line);
-            }
-            BinOp::Concat => {
-                // CONCAT requires consecutive registers R[B]..R[C].
-                let c_base = self.alloc_regs(2);
-                self.emit(Op::Move, c_base, lhs, 0, line);
-                self.emit(Op::Move, c_base + 1, rhs, 0, line);
-                self.emit(Op::Concat, dst, c_base, c_base + 1, line);
-                self.free_reg_to(c_base);
-            }
-            _ => {}
+        if let Some(bin_op) = Self::binop_op(op) {
+            self.emit(bin_op, dst, lhs, rhs, line);
+            return;
+        }
+        if op == BinOp::Concat {
+            // CONCAT requires consecutive registers R[B]..R[C].
+            let c_base = self.alloc_regs(2);
+            self.emit(Op::Move, c_base, lhs, 0, line);
+            self.emit(Op::Move, c_base + 1, rhs, 0, line);
+            self.emit(Op::Concat, dst, c_base, c_base + 1, line);
+            self.free_reg_to(c_base);
         }
     }
 
@@ -1309,47 +1304,8 @@ impl<'a> BytecodeCompiler<'a> {
                 let rhs = self.need(ex.rhs.as_deref(), ex.line)?;
                 self.compile_expr_to_reg(rhs, r_reg)?;
 
-                match ex.bin_op {
-                    BinOp::Add => {
-                        self.emit(Op::Add, dest_reg, l_reg, r_reg, ex.line);
-                    }
-                    BinOp::Sub => {
-                        self.emit(Op::Sub, dest_reg, l_reg, r_reg, ex.line);
-                    }
-                    BinOp::Mul => {
-                        self.emit(Op::Mul, dest_reg, l_reg, r_reg, ex.line);
-                    }
-                    BinOp::Div => {
-                        self.emit(Op::Div, dest_reg, l_reg, r_reg, ex.line);
-                    }
-                    BinOp::IDiv => {
-                        self.emit(Op::IDiv, dest_reg, l_reg, r_reg, ex.line);
-                    }
-                    BinOp::Mod => {
-                        self.emit(Op::Mod, dest_reg, l_reg, r_reg, ex.line);
-                    }
-                    BinOp::Pow => {
-                        self.emit(Op::Pow, dest_reg, l_reg, r_reg, ex.line);
-                    }
-                    BinOp::Eq => {
-                        self.emit(Op::Eq, dest_reg, l_reg, r_reg, ex.line);
-                    }
-                    BinOp::Neq => {
-                        self.emit(Op::Neq, dest_reg, l_reg, r_reg, ex.line);
-                    }
-                    BinOp::Lt => {
-                        self.emit(Op::Lt, dest_reg, l_reg, r_reg, ex.line);
-                    }
-                    BinOp::Le => {
-                        self.emit(Op::Le, dest_reg, l_reg, r_reg, ex.line);
-                    }
-                    BinOp::Gt => {
-                        self.emit(Op::Gt, dest_reg, l_reg, r_reg, ex.line);
-                    }
-                    BinOp::Ge => {
-                        self.emit(Op::Ge, dest_reg, l_reg, r_reg, ex.line);
-                    }
-                    _ => {}
+                if let Some(op) = Self::binop_op(ex.bin_op) {
+                    self.emit(op, dest_reg, l_reg, r_reg, ex.line);
                 }
                 self.free_reg_to(saved);
             }
@@ -1359,15 +1315,7 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::FunctionExpr => {
                 let fb = self.need(ex.func_body.as_ref(), ex.line)?;
                 let child = self.compile_function_body(fb)?;
-                let p_idx = {
-                    let proto = self.fc_ref().proto;
-                    let p = self.vm.proto_mut(proto).expect("proto slot");
-                    let idx = p.protos.len() as i32;
-                    p.protos.push(child);
-                    idx
-                };
-                let proto = self.fc_ref().proto;
-                self.vm.write_barrier(proto, child);
+                let p_idx = self.add_child_proto(child);
                 self.emit(Op::Closure, dest_reg, p_idx, 0, ex.line);
             }
             ExprKind::Index => {

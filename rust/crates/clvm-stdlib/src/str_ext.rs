@@ -13,7 +13,9 @@ use clvm_core::{
 };
 use clvm_vm::vm::VM;
 
-use crate::helpers::{register_lib_func, register_lib_func_dyn, return_values, table_set_global};
+use crate::helpers::{
+    register_lib_func, register_lib_func_dyn, require_number, return_values, table_set_global,
+};
 
 type NativeResult = Result<i32, VmSignal>;
 
@@ -93,43 +95,6 @@ fn require_string(
         Some(co),
         format!(
             "invalid argument #{} to '{}' (string expected, got {})",
-            idx + 1,
-            fn_name,
-            name
-        ),
-        1,
-    )
-}
-
-/// Read argument `idx` as a number with coercion, mirroring `requireNumArg`.
-fn require_num_arg(
-    vm: &mut VMState,
-    co: GcRef,
-    nargs: i32,
-    base: usize,
-    idx: i32,
-    fn_name: &str,
-) -> Result<f64, VmSignal> {
-    if idx >= nargs {
-        return VM::new(vm).raise(
-            Some(co),
-            format!(
-                "missing argument #{} to '{}' (number expected)",
-                idx + 1,
-                fn_name
-            ),
-            1,
-        );
-    }
-    let v = vm.co_get(co, base + idx as usize);
-    if let Some(n) = VM::new(vm).try_coerce_number(v) {
-        return Ok(n);
-    }
-    let name = vm.type_name(v);
-    VM::new(vm).raise(
-        Some(co),
-        format!(
-            "invalid argument #{} to '{}' (number expected, got {})",
             idx + 1,
             fn_name,
             name
@@ -698,9 +663,9 @@ fn str_reverse(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeRe
 
 fn str_sub(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let s = require_string(vm, co, nargs, base, 0, "string.sub")?;
-    let i = require_num_arg(vm, co, nargs, base, 1, "string.sub")? as i64;
+    let i = require_number(vm, co, nargs, base, 1, "string.sub")? as i64;
     let j = if nargs >= 3 && !vm.co_get(co, base + 2).is_nil() {
-        require_num_arg(vm, co, nargs, base, 2, "string.sub")? as i64
+        require_number(vm, co, nargs, base, 2, "string.sub")? as i64
     } else {
         s.len() as i64
     };
@@ -725,12 +690,12 @@ fn str_sub(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult
 fn str_byte(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let s = require_string(vm, co, nargs, base, 0, "string.byte")?;
     let i = if nargs >= 2 && !vm.co_get(co, base + 1).is_nil() {
-        require_num_arg(vm, co, nargs, base, 1, "string.byte")? as i64
+        require_number(vm, co, nargs, base, 1, "string.byte")? as i64
     } else {
         1
     };
     let j = if nargs >= 3 && !vm.co_get(co, base + 2).is_nil() {
-        require_num_arg(vm, co, nargs, base, 2, "string.byte")? as i64
+        require_number(vm, co, nargs, base, 2, "string.byte")? as i64
     } else {
         i
     };
@@ -760,7 +725,7 @@ fn str_byte(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResul
 fn str_char(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let mut out: Vec<u8> = Vec::with_capacity(nargs.max(0) as usize);
     for i in 0..nargs {
-        let code = require_num_arg(vm, co, nargs, base, i, "string.char")?;
+        let code = require_number(vm, co, nargs, base, i, "string.char")?;
         if !code.is_finite() || code.floor() != code || code < 0.0 || code > 255.0 {
             return VM::new(vm).raise(
                 Some(co),
@@ -776,7 +741,7 @@ fn str_char(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResul
 
 fn str_rep(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let s = require_string(vm, co, nargs, base, 0, "string.rep")?;
-    let count_d = require_num_arg(vm, co, nargs, base, 1, "string.rep")?;
+    let count_d = require_number(vm, co, nargs, base, 1, "string.rep")?;
     if !count_d.is_finite() || count_d.floor() != count_d {
         return VM::new(vm).raise(
             Some(co),
@@ -877,7 +842,7 @@ fn str_find(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResul
     let hay = require_string(vm, co, nargs, base, 0, "string.find")?;
     let pat = require_string(vm, co, nargs, base, 1, "string.find")?;
     let init_arg = if nargs >= 3 && !vm.co_get(co, base + 2).is_nil() {
-        require_num_arg(vm, co, nargs, base, 2, "string.find")? as i64
+        require_number(vm, co, nargs, base, 2, "string.find")? as i64
     } else {
         1
     };
@@ -946,7 +911,7 @@ fn str_match(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResu
     let hay = require_string(vm, co, nargs, base, 0, "string.match")?;
     let pat = require_string(vm, co, nargs, base, 1, "string.match")?;
     let init_arg = if nargs >= 3 && !vm.co_get(co, base + 2).is_nil() {
-        require_num_arg(vm, co, nargs, base, 2, "string.match")? as i64
+        require_number(vm, co, nargs, base, 2, "string.match")? as i64
     } else {
         1
     };
@@ -1032,7 +997,7 @@ fn str_gsub(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResul
     }
     let repl = vm.co_get(co, base + 2);
     let max_s = if nargs >= 4 && !vm.co_get(co, base + 3).is_nil() {
-        require_num_arg(vm, co, nargs, base, 3, "string.gsub")? as i64
+        require_number(vm, co, nargs, base, 3, "string.gsub")? as i64
     } else {
         text.len() as i64 + 1
     };
@@ -1564,22 +1529,22 @@ fn str_format(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeRes
 
         match conv {
             b'd' | b'i' => {
-                let n = require_num_arg(vm, co, nargs, base, arg_idx - 1, "string.format")?;
+                let n = require_number(vm, co, nargs, base, arg_idx - 1, "string.format")?;
                 let text = printf_integer(flags, width, prec, b'd', to_i64_cast(n) as u64, 511);
                 out.extend_from_slice(&text);
             }
             b'u' | b'o' | b'x' | b'X' => {
-                let n = require_num_arg(vm, co, nargs, base, arg_idx - 1, "string.format")?;
+                let n = require_number(vm, co, nargs, base, arg_idx - 1, "string.format")?;
                 let text = printf_integer(flags, width, prec, conv, to_i64_cast(n) as u64, 511);
                 out.extend_from_slice(&text);
             }
             b'e' | b'E' | b'f' | b'g' | b'G' => {
-                let n = require_num_arg(vm, co, nargs, base, arg_idx - 1, "string.format")?;
+                let n = require_number(vm, co, nargs, base, arg_idx - 1, "string.format")?;
                 let text = printf_float(flags, width, prec, conv, n, 511);
                 out.extend_from_slice(&text);
             }
             b'c' => {
-                let n = require_num_arg(vm, co, nargs, base, arg_idx - 1, "string.format")?;
+                let n = require_number(vm, co, nargs, base, arg_idx - 1, "string.format")?;
                 out.push(to_i32_cast(n) as u8);
             }
             b'q' => {
@@ -1663,12 +1628,12 @@ fn str_pack(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResul
         }
         match c {
             b'b' | b'B' => {
-                let v = require_num_arg(vm, co, nargs, base, arg_idx, "string.pack")?;
+                let v = require_number(vm, co, nargs, base, arg_idx, "string.pack")?;
                 arg_idx += 1;
                 out.push(to_i64_cast(v) as u8);
             }
             b'h' | b'H' => {
-                let v = require_num_arg(vm, co, nargs, base, arg_idx, "string.pack")?;
+                let v = require_number(vm, co, nargs, base, arg_idx, "string.pack")?;
                 arg_idx += 1;
                 let u = to_i64_cast(v) as u16;
                 append_pack_bytes(&mut out, &u.to_le_bytes(), little_endian);
@@ -1679,26 +1644,26 @@ fn str_pack(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResul
                     i += 1;
                     width = (fmt[i] - b'0') as usize;
                 }
-                let v = require_num_arg(vm, co, nargs, base, arg_idx, "string.pack")?;
+                let v = require_number(vm, co, nargs, base, arg_idx, "string.pack")?;
                 arg_idx += 1;
                 let iv = to_i64_cast(v);
                 // The C++ appends min(width, 8) of the eight bytes.
                 append_pack_bytes(&mut out, &iv.to_le_bytes()[..width.min(8)], little_endian);
             }
             b'j' | b'J' | b'T' => {
-                let v = require_num_arg(vm, co, nargs, base, arg_idx, "string.pack")?;
+                let v = require_number(vm, co, nargs, base, arg_idx, "string.pack")?;
                 arg_idx += 1;
                 let iv = to_i64_cast(v);
                 append_pack_bytes(&mut out, &iv.to_le_bytes(), little_endian);
             }
             b'f' => {
-                let v = require_num_arg(vm, co, nargs, base, arg_idx, "string.pack")?;
+                let v = require_number(vm, co, nargs, base, arg_idx, "string.pack")?;
                 arg_idx += 1;
                 let fv = v as f32;
                 append_pack_bytes(&mut out, &fv.to_le_bytes(), little_endian);
             }
             b'd' | b'n' => {
-                let v = require_num_arg(vm, co, nargs, base, arg_idx, "string.pack")?;
+                let v = require_number(vm, co, nargs, base, arg_idx, "string.pack")?;
                 arg_idx += 1;
                 append_pack_bytes(&mut out, &v.to_le_bytes(), little_endian);
             }
@@ -1810,7 +1775,7 @@ fn str_unpack(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeRes
     let fmt = require_string(vm, co, nargs, base, 0, "string.unpack")?;
     let data = require_string(vm, co, nargs, base, 1, "string.unpack")?;
     let pos_arg = if nargs >= 3 && !vm.co_get(co, base + 2).is_nil() {
-        require_num_arg(vm, co, nargs, base, 2, "string.unpack")? as i64
+        require_number(vm, co, nargs, base, 2, "string.unpack")? as i64
     } else {
         1
     };
@@ -2015,14 +1980,14 @@ fn str_packsize(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeR
 // ============================================================================
 
 fn bit_bnot(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
-    let x = to_uint32(require_num_arg(vm, co, nargs, base, 0, "bit32.bnot")?);
+    let x = to_uint32(require_number(vm, co, nargs, base, 0, "bit32.bnot")?);
     Ok(return_values(vm, co, &[Value::Number((!x) as f64)]))
 }
 
 fn bit_band(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let mut r = 0xFFFF_FFFFu32;
     for i in 0..nargs {
-        r &= to_uint32(require_num_arg(vm, co, nargs, base, i, "bit32.band")?);
+        r &= to_uint32(require_number(vm, co, nargs, base, i, "bit32.band")?);
     }
     Ok(return_values(vm, co, &[Value::Number(r as f64)]))
 }
@@ -2030,7 +1995,7 @@ fn bit_band(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResul
 fn bit_bor(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let mut r = 0u32;
     for i in 0..nargs {
-        r |= to_uint32(require_num_arg(vm, co, nargs, base, i, "bit32.bor")?);
+        r |= to_uint32(require_number(vm, co, nargs, base, i, "bit32.bor")?);
     }
     Ok(return_values(vm, co, &[Value::Number(r as f64)]))
 }
@@ -2038,7 +2003,7 @@ fn bit_bor(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult
 fn bit_bxor(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let mut r = 0u32;
     for i in 0..nargs {
-        r ^= to_uint32(require_num_arg(vm, co, nargs, base, i, "bit32.bxor")?);
+        r ^= to_uint32(require_number(vm, co, nargs, base, i, "bit32.bxor")?);
     }
     Ok(return_values(vm, co, &[Value::Number(r as f64)]))
 }
@@ -2046,14 +2011,14 @@ fn bit_bxor(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResul
 fn bit_btest(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let mut r = 0xFFFF_FFFFu32;
     for i in 0..nargs {
-        r &= to_uint32(require_num_arg(vm, co, nargs, base, i, "bit32.btest")?);
+        r &= to_uint32(require_number(vm, co, nargs, base, i, "bit32.btest")?);
     }
     Ok(return_values(vm, co, &[Value::Boolean(r != 0)]))
 }
 
 fn bit_lshift(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
-    let x = to_uint32(require_num_arg(vm, co, nargs, base, 0, "bit32.lshift")?);
-    let disp = to_i32_cast(require_num_arg(vm, co, nargs, base, 1, "bit32.lshift")?);
+    let x = to_uint32(require_number(vm, co, nargs, base, 0, "bit32.lshift")?);
+    let disp = to_i32_cast(require_number(vm, co, nargs, base, 1, "bit32.lshift")?);
     let r = if disp >= 32 || disp <= -32 {
         0
     } else if disp >= 0 {
@@ -2065,8 +2030,8 @@ fn bit_lshift(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeRes
 }
 
 fn bit_rshift(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
-    let x = to_uint32(require_num_arg(vm, co, nargs, base, 0, "bit32.rshift")?);
-    let disp = to_i32_cast(require_num_arg(vm, co, nargs, base, 1, "bit32.rshift")?);
+    let x = to_uint32(require_number(vm, co, nargs, base, 0, "bit32.rshift")?);
+    let disp = to_i32_cast(require_number(vm, co, nargs, base, 1, "bit32.rshift")?);
     let r = if disp >= 32 || disp <= -32 {
         0
     } else if disp >= 0 {
@@ -2078,8 +2043,8 @@ fn bit_rshift(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeRes
 }
 
 fn bit_arshift(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
-    let x = to_uint32(require_num_arg(vm, co, nargs, base, 0, "bit32.arshift")?);
-    let disp = to_i32_cast(require_num_arg(vm, co, nargs, base, 1, "bit32.arshift")?);
+    let x = to_uint32(require_number(vm, co, nargs, base, 0, "bit32.arshift")?);
+    let disp = to_i32_cast(require_number(vm, co, nargs, base, 1, "bit32.arshift")?);
     let r = if disp < 0 {
         if -disp >= 32 {
             0
@@ -2099,24 +2064,24 @@ fn bit_arshift(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeRe
 }
 
 fn bit_lrotate(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
-    let x = to_uint32(require_num_arg(vm, co, nargs, base, 0, "bit32.lrotate")?);
-    let d = to_i32_cast(require_num_arg(vm, co, nargs, base, 1, "bit32.lrotate")?) as u32 & 31;
+    let x = to_uint32(require_number(vm, co, nargs, base, 0, "bit32.lrotate")?);
+    let d = to_i32_cast(require_number(vm, co, nargs, base, 1, "bit32.lrotate")?) as u32 & 31;
     let r = x.rotate_left(d);
     Ok(return_values(vm, co, &[Value::Number(r as f64)]))
 }
 
 fn bit_rrotate(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
-    let x = to_uint32(require_num_arg(vm, co, nargs, base, 0, "bit32.rrotate")?);
-    let d = to_i32_cast(require_num_arg(vm, co, nargs, base, 1, "bit32.rrotate")?) as u32 & 31;
+    let x = to_uint32(require_number(vm, co, nargs, base, 0, "bit32.rrotate")?);
+    let d = to_i32_cast(require_number(vm, co, nargs, base, 1, "bit32.rrotate")?) as u32 & 31;
     let r = x.rotate_right(d);
     Ok(return_values(vm, co, &[Value::Number(r as f64)]))
 }
 
 fn bit_extract(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
-    let n = to_uint32(require_num_arg(vm, co, nargs, base, 0, "bit32.extract")?);
-    let field = to_i32_cast(require_num_arg(vm, co, nargs, base, 1, "bit32.extract")?);
+    let n = to_uint32(require_number(vm, co, nargs, base, 0, "bit32.extract")?);
+    let field = to_i32_cast(require_number(vm, co, nargs, base, 1, "bit32.extract")?);
     let width = if nargs >= 3 && !vm.co_get(co, base + 2).is_nil() {
-        to_i32_cast(require_num_arg(vm, co, nargs, base, 2, "bit32.extract")?)
+        to_i32_cast(require_number(vm, co, nargs, base, 2, "bit32.extract")?)
     } else {
         1
     };
@@ -2133,11 +2098,11 @@ fn bit_extract(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeRe
 }
 
 fn bit_replace(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
-    let n = to_uint32(require_num_arg(vm, co, nargs, base, 0, "bit32.replace")?);
-    let v = to_uint32(require_num_arg(vm, co, nargs, base, 1, "bit32.replace")?);
-    let field = to_i32_cast(require_num_arg(vm, co, nargs, base, 2, "bit32.replace")?);
+    let n = to_uint32(require_number(vm, co, nargs, base, 0, "bit32.replace")?);
+    let v = to_uint32(require_number(vm, co, nargs, base, 1, "bit32.replace")?);
+    let field = to_i32_cast(require_number(vm, co, nargs, base, 2, "bit32.replace")?);
     let width = if nargs >= 4 && !vm.co_get(co, base + 3).is_nil() {
-        to_i32_cast(require_num_arg(vm, co, nargs, base, 3, "bit32.replace")?)
+        to_i32_cast(require_number(vm, co, nargs, base, 3, "bit32.replace")?)
     } else {
         1
     };
@@ -2155,7 +2120,7 @@ fn bit_replace(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeRe
 }
 
 fn bit_countlz(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
-    let x = to_uint32(require_num_arg(vm, co, nargs, base, 0, "bit32.countlz")?);
+    let x = to_uint32(require_number(vm, co, nargs, base, 0, "bit32.countlz")?);
     let mut cnt = 0;
     for b in (0..32).rev() {
         if (x & (1u32 << b)) != 0 {
@@ -2167,7 +2132,7 @@ fn bit_countlz(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeRe
 }
 
 fn bit_countrz(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
-    let x = to_uint32(require_num_arg(vm, co, nargs, base, 0, "bit32.countrz")?);
+    let x = to_uint32(require_number(vm, co, nargs, base, 0, "bit32.countrz")?);
     let mut cnt = 0;
     for b in 0..32 {
         if (x & (1u32 << b)) != 0 {
@@ -2179,7 +2144,7 @@ fn bit_countrz(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeRe
 }
 
 fn bit_byteswap(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
-    let x = to_uint32(require_num_arg(vm, co, nargs, base, 0, "bit32.byteswap")?);
+    let x = to_uint32(require_number(vm, co, nargs, base, 0, "bit32.byteswap")?);
     let r = ((x & 0x0000_00FF) << 24)
         | ((x & 0x0000_FF00) << 8)
         | ((x & 0x00FF_0000) >> 8)
@@ -2245,7 +2210,7 @@ fn decode_utf8_one(s: &[u8], pos: usize) -> Option<(u32, usize)> {
 fn utf8_char(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let mut out: Vec<u8> = Vec::new();
     for i in 0..nargs {
-        let d = require_num_arg(vm, co, nargs, base, i, "utf8.char")?;
+        let d = require_number(vm, co, nargs, base, i, "utf8.char")?;
         if d < 0.0 || d > 0x10FFFF as f64 {
             return VM::new(vm).raise(
                 Some(co),
@@ -2277,12 +2242,12 @@ fn utf8_char(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResu
 fn utf8_len(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let s = require_string(vm, co, nargs, base, 0, "utf8.len")?;
     let i = if nargs >= 2 && !vm.co_get(co, base + 1).is_nil() {
-        require_num_arg(vm, co, nargs, base, 1, "utf8.len")? as i64
+        require_number(vm, co, nargs, base, 1, "utf8.len")? as i64
     } else {
         1
     };
     let j = if nargs >= 3 && !vm.co_get(co, base + 2).is_nil() {
-        require_num_arg(vm, co, nargs, base, 2, "utf8.len")? as i64
+        require_number(vm, co, nargs, base, 2, "utf8.len")? as i64
     } else {
         s.len() as i64
     };
@@ -2326,12 +2291,12 @@ fn utf8_len(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResul
 fn utf8_codepoint(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let s = require_string(vm, co, nargs, base, 0, "utf8.codepoint")?;
     let i = if nargs >= 2 && !vm.co_get(co, base + 1).is_nil() {
-        require_num_arg(vm, co, nargs, base, 1, "utf8.codepoint")? as i64
+        require_number(vm, co, nargs, base, 1, "utf8.codepoint")? as i64
     } else {
         1
     };
     let j = if nargs >= 3 && !vm.co_get(co, base + 2).is_nil() {
-        require_num_arg(vm, co, nargs, base, 2, "utf8.codepoint")? as i64
+        require_number(vm, co, nargs, base, 2, "utf8.codepoint")? as i64
     } else {
         i
     };
@@ -2409,9 +2374,9 @@ fn utf8_codes_iter(
 
 fn utf8_offset(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let s = require_string(vm, co, nargs, base, 0, "utf8.offset")?;
-    let n = require_num_arg(vm, co, nargs, base, 1, "utf8.offset")? as i64;
+    let n = require_number(vm, co, nargs, base, 1, "utf8.offset")? as i64;
     let i = if nargs >= 3 && !vm.co_get(co, base + 2).is_nil() {
-        require_num_arg(vm, co, nargs, base, 2, "utf8.offset")? as i64
+        require_number(vm, co, nargs, base, 2, "utf8.offset")? as i64
     } else if n >= 0 {
         1
     } else {
@@ -2826,9 +2791,9 @@ fn os_time(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult
 }
 
 fn os_difftime(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
-    let t2 = require_num_arg(vm, co, nargs, base, 0, "os.difftime")?;
+    let t2 = require_number(vm, co, nargs, base, 0, "os.difftime")?;
     let t1 = if nargs >= 2 && !vm.co_get(co, base + 1).is_nil() {
-        require_num_arg(vm, co, nargs, base, 1, "os.difftime")?
+        require_number(vm, co, nargs, base, 1, "os.difftime")?
     } else {
         0.0
     };
@@ -2842,7 +2807,7 @@ fn os_date(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult
         b"%c".to_vec()
     };
     let t = if nargs >= 2 && !vm.co_get(co, base + 1).is_nil() {
-        require_num_arg(vm, co, nargs, base, 1, "os.date")? as i64
+        require_number(vm, co, nargs, base, 1, "os.date")? as i64
     } else {
         now_unix()
     };
@@ -3129,7 +3094,7 @@ fn buffer_read<T: BufferScalar>(
     fn_name: &str,
 ) -> NativeResult {
     let b = require_buffer(vm, co, nargs, base, 0, fn_name)?;
-    let off_d = require_num_arg(vm, co, nargs, base, 1, fn_name)?;
+    let off_d = require_number(vm, co, nargs, base, 1, fn_name)?;
     let off = check_buf_bounds(vm, co, b, off_d, T::WIDTH, fn_name)?;
     let mut buf = [0u8; 8];
     if let Some(bytes) = vm.buffer(b) {
@@ -3148,9 +3113,9 @@ fn buffer_write<T: BufferScalar>(
     convert: fn(f64) -> T,
 ) -> NativeResult {
     let b = require_buffer(vm, co, nargs, base, 0, fn_name)?;
-    let off_d = require_num_arg(vm, co, nargs, base, 1, fn_name)?;
+    let off_d = require_number(vm, co, nargs, base, 1, fn_name)?;
     let off = check_buf_bounds(vm, co, b, off_d, T::WIDTH, fn_name)?;
-    let raw = require_num_arg(vm, co, nargs, base, 2, fn_name)?;
+    let raw = require_number(vm, co, nargs, base, 2, fn_name)?;
     let v = convert(raw);
     let mut buf = [0u8; 8];
     v.encode(&mut buf[..T::WIDTH]);
@@ -3161,7 +3126,7 @@ fn buffer_write<T: BufferScalar>(
 }
 
 fn buf_create(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
-    let sz_d = require_num_arg(vm, co, nargs, base, 0, "buffer.create")?;
+    let sz_d = require_number(vm, co, nargs, base, 0, "buffer.create")?;
     if !sz_d.is_finite() || sz_d < 0.0 || sz_d.floor() != sz_d || sz_d > 1_073_741_824.0 {
         return VM::new(vm).raise(
             Some(co),
@@ -3262,8 +3227,8 @@ fn buf_writef64(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeR
 
 fn buf_readstring(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let b = require_buffer(vm, co, nargs, base, 0, "buffer.readstring")?;
-    let off_d = require_num_arg(vm, co, nargs, base, 1, "buffer.readstring")?;
-    let cnt_d = require_num_arg(vm, co, nargs, base, 2, "buffer.readstring")?;
+    let off_d = require_number(vm, co, nargs, base, 1, "buffer.readstring")?;
+    let cnt_d = require_number(vm, co, nargs, base, 2, "buffer.readstring")?;
     if cnt_d < 0.0 {
         return VM::new(vm).raise(Some(co), "buffer access out of bounds", 1);
     }
@@ -3279,10 +3244,10 @@ fn buf_readstring(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> Nativ
 
 fn buf_writestring(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let b = require_buffer(vm, co, nargs, base, 0, "buffer.writestring")?;
-    let off_d = require_num_arg(vm, co, nargs, base, 1, "buffer.writestring")?;
+    let off_d = require_number(vm, co, nargs, base, 1, "buffer.writestring")?;
     let s = require_string(vm, co, nargs, base, 2, "buffer.writestring")?;
     let cnt = if nargs >= 4 && !vm.co_get(co, base + 3).is_nil() {
-        require_num_arg(vm, co, nargs, base, 3, "buffer.writestring")? as usize
+        require_number(vm, co, nargs, base, 3, "buffer.writestring")? as usize
     } else {
         s.len()
     };
@@ -3304,10 +3269,10 @@ fn buf_writestring(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> Nati
 
 fn buf_fill(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let b = require_buffer(vm, co, nargs, base, 0, "buffer.fill")?;
-    let off_d = require_num_arg(vm, co, nargs, base, 1, "buffer.fill")?;
-    let val = to_uint32(require_num_arg(vm, co, nargs, base, 2, "buffer.fill")?) as u8;
+    let off_d = require_number(vm, co, nargs, base, 1, "buffer.fill")?;
+    let val = to_uint32(require_number(vm, co, nargs, base, 2, "buffer.fill")?) as u8;
     let cnt = if nargs >= 4 && !vm.co_get(co, base + 3).is_nil() {
-        require_num_arg(vm, co, nargs, base, 3, "buffer.fill")? as usize
+        require_number(vm, co, nargs, base, 3, "buffer.fill")? as usize
     } else {
         let size = vm.buffer(b).map_or(0, |x| x.bytes.len());
         size.wrapping_sub(off_d.max(0.0) as usize)
@@ -3323,15 +3288,15 @@ fn buf_fill(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResul
 
 fn buf_copy(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let dst = require_buffer(vm, co, nargs, base, 0, "buffer.copy")?;
-    let d_off_d = require_num_arg(vm, co, nargs, base, 1, "buffer.copy")?;
+    let d_off_d = require_number(vm, co, nargs, base, 1, "buffer.copy")?;
     let src = require_buffer(vm, co, nargs, base, 2, "buffer.copy")?;
     let s_off_d = if nargs >= 4 && !vm.co_get(co, base + 3).is_nil() {
-        require_num_arg(vm, co, nargs, base, 3, "buffer.copy")?
+        require_number(vm, co, nargs, base, 3, "buffer.copy")?
     } else {
         0.0
     };
     let cnt = if nargs >= 5 && !vm.co_get(co, base + 4).is_nil() {
-        require_num_arg(vm, co, nargs, base, 4, "buffer.copy")? as usize
+        require_number(vm, co, nargs, base, 4, "buffer.copy")? as usize
     } else {
         let src_size = vm.buffer(src).map_or(0, |x| x.bytes.len());
         src_size.wrapping_sub(s_off_d.max(0.0) as usize)
@@ -3358,8 +3323,8 @@ fn buf_copy(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResul
 
 fn buf_readbits(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let b = require_buffer(vm, co, nargs, base, 0, "buffer.readbits")?;
-    let bit_offset = require_num_arg(vm, co, nargs, base, 1, "buffer.readbits")? as i64;
-    let bit_count = require_num_arg(vm, co, nargs, base, 2, "buffer.readbits")? as i64;
+    let bit_offset = require_number(vm, co, nargs, base, 1, "buffer.readbits")? as i64;
+    let bit_count = require_number(vm, co, nargs, base, 2, "buffer.readbits")? as i64;
     let size = vm.buffer(b).map_or(0, |x| x.bytes.len());
     if bit_offset < 0
         || !(0..=32).contains(&bit_count)
@@ -3390,9 +3355,9 @@ fn buf_readbits(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeR
 
 fn buf_writebits(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let b = require_buffer(vm, co, nargs, base, 0, "buffer.writebits")?;
-    let bit_offset = require_num_arg(vm, co, nargs, base, 1, "buffer.writebits")? as i64;
-    let bit_count = require_num_arg(vm, co, nargs, base, 2, "buffer.writebits")? as i64;
-    let val = to_uint32(require_num_arg(vm, co, nargs, base, 3, "buffer.writebits")?);
+    let bit_offset = require_number(vm, co, nargs, base, 1, "buffer.writebits")? as i64;
+    let bit_count = require_number(vm, co, nargs, base, 2, "buffer.writebits")? as i64;
+    let val = to_uint32(require_number(vm, co, nargs, base, 3, "buffer.writebits")?);
     let size = vm.buffer(b).map_or(0, |x| x.bytes.len());
     if bit_offset < 0
         || !(0..=32).contains(&bit_count)
@@ -3420,7 +3385,7 @@ fn buf_writebits(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> Native
 
 fn buf_readvectorf32x2(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let b = require_buffer(vm, co, nargs, base, 0, "buffer.readvectorf32x2")?;
-    let off_d = require_num_arg(vm, co, nargs, base, 1, "buffer.readvectorf32x2")?;
+    let off_d = require_number(vm, co, nargs, base, 1, "buffer.readvectorf32x2")?;
     let off = check_buf_bounds(vm, co, b, off_d, 8, "buffer.readvectorf32x2")?;
     let (x, y) = {
         let bytes = vm.buffer(b).map_or(&[][..], |x| x.bytes.as_slice());
@@ -3443,7 +3408,7 @@ fn buf_readvectorf32x2(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> 
 
 fn buf_readvectorf32x3(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let b = require_buffer(vm, co, nargs, base, 0, "buffer.readvectorf32x3")?;
-    let off_d = require_num_arg(vm, co, nargs, base, 1, "buffer.readvectorf32x3")?;
+    let off_d = require_number(vm, co, nargs, base, 1, "buffer.readvectorf32x3")?;
     let off = check_buf_bounds(vm, co, b, off_d, 12, "buffer.readvectorf32x3")?;
     let (x, y, z) = {
         let bytes = vm.buffer(b).map_or(&[][..], |x| x.bytes.as_slice());
@@ -3472,7 +3437,7 @@ fn buf_readvectorf32x3(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> 
 
 fn buf_writevectorf32x2(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let b = require_buffer(vm, co, nargs, base, 0, "buffer.writevectorf32x2")?;
-    let off_d = require_num_arg(vm, co, nargs, base, 1, "buffer.writevectorf32x2")?;
+    let off_d = require_number(vm, co, nargs, base, 1, "buffer.writevectorf32x2")?;
     let off = check_buf_bounds(vm, co, b, off_d, 8, "buffer.writevectorf32x2")?;
     let arg = if nargs >= 3 {
         vm.co_get(co, base + 2)
@@ -3497,7 +3462,7 @@ fn buf_writevectorf32x2(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) ->
 
 fn buf_writevectorf32x3(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let b = require_buffer(vm, co, nargs, base, 0, "buffer.writevectorf32x3")?;
-    let off_d = require_num_arg(vm, co, nargs, base, 1, "buffer.writevectorf32x3")?;
+    let off_d = require_number(vm, co, nargs, base, 1, "buffer.writevectorf32x3")?;
     let off = check_buf_bounds(vm, co, b, off_d, 12, "buffer.writevectorf32x3")?;
     let arg = if nargs >= 3 {
         vm.co_get(co, base + 2)
@@ -3553,7 +3518,7 @@ fn vec_create(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeRes
     let mut comps = [0.0f32; 3];
     for (i, comp) in comps.iter_mut().enumerate() {
         if nargs > i as i32 && !vm.co_get(co, base + i).is_nil() {
-            *comp = require_num_arg(vm, co, nargs, base, i as i32, "vector.create")? as f32;
+            *comp = require_number(vm, co, nargs, base, i as i32, "vector.create")? as f32;
         }
     }
     Ok(return_values(
@@ -3717,7 +3682,7 @@ fn vec_clamp(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResu
 fn vec_lerp(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeResult {
     let a = require_vec(vm, co, nargs, base, 0, "vector.lerp")?;
     let b = require_vec(vm, co, nargs, base, 1, "vector.lerp")?;
-    let t = require_num_arg(vm, co, nargs, base, 2, "vector.lerp")? as f32;
+    let t = require_number(vm, co, nargs, base, 2, "vector.lerp")? as f32;
     Ok(return_values(
         vm,
         co,
@@ -4477,7 +4442,7 @@ fn dbg_getconstant(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> Nati
     let Some(proto) = proto else {
         return VM::new(vm).raise(Some(co), "cannot get constants of a C function", 1);
     };
-    let idx = require_num_arg(vm, co, nargs, base, 1, "debug.getconstant")? as i64;
+    let idx = require_number(vm, co, nargs, base, 1, "debug.getconstant")? as i64;
     let count = vm.proto(proto).map_or(0, |p| p.k.len());
     if idx < 1 || idx as u64 > count as u64 {
         return VM::new(vm).raise(Some(co), "constant index out of range", 1);
@@ -4505,7 +4470,7 @@ fn dbg_setconstant(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> Nati
     let Some(proto) = proto else {
         return VM::new(vm).raise(Some(co), "cannot set constants of a C function", 1);
     };
-    let idx = require_num_arg(vm, co, nargs, base, 1, "debug.setconstant")? as i64;
+    let idx = require_number(vm, co, nargs, base, 1, "debug.setconstant")? as i64;
     let count = vm.proto(proto).map_or(0, |p| p.k.len());
     if idx < 1 || idx as u64 > count as u64 {
         return VM::new(vm).raise(Some(co), "constant index out of range", 1);
@@ -4561,7 +4526,7 @@ fn dbg_getupvalue(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> Nativ
     if !has_proto {
         return VM::new(vm).raise(Some(co), "cannot get upvalue of a C function", 1);
     }
-    let idx = require_num_arg(vm, co, nargs, base, 1, "debug.getupvalue")? as i64;
+    let idx = require_number(vm, co, nargs, base, 1, "debug.getupvalue")? as i64;
     if idx < 1 {
         return VM::new(vm).raise(Some(co), "upvalue index out of range", 1);
     }
@@ -4583,7 +4548,7 @@ fn dbg_setupvalue(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> Nativ
     if !has_proto {
         return VM::new(vm).raise(Some(co), "cannot set upvalue of a C function", 1);
     }
-    let idx = require_num_arg(vm, co, nargs, base, 1, "debug.setupvalue")? as i64;
+    let idx = require_number(vm, co, nargs, base, 1, "debug.setupvalue")? as i64;
     let val = vm.co_get(co, base + 2);
     if idx < 1 || !set_upval_value(vm, cl, nat, (idx - 1) as usize, val) {
         return VM::new(vm).raise(Some(co), "upvalue index out of range", 1);
@@ -4718,7 +4683,7 @@ fn dbg_getproto(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeR
     let Some(proto_ref) = vm.closure(cl).and_then(|c| c.proto) else {
         return VM::new(vm).raise(Some(co), "cannot get protos of a C function", 1);
     };
-    let idx = require_num_arg(vm, co, nargs, base, 1, "debug.getproto")? as i64;
+    let idx = require_number(vm, co, nargs, base, 1, "debug.getproto")? as i64;
     let protos = vm
         .proto(proto_ref)
         .map(|p| p.protos.clone())
@@ -4772,7 +4737,7 @@ fn dbg_getstack(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeR
             arg = 1;
         }
     }
-    let lvl_d = require_num_arg(vm, co, nargs, base, arg, "debug.getstack")?;
+    let lvl_d = require_number(vm, co, nargs, base, arg, "debug.getstack")?;
     let level = to_i32_cast(lvl_d) as i64;
     if level < 0 {
         return VM::new(vm).raise(Some(co), "level can't be negative", 1);
@@ -4803,7 +4768,7 @@ fn dbg_getstack(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeR
         Value::Nil
     };
     if !idx_arg.is_nil() {
-        let idx = require_num_arg(vm, co, nargs, base, arg + 1, "debug.getstack")? as i64;
+        let idx = require_number(vm, co, nargs, base, arg + 1, "debug.getstack")? as i64;
         if idx < 1 || idx as u64 > slots as u64 {
             return VM::new(vm).raise(Some(co), "stack index out of range", 1);
         }
@@ -4839,8 +4804,8 @@ fn dbg_setstack(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeR
             arg = 1;
         }
     }
-    let level = to_i32_cast(require_num_arg(vm, co, nargs, base, arg, "debug.setstack")?);
-    let idx = require_num_arg(vm, co, nargs, base, arg + 1, "debug.setstack")? as i64;
+    let level = to_i32_cast(require_number(vm, co, nargs, base, arg, "debug.setstack")?);
+    let idx = require_number(vm, co, nargs, base, arg + 1, "debug.setstack")? as i64;
     if arg + 2 >= nargs {
         return VM::new(vm).raise(Some(co), "missing value argument to 'debug.setstack'", 1);
     }
@@ -4967,7 +4932,7 @@ fn dbg_sethook(vm: &mut VMState, co: GcRef, nargs: i32, base: usize) -> NativeRe
     };
     let mut count = 0i32;
     if arg + 2 < nargs && !vm.co_get(co, base + (arg + 2) as usize).is_nil() {
-        count = to_i32_cast(require_num_arg(
+        count = to_i32_cast(require_number(
             vm,
             co,
             nargs,

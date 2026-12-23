@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use clvm_core::{GcRef, VMState, Value};
 
 use crate::runtime::{
-    drawing_value, get_root, invoke_callback_detached, lower_ascii, release_root, root_value,
-    Shared, MAX_DRAWINGS, MAX_HOOKS,
+    drawing_value, get_root, invoke_callback_detached, release_root, root_value, Shared,
+    MAX_DRAWINGS, MAX_HOOKS,
 };
 use crate::variant::ReflectionVariant;
 
@@ -53,27 +53,22 @@ impl DrawingManagerImpl {
     }
 
     pub(crate) fn active_count(&self) -> usize {
-        self.objects.values().filter(|d| !d.removed).count()
+        self.object_order.len()
     }
 
     pub(crate) fn active_hook_count(&self) -> usize {
-        self.hooks.values().filter(|h| h.active).count()
+        self.hook_order.len()
     }
 }
 
-/// Canonical shape name, or an empty string for an unknown shape.
-pub(crate) fn canonical_shape(shape: &str) -> String {
-    match lower_ascii(shape).as_str() {
-        "line" => "Line",
-        "text" => "Text",
-        "square" => "Square",
-        "circle" => "Circle",
-        "image" => "Image",
-        "quad" => "Quad",
-        "triangle" => "Triangle",
-        _ => "",
-    }
-    .to_string()
+/// Canonical shape name, or `None` for an unknown shape.
+pub(crate) fn canonical_shape(shape: &str) -> Option<&'static str> {
+    const SHAPES: [&str; 7] = [
+        "Line", "Text", "Square", "Circle", "Image", "Quad", "Triangle",
+    ];
+    SHAPES
+        .into_iter()
+        .find(|name| shape.eq_ignore_ascii_case(name))
 }
 
 /// True for the five hook events.
@@ -132,10 +127,9 @@ fn default_properties(shape: &str) -> HashMap<String, ReflectionVariant> {
 
 /// Create a Drawing and return its userdata value (Nil on failure).
 pub(crate) fn create(shared: &Shared, vm: &mut VMState, shape: &str) -> Value {
-    let canonical = canonical_shape(shape);
-    if canonical.is_empty() {
+    let Some(canonical) = canonical_shape(shape) else {
         return Value::Nil;
-    }
+    };
     {
         let state = shared.borrow();
         if state.drawing.active_count() >= MAX_DRAWINGS {
@@ -159,16 +153,16 @@ pub(crate) fn create(shared: &Shared, vm: &mut VMState, shape: &str) -> Value {
             id,
             Drawing {
                 id,
-                shape: canonical.clone(),
+                shape: canonical.to_string(),
                 removed: false,
-                properties: default_properties(&canonical),
+                properties: default_properties(canonical),
                 userdata_root_key: root,
                 userdata: Some(userdata_ref),
             },
         );
         state.drawing.object_order.push(id);
     }
-    let shape_value = Value::String(vm.intern_str(&canonical));
+    let shape_value = Value::String(vm.intern_str(canonical));
     fire_hooks(shared, vm, "created", &[userdata, shape_value], None);
     userdata
 }
@@ -215,35 +209,18 @@ pub(crate) fn clear(shared: &Shared, vm: &mut VMState, caller: Option<GcRef>) {
 /// Active Drawing userdata in creation order.
 pub(crate) fn get_drawings(shared: &Shared) -> Vec<Value> {
     let state = shared.borrow();
-    let mut out = Vec::new();
-    for id in &state.drawing.object_order {
-        if let Some(drawing) = state.drawing.objects.get(id) {
-            if !drawing.removed {
-                if let Some(userdata) = drawing.userdata {
-                    out.push(Value::Userdata(userdata));
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Active Drawing ids in creation order.
-pub(crate) fn active_ids(shared: &Shared) -> Vec<u64> {
-    let state = shared.borrow();
     state
         .drawing
         .object_order
         .iter()
-        .filter(|id| {
-            state
-                .drawing
-                .objects
-                .get(id)
-                .is_some_and(|drawing| !drawing.removed)
-        })
-        .copied()
+        .filter_map(|id| state.drawing.objects.get(id)?.userdata)
+        .map(Value::Userdata)
         .collect()
+}
+
+/// Active Drawing ids in creation order.
+pub(crate) fn active_ids(shared: &Shared) -> Vec<u64> {
+    shared.borrow().drawing.object_order.clone()
 }
 
 /// Number of live Drawing objects.
@@ -330,7 +307,7 @@ pub(crate) fn fire_hooks(
 ) -> bool {
     let order = shared.borrow().drawing.hook_order.clone();
     let mut invoked = false;
-    let label = format!("drawing hook '{event}' error: ");
+    let mut label: Option<String> = None;
     for hook_id in order {
         let root = {
             let state = shared.borrow();
@@ -347,7 +324,14 @@ pub(crate) fn fire_hooks(
             continue;
         }
         invoked = true;
-        invoke_callback_detached(shared, vm, caller, callback, args, &label);
+        invoke_callback_detached(
+            shared,
+            vm,
+            caller,
+            callback,
+            args,
+            label.get_or_insert_with(|| format!("drawing hook '{event}' error: ")),
+        );
     }
     invoked
 }

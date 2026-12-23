@@ -6,8 +6,10 @@ use std::arch::asm;
 use std::ffi::c_char;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use guest::layout::{LS_BASE, LS_TOP, TAG_BOOLEAN, TAG_NIL, TAG_TABLE, TVALUE_STRIDE};
+use guest::layout::{LS_BASE, LS_TOP, TAG_BOOLEAN, TAG_FUNCTION, TAG_NIL, TAG_TABLE, TVALUE_STRIDE};
 use guest::memory::{plausible_ptr, read_ptr, read_u32, read_u8};
+
+use crate::native::support;
 
 const LUA_GLOBALSINDEX: i32 = -10002;
 const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
@@ -82,6 +84,148 @@ unsafe extern "sysv64" fn setrawmetatable(lua_state: usize) -> i32 {
     1
 }
 
+fn truthy(cell: Option<support::Cell>) -> bool {
+    cell.is_some_and(|cell| {
+        let tag = support::cell_tag(&cell);
+        tag != TAG_NIL && !(tag == TAG_BOOLEAN && cell[0] == 0)
+    })
+}
+
+fn fail(lua_state: usize, message: &str) -> i32 { support::fail(lua_state, message) }
+
+fn metatable_of(lua_state: usize, object: &support::Cell) -> Option<support::Cell> {
+    let pcall = support::global_function(lua_state, "pcall")?;
+    let getraw = support::global_function(lua_state, "getrawmetatable")?;
+    let count = support::call_lua(lua_state, pcall,
+        &[support::function_cell(getraw), *object]).ok()?;
+    if count < 2 || !support::result_boolean(lua_state, 0) { return None; }
+    support::result_cell(lua_state, 1).filter(|cell| support::cell_tag(cell) == TAG_TABLE)
+}
+
+fn string_argument(lua_state: usize, index: usize, message: &str) -> Result<String, i32> {
+    let cell = support::argument_cell(lua_state, index).ok_or_else(|| fail(lua_state, message))?;
+    support::string_value(&cell).ok_or_else(|| fail(lua_state, message))
+}
+
+fn table_argument(lua_state: usize, index: usize, message: &str) -> Result<support::Cell, i32> {
+    let cell = support::argument_cell(lua_state, index).ok_or_else(|| fail(lua_state, message))?;
+    if support::cell_tag(&cell) != TAG_TABLE { return Err(fail(lua_state, message)); }
+    Ok(cell)
+}
+
+unsafe extern "sysv64" fn getmetafield_native(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let field = match string_argument(lua_state, 2, "getmetafield expects a string field") {
+        Ok(field) => field, Err(error) => return error,
+    };
+    let object = support::argument_cell(lua_state, 1).unwrap_or_else(support::nil_cell);
+    let Some(metatable) = metatable_of(lua_state, &object) else {
+        return support::push_nil(lua_state);
+    };
+    match support::lookup_string_field(support::cell_address(&metatable), &field) {
+        Some((value, tag)) => if support::push_cell(lua_state, &support::cell_from(value, tag)) { 1 } else { 0 },
+        None => support::push_nil(lua_state),
+    }
+}
+
+unsafe extern "sysv64" fn hasmetafield_native(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let _field = match string_argument(lua_state, 2, "hasmetafield expects a string field") {
+        Ok(field) => field, Err(error) => return error,
+    };
+    let object = support::argument_cell(lua_state, 1).unwrap_or_else(support::nil_cell);
+    let Some(getmetafield) = support::global_function(lua_state, "getmetafield") else {
+        return support::push_boolean(lua_state, false);
+    };
+    match support::call_lua(lua_state, getmetafield, &[object,
+        support::argument_cell(lua_state, 2).unwrap_or_else(support::nil_cell)]) {
+        Ok(count) => support::push_boolean(lua_state,
+            count >= 1 && support::result_cell(lua_state, 0)
+                .is_some_and(|cell| support::cell_tag(&cell) != TAG_NIL)),
+        Err(address) => support::finish(Err(address)),
+    }
+}
+
+unsafe extern "sysv64" fn hasmetatable_native(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let object = support::argument_cell(lua_state, 1).unwrap_or_else(support::nil_cell);
+    support::push_boolean(lua_state, metatable_of(lua_state, &object).is_some())
+}
+
+unsafe extern "sysv64" fn restoremetamethod_native(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let method = match string_argument(lua_state, 2, "restoremetamethod expects a string method") {
+        Ok(method) => method, Err(error) => return error,
+    };
+    let object = support::argument_cell(lua_state, 1).unwrap_or_else(support::nil_cell);
+    let Some(metatable) = metatable_of(lua_state, &object) else {
+        return fail(lua_state, "object has no metatable");
+    };
+    let target = support::lookup_string_field(support::cell_address(&metatable), &method);
+    let Some((target, _)) = target.filter(|(_, tag)| tag & support::TAG_MASK == TAG_FUNCTION)
+        else { return fail(lua_state, "metamethod is not a function"); };
+    let Some(restore) = support::global_function(lua_state, "restorefunction") else { return 0; };
+    match support::call_lua(lua_state, restore, &[support::function_cell(target)]) {
+        Ok(_) => 0,
+        Err(_) => support::finish(Err(0)),
+    }
+}
+
+unsafe extern "sysv64" fn iswritable_native(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let object = match table_argument(lua_state, 1, "iswritable expects a table") {
+        Ok(object) => object, Err(error) => return error,
+    };
+    let Some(isreadonly) = support::global_function(lua_state, "isreadonly") else {
+        return support::push_boolean(lua_state, true);
+    };
+    match support::call_lua(lua_state, isreadonly, &[object]) {
+        Ok(count) => support::push_boolean(lua_state,
+            !(count >= 1 && truthy(support::result_cell(lua_state, 0)))),
+        Err(address) => support::finish(Err(address)),
+    }
+}
+
+unsafe extern "sysv64" fn makewritable_native(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let object = match table_argument(lua_state, 1, "makewritable expects a table") {
+        Ok(object) => object, Err(error) => return error,
+    };
+    let Some(setreadonly) = support::global_function(lua_state, "setreadonly") else { return 0; };
+    if let Err(address) = support::call_lua(lua_state, setreadonly,
+        &[object, support::boolean_cell(false)]) {
+        return support::finish(Err(address));
+    }
+    if support::push_cell(lua_state, &object) { 1 } else { 0 }
+}
+
+unsafe extern "sysv64" fn isprotected_native(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let object = match table_argument(lua_state, 1, "isprotected expects a table") {
+        Ok(object) => object, Err(error) => return error,
+    };
+    let Some(isreadonly) = support::global_function(lua_state, "isreadonly") else {
+        return support::push_boolean(lua_state, false);
+    };
+    match support::call_lua(lua_state, isreadonly, &[object]) {
+        Ok(count) if count >= 1 && truthy(support::result_cell(lua_state, 0)) =>
+            return support::push_boolean(lua_state, true),
+        Ok(_) => {}
+        Err(address) => return support::finish(Err(address)),
+    }
+    let Some(metatable) = metatable_of(lua_state, &object) else {
+        return support::push_boolean(lua_state, false);
+    };
+    match support::call_lua(lua_state, isreadonly, &[metatable]) {
+        Ok(count) if count >= 1 && truthy(support::result_cell(lua_state, 0)) =>
+            return support::push_boolean(lua_state, true),
+        Ok(_) => {}
+        Err(address) => return support::finish(Err(address)),
+    }
+    support::push_boolean(lua_state,
+        support::lookup_string_field(support::cell_address(&metatable), "__metatable").is_some())
+}
+
 pub fn register() -> Result<(), String> {
     let snapshot = guest::exec::ready_snapshot()?;
     IMAGE_BASE.store(snapshot.image_base, Ordering::Release);
@@ -98,6 +242,30 @@ pub fn register() -> Result<(), String> {
             push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());
         }
-        Ok(())
-    })
+        Ok::<(), String>(())
+    })?;
+    support::install(snapshot.image_base, snapshot.lua_state)?;
+    let mut callbacks = support::Callbacks::new()
+        .ok_or("metatable callback thunk is unavailable")?;
+    let mut published = std::collections::HashMap::new();
+    for (name, callback) in [
+        ("getmetafield", getmetafield_native as unsafe extern "sysv64" fn(usize) -> i32),
+        ("hasmetafield", hasmetafield_native),
+        ("hasmetatable", hasmetatable_native),
+        ("restoremetamethod", restoremetamethod_native),
+        ("iswritable", iswritable_native),
+        ("makewritable", makewritable_native),
+        ("isprotected", isprotected_native),
+    ] {
+        let closure = callbacks.publish(snapshot.lua_state, name, callback)
+            .ok_or_else(|| format!("metatable helper {name} could not be installed"))?;
+        published.insert(name, closure);
+    }
+    for (alias, target) in [("iswriteable", "iswritable"), ("is_protected", "isprotected")] {
+        let closure = *published.get(target).ok_or("metatable alias target is missing")?;
+        if !support::publish_function(snapshot.lua_state, alias, closure) {
+            return Err(format!("metatable alias {alias} could not be installed"));
+        }
+    }
+    Ok(())
 }

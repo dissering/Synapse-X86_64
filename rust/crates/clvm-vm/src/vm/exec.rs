@@ -1,9 +1,9 @@
 //! Instruction dispatch, mirroring the opcode switch of
 //! `VM::runInterpreterLoop`.
 
+use clvm_core::numeric::{floor_div, luau_mod};
 use clvm_core::{GcRef, Instruction, Op, Value};
 
-use crate::vm::ops::{floor_div, luau_mod};
 use crate::vm::{VmResult, VM};
 
 impl VM<'_> {

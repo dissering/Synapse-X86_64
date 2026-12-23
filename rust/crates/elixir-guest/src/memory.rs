@@ -75,30 +75,18 @@ pub fn region_readable(address: usize) -> bool {
 pub fn query_region(address: usize) -> Option<MemoryBasicInformation> {
     match remote() {
         Some(process) => k32::query_region_in(process, address),
-        None => {
-            let mut info = MemoryBasicInformation::zeroed();
-            let written = unsafe {
-                k32::VirtualQuery(
-                    address as *const core::ffi::c_void,
-                    &mut info,
-                    core::mem::size_of::<MemoryBasicInformation>(),
-                )
-            };
-            if written == 0 {
-                None
-            } else {
-                Some(info)
-            }
-        }
+        None => k32::query_region(address),
     }
 }
 
+#[inline]
+fn read_bytes<const N: usize>(address: usize) -> Option<[u8; N]> {
+    let mut bytes = [0u8; N];
+    read_raw(address, &mut bytes).then_some(bytes)
+}
+
 pub fn read_ptr(address: usize) -> Option<usize> {
-    let mut bytes = [0u8; 8];
-    if !read_raw(address, &mut bytes) {
-        return None;
-    }
-    Some(u64::from_le_bytes(bytes) as usize)
+    read_u64(address).map(|value| value as usize)
 }
 
 pub fn read_ptr_or(address: usize, fallback: usize) -> usize {
@@ -109,8 +97,7 @@ pub fn read_ptr_or(address: usize, fallback: usize) -> usize {
 }
 
 pub fn read_u8(address: usize) -> Option<u8> {
-    let mut bytes = [0u8; 1];
-    read_raw(address, &mut bytes).then_some(bytes[0])
+    read_bytes::<1>(address).map(|bytes| bytes[0])
 }
 
 pub fn read_u8_or(address: usize, fallback: u8) -> u8 {
@@ -118,13 +105,11 @@ pub fn read_u8_or(address: usize, fallback: u8) -> u8 {
 }
 
 pub fn read_u32(address: usize) -> Option<u32> {
-    let mut bytes = [0u8; 4];
-    read_raw(address, &mut bytes).then(|| u32::from_le_bytes(bytes))
+    read_bytes::<4>(address).map(u32::from_le_bytes)
 }
 
 pub fn read_u64(address: usize) -> Option<u64> {
-    let mut bytes = [0u8; 8];
-    read_raw(address, &mut bytes).then(|| u64::from_le_bytes(bytes))
+    read_bytes::<8>(address).map(u64::from_le_bytes)
 }
 
 pub fn read_xor_ptr(address: usize) -> Option<usize> {
@@ -136,18 +121,15 @@ pub fn write_xor_ptr(address: usize, value: usize) -> bool {
 }
 
 pub fn read_i64(address: usize) -> Option<i64> {
-    let mut bytes = [0u8; 8];
-    read_raw(address, &mut bytes).then(|| i64::from_le_bytes(bytes))
+    read_bytes::<8>(address).map(i64::from_le_bytes)
 }
 
 pub fn read_i32(address: usize) -> Option<i32> {
-    let mut bytes = [0u8; 4];
-    read_raw(address, &mut bytes).then(|| i32::from_le_bytes(bytes))
+    read_bytes::<4>(address).map(i32::from_le_bytes)
 }
 
 pub fn read_f32(address: usize) -> Option<f32> {
-    let mut bytes = [0u8; 4];
-    read_raw(address, &mut bytes).then(|| f32::from_le_bytes(bytes))
+    read_bytes::<4>(address).map(f32::from_le_bytes)
 }
 
 pub fn read_f32_or(address: usize, fallback: f32) -> f32 {

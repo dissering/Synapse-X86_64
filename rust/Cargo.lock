@@ -371,7 +371,6 @@ dependencies = [
 name = "elixir-inject"
 version = "1.0.0"
 dependencies = [
- "elixir-guest",
  "elixir-win",
 ]
 

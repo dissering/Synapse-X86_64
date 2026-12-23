@@ -287,26 +287,7 @@ impl VM<'_> {
             // still on top of the target's frame stack.
             let yield_frame = self.co_mut(target).frames.pop().expect("yield frame");
             let dst = yield_frame.ret_base;
-            if yield_frame.num_wanted < 0 {
-                self.ensure(target, dst + args.len() + 8);
-                for (i, a) in args.iter().enumerate() {
-                    self.set(target, dst + i, *a);
-                }
-                self.set_top(target, dst + args.len());
-            } else {
-                let wanted = yield_frame.num_wanted as usize;
-                self.ensure(target, dst + wanted + 8);
-                for i in 0..wanted {
-                    let v = args.get(i).copied().unwrap_or(Value::Nil);
-                    self.set(target, dst + i, v);
-                }
-                self.set_top(target, dst + wanted);
-                if let Some(min_top) = self.caller_min_top(target) {
-                    if self.top(target) < min_top {
-                        self.set_top(target, min_top);
-                    }
-                }
-            }
+            self.write_results(target, dst, args, yield_frame.num_wanted);
             self.run_interpreter_loop(target, 0)?;
         }
         Ok(())

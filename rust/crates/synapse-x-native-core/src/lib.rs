@@ -10,6 +10,8 @@ use core::slice;
 const FFI_OK: u32 = 0;
 const FFI_ERROR: u32 = 1;
 const FFI_BAD_BUFFER: u32 = 2;
+const UUID_TEXT_CAPACITY: usize = 37;
+const ERROR_TEXT_CAPACITY: usize = 64;
 
                                                                         
 unsafe fn write_c_string(buffer: *mut u8, capacity: usize, value: &str) -> bool {
@@ -31,7 +33,8 @@ unsafe fn return_uuid(
     error: *mut u8,
     error_capacity: usize,
 ) -> u32 {
-    if value.is_null() || value_capacity < 37 || error.is_null() || error_capacity < 64 {
+    if value.is_null() || value_capacity < UUID_TEXT_CAPACITY
+        || error.is_null() || error_capacity < ERROR_TEXT_CAPACITY {
         return FFI_BAD_BUFFER;
     }
                                                                                         
@@ -66,6 +69,11 @@ unsafe fn return_uuid(
                                                                           
                                                                                
                                          
+/// Parses a raw SMBIOS table into the System UUID.
+///
+/// # Safety
+/// `raw` must be null or point to `raw_length` readable bytes, and `value`
+/// and `error` must point to writable buffers of the given capacities.
 #[no_mangle]
 pub unsafe extern "C" fn synapse_x_rust_parse_system_uuid(
     raw: *const u8,
@@ -93,6 +101,10 @@ pub unsafe extern "C" fn synapse_x_rust_parse_system_uuid(
             
                                                                         
                     
+/// Reads the System UUID from the firmware SMBIOS table.
+///
+/// # Safety
+/// `value` and `error` must point to writable buffers of the given capacities.
 #[no_mangle]
 pub unsafe extern "C" fn synapse_x_rust_system_uuid(
     value: *mut u8,

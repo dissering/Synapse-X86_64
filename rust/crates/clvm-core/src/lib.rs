@@ -19,6 +19,7 @@ pub mod error;
 pub mod frame;
 pub mod gc;
 pub mod native;
+pub mod numeric;
 pub mod objects;
 pub mod opcode;
 pub mod proto;

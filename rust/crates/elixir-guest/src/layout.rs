@@ -87,6 +87,8 @@ pub const TSTRING_DATA: usize = 0x18;
 
 pub const CLOSURE_ENV: usize = 0x10;
 pub const CLOSURE_PROTO: usize = 0x18;
+pub const CLOSURE_IS_C: usize = 3;
+pub const CALLINFO_STRIDE: usize = 0x30;
 
 pub const TAG_NIL: u32 = 0;
 pub const TAG_BOOLEAN: u32 = 1;
@@ -108,6 +110,9 @@ pub mod vtables {
 }
 
 pub mod lua {
+    pub const GLOBALS_INDEX: i32 = -10002;
+    pub const REGISTRY_INDEX: i32 = -10000;
+    pub const PUSH_VALUE: usize = 0x236_45cc;
     pub const LUAU_LOAD: usize = 0x245_547A;
     pub const PCALL: usize = 0x24C_876D;
     pub const PCALL_PROTECTED: usize = 0x245_66CD;

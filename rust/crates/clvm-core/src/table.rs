@@ -224,60 +224,61 @@ impl GCTable {
         self.index.clear();
     }
 
+    /// First live array pair at or after zero-based `from`.
+    fn next_array(&self, from: usize) -> Option<(Value, Value)> {
+        let mut i = from;
+        while i < self.array.len() {
+            let item = self.array[i];
+            if !item.is_nil() {
+                return Some((Value::Number((i + 1) as f64), item));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// First live hashed pair at or after entry `from`.
+    fn next_entry(&self, from: usize) -> Option<(Value, Value)> {
+        let mut i = from;
+        while i < self.entries.len() {
+            let he = &self.entries[i];
+            if he.alive && !he.val.is_nil() {
+                return Some((he.key, he.val));
+            }
+            i += 1;
+        }
+        None
+    }
+
     /// Next key/value pair after `cur_key`, mirroring `GCTable::nextKey`.
     pub fn next_key(&self, cur_key: Value) -> Option<(Value, Value)> {
         if cur_key.is_nil() {
-            for (i, item) in self.array.iter().enumerate() {
-                if !item.is_nil() {
-                    return Some((Value::Number((i + 1) as f64), *item));
-                }
+            if let Some(pair) = self.next_array(0) {
+                return Some(pair);
             }
-            for he in &self.entries {
-                if he.alive && !he.val.is_nil() {
-                    return Some((he.key, he.val));
-                }
-            }
-            return None;
+            return self.next_entry(0);
         }
 
         if let Some(arr_idx1) = is_array_index(cur_key) {
             if arr_idx1 >= 1 && arr_idx1 <= self.array.len() {
-                for (i, item) in self.array.iter().enumerate().skip(arr_idx1) {
-                    if !item.is_nil() {
-                        return Some((Value::Number((i + 1) as f64), *item));
-                    }
+                if let Some(pair) = self.next_array(arr_idx1) {
+                    return Some(pair);
                 }
-                for he in &self.entries {
-                    if he.alive && !he.val.is_nil() {
-                        return Some((he.key, he.val));
-                    }
-                }
-                return None;
+                return self.next_entry(0);
             }
         }
 
         // Fast path: the key is still in the index.
         if let Some(&entry) = self.index.get(&ValueKey(cur_key)) {
-            for he in self.entries.iter().skip(entry + 1) {
-                if he.alive && !he.val.is_nil() {
-                    return Some((he.key, he.val));
-                }
-            }
-            return None;
+            return self.next_entry(entry + 1);
         }
 
         // Fallback linear scan when curKey was deleted mid-iteration.
-        for (i, he) in self.entries.iter().enumerate() {
-            if he.key.raw_equal(cur_key) {
-                for next in self.entries.iter().skip(i + 1) {
-                    if next.alive && !next.val.is_nil() {
-                        return Some((next.key, next.val));
-                    }
-                }
-                return None;
-            }
-        }
-        None
+        let pos = self
+            .entries
+            .iter()
+            .position(|he| he.key.raw_equal(cur_key))?;
+        self.next_entry(pos + 1)
     }
 
     /// Accounted heap size.

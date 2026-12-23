@@ -77,9 +77,29 @@ impl Instance {
         self.0.class_name.clone()
     }
 
+    /// Reflected class name without cloning it.
+    pub fn class_name_str(&self) -> &str {
+        &self.0.class_name
+    }
+
     /// Instance name.
     pub fn name(&self) -> String {
         self.0.name.borrow().clone()
+    }
+
+    /// Instance name without cloning it.
+    pub fn name_ref(&self) -> std::cell::Ref<'_, str> {
+        std::cell::Ref::map(self.0.name.borrow(), String::as_str)
+    }
+
+    /// True when the instance name equals `wanted`, without cloning it.
+    pub fn name_is(&self, wanted: &str) -> bool {
+        self.0.name.borrow().as_str() == wanted
+    }
+
+    /// True when the class name equals `wanted`, without cloning it.
+    pub fn class_name_is(&self, wanted: &str) -> bool {
+        self.class_name_str() == wanted
     }
 
     /// Parent instance, if it is still alive.
@@ -115,7 +135,7 @@ impl Instance {
         if wanted == "Instance" {
             return true;
         }
-        let mut current = self.0.class_name.clone();
+        let mut current: &str = &self.0.class_name;
         for _ in 0..128 {
             if current == wanted {
                 return true;
@@ -123,8 +143,8 @@ impl Instance {
             if current == "Instance" {
                 break;
             }
-            match self.0.class_parents.get(&current) {
-                Some(parent) => current = parent.clone(),
+            match self.0.class_parents.get(current) {
+                Some(parent) => current = parent,
                 None => break,
             }
         }
@@ -151,6 +171,16 @@ impl Instance {
     /// Signal stored on this instance under `name`.
     pub fn find_signal(&self, name: &str) -> Option<Signal> {
         self.0.signals.borrow().get(name).cloned()
+    }
+
+    /// First direct child named `wanted`.
+    pub fn find_child(&self, wanted: &str) -> Option<Instance> {
+        self.0
+            .children
+            .borrow()
+            .iter()
+            .find(|child| child.name_is(wanted))
+            .cloned()
     }
 
     pub(crate) fn set_parent(&self, parent: Option<&Instance>) {

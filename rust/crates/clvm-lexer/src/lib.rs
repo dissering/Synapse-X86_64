@@ -845,68 +845,29 @@ impl Lexer {
         Err(self.lex_error(start_line, "unfinished string literal"))
     }
 
-    fn lex_interp_start(&mut self, start_line: i32, start_col: i32) -> Result<Token, CompileError> {
-        let mut out = Vec::new();
-        while !self.at_end() {
-            let c = self.cur();
-            if c == b'`' {
-                self.advance();
-                return Ok(Token {
-                    kind: TokKind::InterpSimple,
-                    lexeme: out,
-                    num_val: 0.0,
-                    line: start_line,
-                    column: start_col,
-                });
-            }
-            if c == b'{' {
-                self.advance();
-                if self.cur() == b'{' {
-                    return Err(self.lex_error(
-                        self.line,
-                        "double brace '{{' is not allowed in interpolated string",
-                    ));
-                }
-                self.interp_stack.push(InterpState::default());
-                return Ok(Token {
-                    kind: TokKind::InterpBegin,
-                    lexeme: out,
-                    num_val: 0.0,
-                    line: start_line,
-                    column: start_col,
-                });
-            }
-            if c == b'\n' || c == b'\r' {
-                return Err(self.lex_error(self.line, "unfinished interpolated string"));
-            }
-            if c == b'\\' {
-                self.advance();
-                if self.at_end() {
-                    return Err(
-                        self.lex_error(start_line, "unfinished escape in interpolated string")
-                    );
-                }
-                self.lex_escape_body(&mut out, false)?;
-                continue;
-            }
-            out.push(self.advance());
-        }
-        Err(self.lex_error(start_line, "unfinished interpolated string"))
-    }
-
-    fn lex_interp_continuation(
+    /// Shared scanner for interpolated strings. `continuation` selects the
+    /// state after an embedded expression: the closing backtick ends the
+    /// string (popping the interpolation stack) and another `{` starts a
+    /// middle segment instead of a new string.
+    fn lex_interp_body(
         &mut self,
         start_line: i32,
         start_col: i32,
+        continuation: bool,
     ) -> Result<Token, CompileError> {
         let mut out = Vec::new();
         while !self.at_end() {
             let c = self.cur();
             if c == b'`' {
                 self.advance();
-                self.interp_stack.pop();
+                let kind = if continuation {
+                    self.interp_stack.pop();
+                    TokKind::InterpEnd
+                } else {
+                    TokKind::InterpSimple
+                };
                 return Ok(Token {
-                    kind: TokKind::InterpEnd,
+                    kind,
                     lexeme: out,
                     num_val: 0.0,
                     line: start_line,
@@ -921,11 +882,17 @@ impl Lexer {
                         "double brace '{{' is not allowed in interpolated string",
                     ));
                 }
-                if let Some(state) = self.interp_stack.last_mut() {
-                    state.brace_depth = 0;
-                }
+                let kind = if continuation {
+                    if let Some(state) = self.interp_stack.last_mut() {
+                        state.brace_depth = 0;
+                    }
+                    TokKind::InterpMid
+                } else {
+                    self.interp_stack.push(InterpState::default());
+                    TokKind::InterpBegin
+                };
                 return Ok(Token {
-                    kind: TokKind::InterpMid,
+                    kind,
                     lexeme: out,
                     num_val: 0.0,
                     line: start_line,
@@ -1197,7 +1164,7 @@ impl Lexer {
 
         if c == b'`' {
             self.advance();
-            return self.lex_interp_start(start_line, start_col);
+            return self.lex_interp_body(start_line, start_col, false);
         }
 
         if c == b'[' {
@@ -1229,7 +1196,7 @@ impl Lexer {
             self.advance();
             if let Some(state) = self.interp_stack.last_mut() {
                 if state.brace_depth == 0 {
-                    return self.lex_interp_continuation(start_line, start_col);
+                    return self.lex_interp_body(start_line, start_col, true);
                 }
                 state.brace_depth -= 1;
             }

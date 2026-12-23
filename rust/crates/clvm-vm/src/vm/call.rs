@@ -170,25 +170,7 @@ impl VM<'_> {
             }
 
             let dst = nat_ret_base;
-            if nat_wanted < 0 {
-                self.ensure(co, dst + actual_ret + 4);
-                for (i, v) in rets.iter().enumerate() {
-                    self.set(co, dst + i, *v);
-                }
-                self.set_top(co, dst + actual_ret);
-            } else {
-                let wanted = nat_wanted as usize;
-                self.ensure(co, dst + wanted + 4);
-                for i in 0..wanted {
-                    self.set(co, dst + i, rets.get(i).copied().unwrap_or(Value::Nil));
-                }
-                self.set_top(co, dst + wanted);
-                if let Some(min_top) = self.caller_min_top(co) {
-                    if self.top(co) < min_top {
-                        self.set_top(co, min_top);
-                    }
-                }
-            }
+            self.write_results(co, dst, &rets, nat_wanted);
             return Ok(popped_tail_caller);
         }
 
@@ -274,26 +256,25 @@ impl VM<'_> {
         Ok(true)
     }
 
-    /// Pop a finished Lua frame and copy its results into the caller.
-    pub(crate) fn finish_frame_return(&mut self, co: GcRef, ret_src_abs: usize, ret_count: usize) {
-        let finished = self.co_mut(co).frames.pop().expect("a frame is running");
-        self.state.close_upvals(co, finished.base);
-
-        // Copy first: the source range may overlap the destination.
-        let rets = self.collect_values(co, ret_src_abs, ret_count);
-
-        let dst = finished.ret_base;
-        if finished.num_wanted < 0 {
-            self.ensure(co, dst + ret_count + 8);
-            for (i, v) in rets.iter().enumerate() {
-                self.set(co, dst + i, *v);
-            }
-            self.set_top(co, dst + ret_count);
+    /// Copy `values` into `dst`, honouring a wanted count: negative means all
+    /// values, otherwise exactly `num_wanted` with nil padding. Restores the
+    /// frame's minimum top afterwards, like every C++ return path does.
+    pub(crate) fn write_results(
+        &mut self,
+        co: GcRef,
+        dst: usize,
+        values: &[Value],
+        num_wanted: i32,
+    ) {
+        if num_wanted < 0 {
+            self.ensure(co, dst + values.len() + 8);
+            self.write_values(co, dst, values);
+            self.set_top(co, dst + values.len());
         } else {
-            let wanted = finished.num_wanted as usize;
+            let wanted = num_wanted as usize;
             self.ensure(co, dst + wanted + 8);
             for i in 0..wanted {
-                self.set(co, dst + i, rets.get(i).copied().unwrap_or(Value::Nil));
+                self.set(co, dst + i, values.get(i).copied().unwrap_or(Value::Nil));
             }
             self.set_top(co, dst + wanted);
             if let Some(min_top) = self.caller_min_top(co) {
@@ -302,6 +283,16 @@ impl VM<'_> {
                 }
             }
         }
+    }
+
+    /// Pop a finished Lua frame and copy its results into the caller.
+    pub(crate) fn finish_frame_return(&mut self, co: GcRef, ret_src_abs: usize, ret_count: usize) {
+        let finished = self.co_mut(co).frames.pop().expect("a frame is running");
+        self.state.close_upvals(co, finished.base);
+
+        // Copy first: the source range may overlap the destination.
+        let rets = self.collect_values(co, ret_src_abs, ret_count);
+        self.write_results(co, finished.ret_base, &rets, finished.num_wanted);
     }
 
     /// Handle a runtime error caught inside the interpreter loop.
@@ -366,24 +357,7 @@ impl VM<'_> {
                 let pcall_frame = self.co_mut(co).frames.pop().expect("boundary frame");
                 self.state.close_upvals(co, pcall_frame.base);
                 let rets = [Value::Boolean(false), err_val];
-                let dst = pcall_frame.ret_base;
-                if pcall_frame.num_wanted < 0 {
-                    self.ensure(co, dst + rets.len() + 8);
-                    self.write_values(co, dst, &rets);
-                    self.set_top(co, dst + rets.len());
-                } else {
-                    let wanted = pcall_frame.num_wanted as usize;
-                    self.ensure(co, dst + wanted + 8);
-                    for i in 0..wanted {
-                        self.set(co, dst + i, rets.get(i).copied().unwrap_or(Value::Nil));
-                    }
-                    self.set_top(co, dst + wanted);
-                    if let Some(min_top) = self.caller_min_top(co) {
-                        if self.top(co) < min_top {
-                            self.set_top(co, min_top);
-                        }
-                    }
-                }
+                self.write_results(co, pcall_frame.ret_base, &rets, pcall_frame.num_wanted);
                 caught_by_pcall = true;
                 break;
             }

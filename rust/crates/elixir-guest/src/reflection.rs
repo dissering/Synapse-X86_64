@@ -35,7 +35,7 @@ fn class_descriptors(guest: &Guest, instance: usize) -> Vec<usize> {
     result
 }
 
-fn property_entries(_guest: &Guest, class: usize) -> Option<(usize, usize)> {
+fn property_entries(class: usize) -> Option<(usize, usize)> {
     let map = class.checked_add(CLASS_PROPERTY_MAP)?;
     let count = read_u32(map.checked_add(CLASS_PROPERTY_COUNT)?)? as usize;
     if count == 0 || count > MAX_PROPERTIES { return None; }
@@ -59,7 +59,7 @@ fn any_entry_descriptor(entry: usize) -> Option<usize> {
 fn find_member(guest: &Guest, instance: usize, name: &str, properties_only: bool) -> Option<usize> {
     if !guest.is_instance(instance) || name.is_empty() { return None; }
     for class in class_descriptors(guest, instance) {
-        let Some((entries, count)) = property_entries(guest, class) else { continue; };
+        let Some((entries, count)) = property_entries(class) else { continue; };
         for index in 0..count {
             let Some(entry) = entries.checked_add(index * PROPERTY_ENTRY_STRIDE) else { break; };
             let descriptor = if properties_only { entry_descriptor(entry) } else { any_entry_descriptor(entry) };
@@ -89,7 +89,7 @@ pub fn member_descriptor(guest: &Guest, instance: usize, name: &str) -> Option<u
 pub fn property_names(guest: &Guest, instance: usize) -> Vec<String> {
     let mut names = Vec::new();
     for class in class_descriptors(guest, instance) {
-        let Some((entries, count)) = property_entries(guest, class) else { continue; };
+        let Some((entries, count)) = property_entries(class) else { continue; };
         for index in 0..count {
             let Some(entry) = entries.checked_add(index * PROPERTY_ENTRY_STRIDE) else { break; };
             let Some(descriptor) = entry_descriptor(entry) else { continue; };

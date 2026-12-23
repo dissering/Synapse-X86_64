@@ -189,7 +189,7 @@ impl ProcessMemory {
                 return Err(Error::new("module name is empty"));
             }
             let wanted = module_name.to_ascii_lowercase();
-            let mut modules = vec![std::ptr::null_mut(); 1024];
+            let mut modules = [std::ptr::null_mut(); 1024];
             let mut needed = 0u32;
             // SAFETY: the module buffer is sized and the process handle is live.
             let ok = unsafe {

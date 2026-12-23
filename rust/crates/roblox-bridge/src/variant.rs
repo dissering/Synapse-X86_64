@@ -442,17 +442,29 @@ fn number_from_value(state: &VMState, value: Value) -> Option<f64> {
     }
 }
 
-fn float_field(state: &mut VMState, table: GcRef, keys: &[&str], fallback: f32) -> f32 {
-    let raw = raw_field_any(state, table, keys);
-    match number_from_value(state, raw) {
-        Some(value) => value as f32,
-        None => fallback,
+fn string_from_value(state: &VMState, value: Value) -> String {
+    match value {
+        Value::String(s) => state
+            .string_bytes(s)
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default(),
+        _ => String::new(),
     }
 }
 
-fn int_field(state: &mut VMState, table: GcRef, keys: &[&str], fallback: i32) -> i32 {
+fn number_field(state: &mut VMState, table: GcRef, keys: &[&str]) -> Option<f64> {
     let raw = raw_field_any(state, table, keys);
-    let Some(value) = number_from_value(state, raw) else {
+    number_from_value(state, raw)
+}
+
+fn float_field(state: &mut VMState, table: GcRef, keys: &[&str], fallback: f32) -> f32 {
+    number_field(state, table, keys)
+        .map(|value| value as f32)
+        .unwrap_or(fallback)
+}
+
+fn int_field(state: &mut VMState, table: GcRef, keys: &[&str], fallback: i32) -> i32 {
+    let Some(value) = number_field(state, table, keys) else {
         return fallback;
     };
     if value > i32::MAX as f64 {
@@ -466,13 +478,7 @@ fn int_field(state: &mut VMState, table: GcRef, keys: &[&str], fallback: i32) ->
 
 fn string_field(state: &mut VMState, table: GcRef, keys: &[&str]) -> String {
     let value = raw_field_any(state, table, keys);
-    match value {
-        Value::String(s) => state
-            .string_bytes(s)
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default(),
-        _ => String::new(),
-    }
+    string_from_value(state, value)
 }
 
 fn field_table(state: &mut VMState, table: GcRef, key: &str) -> Option<GcRef> {
@@ -549,12 +555,8 @@ fn decode_tagged_table(state: &mut VMState, table: GcRef, tag: &str) -> Reflecti
         "EnumItem" => {
             let enum_type = raw_field_any(state, table, &["EnumType", "enumType"]);
             let type_name = match enum_type {
-                Value::String(s) => state
-                    .string_bytes(s)
-                    .map(|b| String::from_utf8_lossy(b).into_owned())
-                    .unwrap_or_default(),
                 Value::Number(n) => format_number(n),
-                _ => String::new(),
+                other => string_from_value(state, other),
             };
             let item_name = string_field(state, table, &["Name", "name"]);
             let enum_value = int_field(state, table, &["Value", "value"], 0);
@@ -661,22 +663,19 @@ pub fn variant_to_clvm(
         }
         VariantKind::EnumItem => {
             let table = new_tagged_table(state, "EnumItem", 8);
-            if !variant.enum_type_name.is_empty() {
-                let name = variant.enum_type_name.clone();
-                set_string(state, table, "EnumType", &name);
-            } else {
+            if variant.enum_type_name.is_empty() {
                 set_number(state, table, "EnumType", 0.0);
+            } else {
+                set_string(state, table, "EnumType", &variant.enum_type_name);
             }
-            let item_name = variant.enum_item_name.clone();
-            set_string(state, table, "Name", &item_name);
+            set_string(state, table, "Name", &variant.enum_item_name);
             set_number(state, table, "Value", variant.enum_value as f64);
             Value::Table(table)
         }
         VariantKind::BrickColor => {
             let table = new_tagged_table(state, "BrickColor", 6);
             set_number(state, table, "Number", variant.brick_color_id as f64);
-            let name = variant.brick_color_name.clone();
-            set_string(state, table, "Name", &name);
+            set_string(state, table, "Name", &variant.brick_color_name);
             Value::Table(table)
         }
         VariantKind::Object => match (&variant.object, codec.encode) {
@@ -700,12 +699,8 @@ pub fn clvm_to_variant(
         Value::Boolean(b) => ReflectionVariant::make_bool(b),
         Value::Number(n) => ReflectionVariant::make_number(n),
         Value::Vector(v) => ReflectionVariant::make_vector3(v.x, v.y, v.z),
-        Value::String(s) => {
-            let text = state
-                .string_bytes(s)
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-                .unwrap_or_default();
-            ReflectionVariant::make_string(text)
+        string @ Value::String(_) => {
+            ReflectionVariant::make_string(string_from_value(state, string))
         }
         Value::Userdata(_) => match codec.decode {
             Some(decode) => match decode(state, value) {

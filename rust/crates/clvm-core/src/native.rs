@@ -55,11 +55,11 @@ pub struct GCNative {
 }
 
 impl GCNative {
-    /// Build a native object around a plain function.
-    pub fn new(name: impl Into<String>, func: NativeFn) -> Self {
+    /// Build a native object around an implementation.
+    pub fn with_func(name: impl Into<String>, func: NativeFunc) -> Self {
         Self {
             name: name.into(),
-            func: NativeFunc::Plain(func),
+            func,
             upvals: Vec::new(),
             captures: Vec::new(),
             hook_target: Value::Nil,
@@ -67,16 +67,14 @@ impl GCNative {
         }
     }
 
+    /// Build a native object around a plain function.
+    pub fn new(name: impl Into<String>, func: NativeFn) -> Self {
+        Self::with_func(name, NativeFunc::Plain(func))
+    }
+
     /// Build a native object around a capturing callback.
     pub fn dynamic(name: impl Into<String>, func: NativeDyn) -> Self {
-        Self {
-            name: name.into(),
-            func: NativeFunc::Dynamic(func),
-            upvals: Vec::new(),
-            captures: Vec::new(),
-            hook_target: Value::Nil,
-            native_address_override: 0,
-        }
+        Self::with_func(name, NativeFunc::Dynamic(func))
     }
 
     /// Accounted heap size.

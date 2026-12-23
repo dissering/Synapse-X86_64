@@ -619,6 +619,14 @@ impl Parser<'_> {
         Ok(blk)
     }
 
+    /// Parse a loop body, keeping `break`/`continue` valid only inside it.
+    fn parse_loop_body(&mut self) -> Result<Block, CompileError> {
+        self.loop_depth += 1;
+        let body = self.parse_block();
+        self.loop_depth -= 1;
+        body
+    }
+
     fn parse_attribute_list(&mut self) -> Result<Vec<Vec<u8>>, CompileError> {
         let mut attrs = Vec::new();
         while self.match_tok(TokKind::At)? {
@@ -960,10 +968,7 @@ impl Parser<'_> {
         let mut st = Stmt::new(StmtKind::WhileStmt, ln);
         st.condition = Some(Box::new(self.parse_expression()?));
         self.expect(TokKind::KwDo, "expected 'do' after 'while' condition")?;
-        self.loop_depth += 1;
-        let body = self.parse_block();
-        self.loop_depth -= 1;
-        st.loop_body = Some(Box::new(body?));
+        st.loop_body = Some(Box::new(self.parse_loop_body()?));
         self.expect(TokKind::KwEnd, "expected 'end' to close 'while' loop")?;
         Ok(st)
     }
@@ -972,10 +977,7 @@ impl Parser<'_> {
         let ln = self.cur.line;
         self.expect(TokKind::KwRepeat, "expected 'repeat'")?;
         let mut st = Stmt::new(StmtKind::RepeatStmt, ln);
-        self.loop_depth += 1;
-        let body = self.parse_block();
-        self.loop_depth -= 1;
-        st.loop_body = Some(Box::new(body?));
+        st.loop_body = Some(Box::new(self.parse_loop_body()?));
         self.expect(TokKind::KwUntil, "expected 'until' to close 'repeat' loop")?;
         st.condition = Some(Box::new(self.parse_expression()?));
         Ok(st)
@@ -1006,10 +1008,7 @@ impl Parser<'_> {
                 st.for_step = Some(Box::new(self.parse_expression()?));
             }
             self.expect(TokKind::KwDo, "expected 'do' in numeric 'for' loop")?;
-            self.loop_depth += 1;
-            let body = self.parse_block();
-            self.loop_depth -= 1;
-            st.loop_body = Some(Box::new(body?));
+            st.loop_body = Some(Box::new(self.parse_loop_body()?));
             self.expect(TokKind::KwEnd, "expected 'end' to close 'for' loop")?;
             return Ok(st);
         }
@@ -1043,10 +1042,7 @@ impl Parser<'_> {
         }
 
         self.expect(TokKind::KwDo, "expected 'do' after generic 'for' iterators")?;
-        self.loop_depth += 1;
-        let body = self.parse_block();
-        self.loop_depth -= 1;
-        st.loop_body = Some(Box::new(body?));
+        st.loop_body = Some(Box::new(self.parse_loop_body()?));
         self.expect(TokKind::KwEnd, "expected 'end' to close generic 'for' loop")?;
         Ok(st)
     }
@@ -1261,23 +1257,23 @@ impl Parser<'_> {
         let col = self.cur.column;
 
         // Unary prefix operators (precedence 7).
-        let mut left = if self.match_tok(TokKind::KwNot)? {
-            let mut u = Expr::new(ExprKind::Unary, ln, col);
-            u.un_op = UnOp::Not;
-            u.lhs = Some(Box::new(self.parse_sub_expression(7)?));
-            u
+        let unary_op = if self.match_tok(TokKind::KwNot)? {
+            Some(UnOp::Not)
         } else if self.match_tok(TokKind::Minus)? {
-            let mut u = Expr::new(ExprKind::Unary, ln, col);
-            u.un_op = UnOp::Neg;
-            u.lhs = Some(Box::new(self.parse_sub_expression(7)?));
-            u
+            Some(UnOp::Neg)
         } else if self.match_tok(TokKind::Hash)? {
-            let mut u = Expr::new(ExprKind::Unary, ln, col);
-            u.un_op = UnOp::Len;
-            u.lhs = Some(Box::new(self.parse_sub_expression(7)?));
-            u
+            Some(UnOp::Len)
         } else {
-            self.parse_simple_expression()?
+            None
+        };
+        let mut left = match unary_op {
+            Some(op) => {
+                let mut u = Expr::new(ExprKind::Unary, ln, col);
+                u.un_op = op;
+                u.lhs = Some(Box::new(self.parse_sub_expression(7)?));
+                u
+            }
+            None => self.parse_simple_expression()?,
         };
 
         // Type assertion `expr :: Type` binds tightly (same level as unary/power).

@@ -76,6 +76,19 @@ pub fn load_bytecode_chunk(
     Ok(vm.new_closure(Some(proto), Some(globals)))
 }
 
+/// Interpret a VM result on the main thread, where a yield is an error.
+fn main_thread_result(vm: &mut VMState, result: Result<CallResult, VmSignal>) -> CallResult {
+    match result {
+        Ok(res) => res,
+        Err(VmSignal::Error(err)) => CallResult::failure(err.message, err.err_val, err.traceback),
+        Err(VmSignal::Yield(_)) => {
+            let msg = "attempt to yield from the main thread";
+            let v = Value::String(vm.intern_str(msg));
+            CallResult::failure(msg, v, msg)
+        }
+    }
+}
+
 /// Execute a bytecode blob on a host VM, mirroring `executeBytecode`.
 pub fn execute_bytecode(host: &mut HostVM, chunk_name: &str, bytecode: &[u8]) -> CallResult {
     let cl = match load_bytecode_chunk(host.state_mut(), chunk_name, bytecode) {
@@ -383,17 +396,7 @@ impl HostVM {
         let main = self.state.main_thread();
         let result = VM::new(&mut self.state).execute_proto(Some(main), proto, args);
         self.state.pop_temp_root(1);
-        match result {
-            Ok(res) => res,
-            Err(VmSignal::Error(err)) => {
-                CallResult::failure(err.message, err.err_val, err.traceback)
-            }
-            Err(VmSignal::Yield(_)) => {
-                let msg = "attempt to yield from the main thread";
-                let v = Value::String(self.state.intern_str(msg));
-                CallResult::failure(msg, v, msg)
-            }
-        }
+        main_thread_result(&mut self.state, result)
     }
 
     /// Compile and run a file.
@@ -431,16 +434,7 @@ impl HostVM {
     pub fn call_function(&mut self, fn_val: Value, args: &[Value]) -> CallResult {
         self.reset_instruction_counter();
         let main = self.state.main_thread();
-        match VM::new(&mut self.state).protected_call(Some(main), fn_val, args, None) {
-            Ok(res) => res,
-            Err(VmSignal::Error(err)) => {
-                CallResult::failure(err.message, err.err_val, err.traceback)
-            }
-            Err(VmSignal::Yield(_)) => {
-                let msg = "attempt to yield from the main thread";
-                let v = Value::String(self.state.intern_str(msg));
-                CallResult::failure(msg, v, msg)
-            }
-        }
+        let result = VM::new(&mut self.state).protected_call(Some(main), fn_val, args, None);
+        main_thread_result(&mut self.state, result)
     }
 }

@@ -42,7 +42,7 @@ pub fn process_command_line(process: Handle) -> Option<String> {
                 &mut returned,
             )
         };
-        if status == STATUS_INFO_LENGTH_MISMATCH || status == STATUS_BUFFER_TOO_SMALL {
+        if matches!(status, STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_TOO_SMALL) {
             size = returned.max(size.saturating_mul(2));
             continue;
         }

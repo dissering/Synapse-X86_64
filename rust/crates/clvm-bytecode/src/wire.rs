@@ -140,9 +140,8 @@ impl BinaryWriter {
             self.write_i32(uv.index);
         }
 
-        let children = p.protos.clone();
-        self.write_u32(children.len() as u32);
-        for child in children {
+        self.write_u32(p.protos.len() as u32);
+        for &child in &p.protos {
             self.write_proto(vm, child)?;
         }
         Ok(())
@@ -208,43 +207,45 @@ impl<'a> BinaryReader<'a> {
         }
         let p = vm.new_proto();
         vm.push_temp_root(p);
+        let result = self.read_proto_body(vm, p, depth);
+        vm.pop_temp_root(1);
+        result
+    }
 
+    fn read_proto_body(
+        &mut self,
+        vm: &mut VMState,
+        p: GcRef,
+        depth: usize,
+    ) -> Result<Option<GcRef>, String> {
         let (source_name, debug_name, line_defined, num_params, vararg_flag, max_stack) = {
             let Some(source) = self.read_string() else {
-                vm.pop_temp_root(1);
                 return Ok(None);
             };
             let Some(debug) = self.read_string() else {
-                vm.pop_temp_root(1);
                 return Ok(None);
             };
             let Some(line) = self.read_i32() else {
-                vm.pop_temp_root(1);
                 return Ok(None);
             };
             let Some(params) = self.read_i32() else {
-                vm.pop_temp_root(1);
                 return Ok(None);
             };
             let Some(vararg) = self.read_u8() else {
-                vm.pop_temp_root(1);
                 return Ok(None);
             };
             let Some(max_stack) = self.read_i32() else {
-                vm.pop_temp_root(1);
                 return Ok(None);
             };
             let source = match String::from_utf8(source) {
                 Ok(s) => s,
                 Err(_) => {
-                    vm.pop_temp_root(1);
                     return Err("invalid prototype source name".into());
                 }
             };
             let debug = match String::from_utf8(debug) {
                 Ok(s) => s,
                 Err(_) => {
-                    vm.pop_temp_root(1);
                     return Err("invalid prototype debug name".into());
                 }
             };
@@ -260,37 +261,29 @@ impl<'a> BinaryReader<'a> {
         }
 
         let Some(code_count) = self.read_u32() else {
-            vm.pop_temp_root(1);
             return Ok(None);
         };
         if code_count > MAX_CODE_COUNT {
-            vm.pop_temp_root(1);
             return Err("too many instructions".into());
         }
         let mut code = Vec::with_capacity(code_count.min(4096) as usize);
         for _ in 0..code_count {
             let Some(op_byte) = self.read_u8() else {
-                vm.pop_temp_root(1);
                 return Ok(None);
             };
             let Some(a) = self.read_i32() else {
-                vm.pop_temp_root(1);
                 return Ok(None);
             };
             let Some(b) = self.read_i32() else {
-                vm.pop_temp_root(1);
                 return Ok(None);
             };
             let Some(c) = self.read_i32() else {
-                vm.pop_temp_root(1);
                 return Ok(None);
             };
             let Some(line) = self.read_i32() else {
-                vm.pop_temp_root(1);
                 return Ok(None);
             };
             let Some(op) = Op::from_u8(op_byte) else {
-                vm.pop_temp_root(1);
                 return Err("unknown opcode".into());
             };
             code.push(clvm_core::Instruction::new(op, a, b, c, line));
@@ -300,38 +293,32 @@ impl<'a> BinaryReader<'a> {
         }
 
         let Some(const_count) = self.read_u32() else {
-            vm.pop_temp_root(1);
             return Ok(None);
         };
         if const_count > MAX_CONST_COUNT {
-            vm.pop_temp_root(1);
             return Err("too many constants".into());
         }
         let mut constants = Vec::with_capacity(const_count.min(4096) as usize);
         for _ in 0..const_count {
             let Some(tag) = self.read_u8() else {
-                vm.pop_temp_root(1);
                 return Ok(None);
             };
             let value = match tag {
                 0 => Value::Nil,
                 1 => {
                     let Some(b) = self.read_u8() else {
-                        vm.pop_temp_root(1);
                         return Ok(None);
                     };
                     Value::Boolean(b != 0)
                 }
                 2 => {
                     let Some(d) = self.read_f64() else {
-                        vm.pop_temp_root(1);
                         return Ok(None);
                     };
                     Value::Number(d)
                 }
                 3 => {
                     let Some(s) = self.read_string() else {
-                        vm.pop_temp_root(1);
                         return Ok(None);
                     };
                     let gs = vm.intern_string(&s);
@@ -340,21 +327,17 @@ impl<'a> BinaryReader<'a> {
                 }
                 4 => {
                     let Some(vx) = self.read_f32() else {
-                        vm.pop_temp_root(1);
                         return Ok(None);
                     };
                     let Some(vy) = self.read_f32() else {
-                        vm.pop_temp_root(1);
                         return Ok(None);
                     };
                     let Some(vz) = self.read_f32() else {
-                        vm.pop_temp_root(1);
                         return Ok(None);
                     };
                     Value::Vector(Vec3::new(vx, vy, vz))
                 }
                 _ => {
-                    vm.pop_temp_root(1);
                     return Err("unknown constant tag".into());
                 }
             };
@@ -365,31 +348,25 @@ impl<'a> BinaryReader<'a> {
         }
 
         let Some(upval_count) = self.read_u32() else {
-            vm.pop_temp_root(1);
             return Ok(None);
         };
         if upval_count > MAX_UPVAL_COUNT {
-            vm.pop_temp_root(1);
             return Err("too many upvalues".into());
         }
         let mut upvals = Vec::with_capacity(upval_count as usize);
         for _ in 0..upval_count {
             let Some(name) = self.read_string() else {
-                vm.pop_temp_root(1);
                 return Ok(None);
             };
             let Some(in_stack) = self.read_u8() else {
-                vm.pop_temp_root(1);
                 return Ok(None);
             };
             let Some(index) = self.read_i32() else {
-                vm.pop_temp_root(1);
                 return Ok(None);
             };
             let name = match String::from_utf8(name) {
                 Ok(s) => s,
                 Err(_) => {
-                    vm.pop_temp_root(1);
                     return Err("invalid upvalue name".into());
                 }
             };
@@ -404,11 +381,9 @@ impl<'a> BinaryReader<'a> {
         }
 
         let Some(child_count) = self.read_u32() else {
-            vm.pop_temp_root(1);
             return Ok(None);
         };
         if child_count > MAX_CHILD_COUNT {
-            vm.pop_temp_root(1);
             return Err("too many child prototypes".into());
         }
         let mut children = Vec::with_capacity(child_count.min(4096) as usize);
@@ -419,7 +394,6 @@ impl<'a> BinaryReader<'a> {
                     children.push(child);
                 }
                 None => {
-                    vm.pop_temp_root(1);
                     return Ok(None);
                 }
             }
@@ -428,7 +402,6 @@ impl<'a> BinaryReader<'a> {
             proto.protos = children;
         }
 
-        vm.pop_temp_root(1);
         Ok(Some(p))
     }
 }

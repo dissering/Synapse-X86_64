@@ -1,7 +1,5 @@
                                                                                      
 
-use core::ffi::c_void;
-
 use crate::types::*;
 
 #[link(name = "kernel32")]
@@ -127,11 +125,8 @@ pub struct OwnedHandle(pub Handle);
 
 impl OwnedHandle {
     pub fn new(raw: Handle) -> Option<Self> {
-        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
-            None
-        } else {
-            Some(Self(raw))
-        }
+        let handle = Self(raw);
+        handle.is_valid().then_some(handle)
     }
 
     pub fn raw(&self) -> Handle {
@@ -175,11 +170,11 @@ pub fn write_memory(address: usize, data: &[u8]) -> bool {
     crate::guard::write_local_memory(address, data)
 }
 
-pub fn region_readable(address: usize) -> bool {
-    let mut probe = [0u8; 1];
-    if crate::guard::read_local_memory(address, &mut probe) {
-        return true;
-    }
+fn readable_protection(protect: u32) -> bool {
+    protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
+}
+
+pub fn query_region(address: usize) -> Option<MemoryBasicInformation> {
     let mut info = MemoryBasicInformation::zeroed();
     let written = unsafe {
         VirtualQuery(
@@ -188,8 +183,16 @@ pub fn region_readable(address: usize) -> bool {
             core::mem::size_of::<MemoryBasicInformation>(),
         )
     };
-    written != 0 && info.state == MEM_COMMIT
-        && info.protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
+    (written != 0).then_some(info)
+}
+
+pub fn region_readable(address: usize) -> bool {
+    let mut probe = [0u8; 1];
+    if crate::guard::read_local_memory(address, &mut probe) {
+        return true;
+    }
+    query_region(address)
+        .is_some_and(|info| info.state == MEM_COMMIT && readable_protection(info.protect))
 }
 
                                                                              
@@ -228,22 +231,10 @@ pub fn write_memory_in(process: Handle, address: usize, data: &[u8]) -> bool {
 }
 
 pub fn region_readable_in(process: Handle, address: usize) -> bool {
-    let mut info = MemoryBasicInformation::zeroed();
-    let written = unsafe {
-        VirtualQueryEx(
-            process,
-            address as Lpcvoid,
-            &mut info,
-            core::mem::size_of::<MemoryBasicInformation>(),
-        )
-    };
-    if written == 0 || info.state != MEM_COMMIT {
-        return false;
-    }
-    info.protect & PAGE_NOACCESS == 0 && info.protect & PAGE_GUARD == 0
+    query_region_in(process, address)
+        .is_some_and(|info| info.state == MEM_COMMIT && readable_protection(info.protect))
 }
 
-                                                              
 pub fn query_region_in(process: Handle, address: usize) -> Option<MemoryBasicInformation> {
     let mut info = MemoryBasicInformation::zeroed();
     let written = unsafe {
@@ -254,11 +245,7 @@ pub fn query_region_in(process: Handle, address: usize) -> Option<MemoryBasicInf
             core::mem::size_of::<MemoryBasicInformation>(),
         )
     };
-    if written == 0 {
-        None
-    } else {
-        Some(info)
-    }
+    (written != 0).then_some(info)
 }
 
                                                                  
@@ -266,10 +253,13 @@ pub fn alloc_exec(code: &[u8]) -> Option<usize> {
     if code.is_empty() {
         return None;
     }
+                                                                         
+                                                                        
+    let size = code.len();
     let raw = unsafe {
         VirtualAlloc(
             core::ptr::null_mut(),
-            0x1000,
+            size,
             MEM_COMMIT | MEM_RESERVE,
             PAGE_EXECUTE_READWRITE,
         )
@@ -298,7 +288,7 @@ pub fn proc_address(module: Hmodule, name: &str) -> Farproc {
     unsafe { GetProcAddress(module, bytes.as_ptr()) }
 }
 
-pub fn local_module_containing(address: usize, pid: u32) -> Option<ModuleEntry32W> {
+fn find_module<T>(pid: u32, mut pick: impl FnMut(&ModuleEntry32W) -> Option<T>) -> Option<T> {
     let snapshot = OwnedHandle::new(unsafe {
         CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
     })?;
@@ -307,37 +297,30 @@ pub fn local_module_containing(address: usize, pid: u32) -> Option<ModuleEntry32
         return None;
     }
     loop {
-        let base = entry.base_address as usize;
-        let size = entry.base_size as usize;
-        if address >= base && address < base.saturating_add(size) {
-            return Some(entry);
+        if let Some(value) = pick(&entry) {
+            return Some(value);
         }
         if unsafe { Module32NextW(snapshot.raw(), &mut entry) } == 0 {
             return None;
         }
     }
+}
+
+pub fn local_module_containing(address: usize, pid: u32) -> Option<ModuleEntry32W> {
+    find_module(pid, |entry| {
+        let base = entry.base_address as usize;
+        let size = entry.base_size as usize;
+        (address >= base && address < base.saturating_add(size)).then_some(*entry)
+    })
 }
 
 pub fn remote_module_base(pid: u32, module_name: &str) -> Option<usize> {
-    let snapshot = OwnedHandle::new(unsafe {
-        CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
-    })?;
-    let mut entry = ModuleEntry32W::zeroed();
-    if unsafe { Module32FirstW(snapshot.raw(), &mut entry) } == 0 {
-        return None;
-    }
-    loop {
-        if entry.name().eq_ignore_ascii_case(module_name) {
-            return Some(entry.base_address as usize);
-        }
-        if unsafe { Module32NextW(snapshot.raw(), &mut entry) } == 0 {
-            return None;
-        }
-    }
-}
-
-pub fn contains_module(pid: u32, module_name: &str) -> Option<usize> {
-    remote_module_base(pid, module_name)
+    find_module(pid, |entry| {
+        entry
+            .name()
+            .eq_ignore_ascii_case(module_name)
+            .then_some(entry.base_address as usize)
+    })
 }
 
 #[repr(C)]
@@ -362,6 +345,3 @@ impl ProcessMemoryCounters {
         value
     }
 }
-
-#[allow(dead_code)]
-pub fn unused(_: *mut c_void) {}

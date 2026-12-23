@@ -217,7 +217,7 @@ pub(crate) fn record(
     let id = log.next_id;
     log.next_id = log.next_id.saturating_add(1);
     let record = ScriptErrorRecord { id, kind, source, message, traceback };
-    while log.records.len() >= MAX_ERROR_HISTORY {
+    if log.records.len() >= MAX_ERROR_HISTORY {
         log.records.pop_front();
     }
     log.records.push_back(record.clone());
@@ -231,15 +231,11 @@ pub(crate) fn record(
     record
 }
 
-pub(crate) fn errors_since(after_id: u64) -> Vec<ScriptErrorRecord> {
-    let log = log().lock().unwrap_or_else(|p| p.into_inner());
-    log.records.iter().filter(|record| record.id > after_id).cloned().collect()
-}
-
 // One wire batch: the oldest records the caller has not seen yet. The pipe
 // writes exactly this, and the UI asks again with the last id it received.
-pub(crate) fn batch_since(after_id: u64, limit: usize) -> Vec<ScriptErrorRecord> {
-    errors_since(after_id).into_iter().take(limit).collect()
+pub(crate) fn errors_since(after_id: u64, limit: usize) -> Vec<ScriptErrorRecord> {
+    let log = log().lock().unwrap_or_else(|p| p.into_inner());
+    log.records.iter().filter(|record| record.id > after_id).take(limit).cloned().collect()
 }
 
 #[cfg(test)]
@@ -305,12 +301,12 @@ mod tests {
         for index in 0..(MAX_ERROR_HISTORY + 5) {
             record(ScriptErrorKind::Runtime, "script", &format!("error {index}"), "");
         }
-        let all = errors_since(0);
+        let all = errors_since(0, MAX_ERROR_HISTORY);
         assert_eq!(all.len(), MAX_ERROR_HISTORY);
         assert!(all.windows(2).all(|pair| pair[0].id < pair[1].id));
         let newest = all.last().expect("newest error").id;
-        assert!(errors_since(newest - 1).len() == 1);
-        assert!(errors_since(newest).is_empty());
+        assert!(errors_since(newest - 1, MAX_ERROR_HISTORY).len() == 1);
+        assert!(errors_since(newest, MAX_ERROR_HISTORY).is_empty());
         clear();
         let next = record(ScriptErrorKind::Runtime, "script", "after clear", "");
         assert!(next.id > newest);
@@ -321,17 +317,17 @@ mod tests {
     fn batch_since_returns_oldest_unseen_records_in_order() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         clear();
-        let base = errors_since(0).last().map(|record| record.id).unwrap_or(0);
+        let base = errors_since(0, MAX_ERROR_HISTORY).last().map(|record| record.id).unwrap_or(0);
         let mut ids = Vec::new();
         for index in 0..40 {
             ids.push(record(ScriptErrorKind::Runtime, "batch", &format!("batch {index}"), "").id);
         }
-        let batch = batch_since(base, 32);
+        let batch = errors_since(base, 32);
         assert_eq!(batch.len(), 32);
         assert_eq!(batch.first().map(|record| record.id), ids.first().copied());
         assert_eq!(batch.last().map(|record| record.id), Some(ids[31]));
         assert!(batch.windows(2).all(|pair| pair[0].id < pair[1].id));
-        let rest = batch_since(batch.last().unwrap().id, 32);
+        let rest = errors_since(batch.last().unwrap().id, 32);
         assert_eq!(rest.len(), 8);
         assert_eq!(rest.last().map(|record| record.id), ids.last().copied());
     }

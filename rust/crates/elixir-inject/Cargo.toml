@@ -6,7 +6,6 @@ rust-version.workspace = true
 
 [dependencies]
 elixir-win = { path = "../elixir-win" }
-elixir-guest = { path = "../elixir-guest" }
 
 [[bin]]
 name = "synapse_x_inject"

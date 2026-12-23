@@ -42,7 +42,6 @@ const RUNTIME_WRAPPER_NAMES: &[&str] = &[
     "actor.WRAPPER",
     "callback.WRAPPER",
     "click.WRAPPER",
-    "console.WRAPPER",
     "crypto.WRAPPER",
     "debug.WRAPPER",
     "drawing.WRAPPER",
@@ -59,7 +58,6 @@ const RUNTIME_WRAPPER_NAMES: &[&str] = &[
     "metamethod.WRAPPER",
     "misc.WRAPPER",
     "origin.WRAPPER",
-    "os.WRAPPER",
     "proto_hook.WRAPPER",
     "replication.WRAPPER",
     "regex.WRAPPER",
@@ -538,6 +536,9 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
         if stage == 4 {
         let snapshot = guest::exec::ready_snapshot()?;
         guest::env_native::register(snapshot.lua_state, snapshot.image_base)?;
+        // Console and later wrappers build error/yield thunks, so the
+        // newcclosure bridge must exist before any of them register.
+        native::newcclosure::register()?;
         native::fs::register()?;
         native::codec::register()?;
         native::bit::register()?;
@@ -547,15 +548,15 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
         native::actor::register()?;
         run_chunk(runtime_wrapper_bytecode("actor.WRAPPER")?, "synx_actor_bridge")?;
         native::console::register()?;
-        run_chunk(runtime_wrapper_bytecode("console.WRAPPER")?, "synx_console_wrappers")?;
         native::misc::register()?;
         run_chunk(runtime_wrapper_bytecode("misc.WRAPPER")?, "synx_misc_wrappers")?;
-        run_chunk(runtime_wrapper_bytecode("os.WRAPPER")?, "synx_os_wrappers")?;
         native::fpscap::register()?;
         run_chunk(runtime_wrapper_bytecode("fpscap.WRAPPER")?, "synx_fpscap_wrappers")?;
         }
         if stage == 5 {
-        native::newcclosure::register()?;
+        // The executor os table builds error and yield thunks, so it needs the
+        // newcclosure continuation to exist first.
+        native::os::register()?;
         native::metamethod_guard::register()?;
         native::fflag::register()?;
         native::fflag::apply_performance_defaults();

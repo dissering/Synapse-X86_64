@@ -113,9 +113,7 @@ pub fn find_elixir_processes() -> Vec<ProcessInfo> {
         let name = entry.exe_name();
         if sample.len() < 12 { sample.push(name.clone()); }
         if is_runtime_process_name(&name) {
-            if let Some(info) = describe_process(entry.process_id, &name, &snapshots) {
-                found.push(info);
-            }
+            found.push(describe_process(entry.process_id, &name, &snapshots));
         }
         if unsafe { k32::Process32NextW(snapshot.raw(), &mut entry) } == 0 {
             break;
@@ -135,7 +133,7 @@ fn describe_process(
     pid: u32,
     exe: &str,
     snapshots: &HashMap<u32, Vec<String>>,
-) -> Option<ProcessInfo> {
+) -> ProcessInfo {
     let handle = k32::OwnedHandle::new(unsafe {
         k32::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
     });
@@ -150,11 +148,9 @@ fn describe_process(
     let windows = snapshots.get(&pid).cloned().unwrap_or_default();
     let has_game_window = windows.iter().any(|class| class == GAME_WINDOW_CLASS);
     let has_launcher_window = windows.iter().any(|class| class == LAUNCHER_WINDOW_CLASS);
-    let has_runtime_flag = command_line
-        .to_ascii_lowercase()
-        .contains(&RUNTIME_FLAG.to_ascii_lowercase());
+    let has_runtime_flag = command_line.to_ascii_lowercase().contains(RUNTIME_FLAG);
 
-    Some(ProcessInfo {
+    ProcessInfo {
         pid,
         exe: exe.to_string(),
         command_line,
@@ -163,7 +159,7 @@ fn describe_process(
         has_runtime_flag,
         has_game_window,
         has_launcher_window,
-    })
+    }
 }
 
 pub fn runtime_of(processes: &[ProcessInfo]) -> Option<ProcessInfo> {

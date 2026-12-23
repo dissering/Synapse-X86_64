@@ -884,16 +884,7 @@ impl VMState {
 
     /// Allocate a native function.
     pub fn new_native(&mut self, name: impl Into<String>, func: NativeFunc) -> GcRef {
-        let mut n = GCNative {
-            name: name.into(),
-            func,
-            upvals: Vec::new(),
-            captures: Vec::new(),
-            hook_target: Value::Nil,
-            native_address_override: 0,
-        };
-        n.upvals = Vec::new();
-        self.alloc(GcData::Native(n))
+        self.alloc(GcData::Native(GCNative::with_func(name, func)))
     }
 
     /// Allocate a native function from a plain function pointer.

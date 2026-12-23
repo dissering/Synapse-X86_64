@@ -84,27 +84,30 @@ fn live_lua_closure(cell: &[u8], white: u8) -> bool {
         && cell[2] & 0x0b != ((white ^ 3) & 3)
 }
 
+fn is_proto(pointer: usize) -> bool {
+    plausible_ptr(pointer) && read_u8(pointer + 1) == Some(14)
+}
+
+fn proto_mask(pointer: usize) -> Option<usize> {
+    if !is_proto(pointer) { return None; }
+    read_ptr(pointer + PROTO_CAPABILITIES)
+}
+
 fn normal_game_mask_pointer(proto: usize) -> Option<usize> {
-    if !plausible_ptr(proto) || read_u8(proto + 1) != Some(14) { return None; }
-    let mask = read_ptr(proto.checked_add(PROTO_CAPABILITIES)?)?;
+    let mask = proto_mask(proto)?;
     (plausible_ptr(mask) && read_u64(mask) == Some(NORMAL_GAME_MASK)).then_some(mask)
 }
 
 pub(crate) fn owns_settable_proto(proto: usize) -> bool {
-    plausible_ptr(proto)
-        && read_u8(proto + 1) == Some(14)
-        && read_u64(settable_mask_object()) == Some(SETTABLE_PROTO_MASK)
-        && read_ptr(proto + PROTO_CAPABILITIES) == Some(settable_mask_object())
+    read_u64(settable_mask_object()) == Some(SETTABLE_PROTO_MASK)
+        && proto_mask(proto) == Some(settable_mask_object())
 }
 
 fn valid_witness(w: Witness, generation: u64, global: usize) -> bool {
     if w.generation != generation || w.global != global
         || w.protos[0] == w.protos[1] || !plausible_ptr(w.mask)
         || read_u64(w.mask) != Some(NORMAL_GAME_MASK) { return false; }
-    w.protos.iter().all(|&proto| {
-        read_u8(proto + 1) == Some(14)
-            && read_ptr(proto + PROTO_CAPABILITIES) == Some(w.mask)
-    })
+    w.protos.iter().all(|&proto| proto_mask(proto) == Some(w.mask))
 }
 
 pub(crate) fn game_mask_witness(witness_state: usize, generation: u64) -> Result<(), String> {
@@ -644,11 +647,36 @@ impl Drop for Scope {
     fn drop(&mut self) { let _ = self.restore(); }
 }
 
-                                                                        
-                                                                           
-                                                                       
-                                                                       
-                                                                     
+fn write_tls_context(context: usize, saved: &[u8; 0x38]) -> bool {
+    let mut good = crate::memory::write_raw(context, &saved[..0x20]);
+    good &= crate::memory::write_raw(context + 0x20, &saved[0x20..0x21]);
+    good &= write_u64(context + 0x28,
+        u64::from_le_bytes(saved[0x28..0x30].try_into().unwrap()));
+    good &= write_u64(context + 0x30,
+        u64::from_le_bytes(saved[0x30..0x38].try_into().unwrap()));
+    good
+}
+
+fn tls_context_matches(context: usize, saved: &[u8; 0x38]) -> bool {
+    let mut actual = [0u8; 0x38];
+    read_raw(context, &mut actual)
+        && actual[..0x21] == saved[..0x21]
+        && actual[0x28..0x38] == saved[0x28..0x38]
+}
+
+fn restore_tls_checked(context: usize, saved: &[u8; 0x38]) -> Result<(), String> {
+    if write_tls_context(context, saved) && tls_context_matches(context, saved) {
+        Ok(())
+    } else {
+        Err("engine TLS identity context could not be restored".into())
+    }
+}
+
+                                                                         
+                                                                            
+                                                                         
+                                                                         
+                                                                      
 pub(crate) struct TlsIdentity8Scope {
     context: usize,
     saved: [u8; 0x38],
@@ -732,18 +760,10 @@ impl TlsIdentity8Scope {
 
     pub(crate) fn restore(&mut self) -> Result<(), String> {
         if !self.active { return Ok(()); }
-        let context = self.context;
-        let saved = &self.saved;
-        let mut good = crate::memory::write_raw(context, &saved[..0x20]);
-        good &= crate::memory::write_raw(context + 0x20, &saved[0x20..0x21]);
-        good &= write_u64(context + 0x28,
-            u64::from_le_bytes(saved[0x28..0x30].try_into().unwrap()));
-        good &= write_u64(context + 0x30, 0);
-        if !good { return Err("engine TLS context restoration failed".into()); }
-        let mut readback = [0u8; 0x38];
-        if !read_raw(context, &mut readback)
-            || readback[..0x21] != saved[..0x21]
-            || readback[0x28..0x38] != saved[0x28..0x38] {
+        if !write_tls_context(self.context, &self.saved) {
+            return Err("engine TLS context restoration failed".into());
+        }
+        if !tls_context_matches(self.context, &self.saved) {
             return Err("engine TLS context restoration readback failed".into());
         }
         self.active = false;
@@ -892,18 +912,56 @@ impl IdentitySetScope {
         Ok((context, saved))
     }
 
-    fn restore_tls(context: usize, saved: &[u8; 0x38]) -> Result<(), String> {
-        let mut good = crate::memory::write_raw(context, &saved[..0x20]);
-        good &= crate::memory::write_raw(context + 0x20, &saved[0x20..0x21]);
-        good &= write_u64(context + 0x28,
-            u64::from_le_bytes(saved[0x28..0x30].try_into().unwrap()));
-        good &= write_u64(context + 0x30,
-            u64::from_le_bytes(saved[0x30..0x38].try_into().unwrap()));
-        let mut actual = [0u8; 0x38];
-        good &= read_raw(context, &mut actual)
-            && actual[..0x21] == saved[..0x21]
-            && actual[0x28..0x38] == saved[0x28..0x38];
-        if good { Ok(()) } else { Err("engine TLS identity context could not be restored".into()) }
+    fn apply(&mut self, identity: u32, target_mask: u64, prior_identity: u32,
+        prior_mask: u64, context: usize, previous_tls: &[u8; 0x38]) -> Result<(), String> {
+        let lua_state = self.lua_state;
+        let extra = self.extra;
+        let image_base = self.image_base;
+        let result = (|| -> Result<(), String> {
+            if !write_u32(extra + EXTRA_IDENTITY, identity)
+                || !write_u64(extra + EXTRA_CAPABILITIES, target_mask)
+                || read_u32(extra + EXTRA_IDENTITY) != Some(identity)
+                || read_u64(extra + EXTRA_CAPABILITIES) != Some(target_mask) {
+                return Err("guest identity fields could not be updated".into());
+            }
+            let mut engine_save = [0u8; 0x38];
+            let called = crate::exec::with_guest_fs(|| {
+                guard::guarded(|| unsafe {
+                    let set: unsafe extern "sysv64" fn(*mut u8, usize) =
+                        core::mem::transmute(image_base + TLS_CONTEXT_FROM_L_RVA);
+                    set(engine_save.as_mut_ptr(), lua_state);
+                    true
+                }, |_| false)
+            });
+            if !called { return Err("engine TLS identity setter faulted".into()); }
+            let resulting_tls_mask = read_u64(context + 0x28);
+            let tls_mask_matches = resulting_tls_mask == Some(target_mask)
+                || ((identity == 0 || identity == 2)
+                    && resulting_tls_mask == Some(TLS_CONTEXT_DEFAULT_MASK));
+            if usize::from_le_bytes(engine_save[..8].try_into().unwrap()) != context
+                || engine_save[8..0x18] != previous_tls[..0x10]
+                || engine_save[0x18..0x20] != previous_tls[0x10..0x18]
+                || engine_save[0x20..0x28] != previous_tls[0x28..0x30]
+                || engine_save[0x28..0x30] != previous_tls[0x18..0x20]
+                || engine_save[0x30] != previous_tls[0x20]
+                || !tls_mask_matches
+                || read_u64(context + 0x30) != Some(0) {
+                return Err("engine TLS identity readback did not match".into());
+            }
+            Ok(())
+        })();
+        if let Err(reason) = result {
+            let tls_rollback = restore_tls_checked(context, previous_tls);
+            let fields_rollback = write_u32(extra + EXTRA_IDENTITY, prior_identity)
+                && write_u64(extra + EXTRA_CAPABILITIES, prior_mask)
+                && read_u32(extra + EXTRA_IDENTITY) == Some(prior_identity)
+                && read_u64(extra + EXTRA_CAPABILITIES) == Some(prior_mask);
+            if tls_rollback.is_err() || !fields_rollback {
+                return Err(format!("{reason}; identity rollback failed"));
+            }
+            return Err(reason);
+        }
+        Ok(())
     }
 
     pub(crate) fn set(&mut self, lua_state: usize, identity: u32) -> Result<(), String> {
@@ -941,57 +999,12 @@ impl IdentitySetScope {
         if self.original_tls.is_none() {
             self.original_tls = Some((context, previous_tls));
         }
-        let result = (|| -> Result<(), String> {
-            if !write_u32(self.extra + EXTRA_IDENTITY, identity)
-                || !write_u64(self.extra + EXTRA_CAPABILITIES, target_mask)
-                || read_u32(self.extra + EXTRA_IDENTITY) != Some(identity)
-                || read_u64(self.extra + EXTRA_CAPABILITIES) != Some(target_mask) {
-                return Err("guest identity fields could not be updated".into());
-            }
-            let mut engine_save = [0u8; 0x38];
-            let image = self.image_base;
-            let called = crate::exec::with_guest_fs(|| {
-                guard::guarded(|| unsafe {
-                    let set: unsafe extern "sysv64" fn(*mut u8, usize) =
-                        core::mem::transmute(image + TLS_CONTEXT_FROM_L_RVA);
-                    set(engine_save.as_mut_ptr(), lua_state);
-                    true
-                }, |_| false)
-            });
-            if !called { return Err("engine TLS identity setter faulted".into()); }
-            let resulting_tls_mask = read_u64(context + 0x28);
-            let tls_mask_matches = resulting_tls_mask == Some(target_mask)
-                || ((identity == 0 || identity == 2)
-                    && resulting_tls_mask == Some(TLS_CONTEXT_DEFAULT_MASK));
-            if usize::from_le_bytes(engine_save[..8].try_into().unwrap()) != context
-                || engine_save[8..0x18] != previous_tls[..0x10]
-                || engine_save[0x18..0x20] != previous_tls[0x10..0x18]
-                || engine_save[0x20..0x28] != previous_tls[0x28..0x30]
-                || engine_save[0x28..0x30] != previous_tls[0x18..0x20]
-                || engine_save[0x30] != previous_tls[0x20]
-                || !tls_mask_matches
-                || read_u64(context + 0x30) != Some(0) {
-                return Err("engine TLS identity readback did not match".into());
-            }
-            Ok(())
-        })();
-        if let Err(reason) = result {
-            let tls_rollback = Self::restore_tls(context, &previous_tls);
-            let fields_rollback = write_u32(self.extra + EXTRA_IDENTITY, prior_identity)
-                && write_u64(self.extra + EXTRA_CAPABILITIES, prior_mask)
-                && read_u32(self.extra + EXTRA_IDENTITY) == Some(prior_identity)
-                && read_u64(self.extra + EXTRA_CAPABILITIES) == Some(prior_mask);
-            if tls_rollback.is_err() || !fields_rollback {
-                return Err(format!("{reason}; identity rollback failed"));
-            }
-            return Err(reason);
-        }
-        Ok(())
+        self.apply(identity, target_mask, prior_identity, prior_mask, context, &previous_tls)
     }
 
     pub(crate) fn restore(&mut self) -> Result<(), String> {
         let Some((context, saved)) = &self.original_tls else { return Ok(()); };
-        Self::restore_tls(*context, saved)?;
+        restore_tls_checked(*context, saved)?;
         self.original_tls = None;
         Ok(())
     }
@@ -1015,7 +1028,7 @@ pub(crate) fn set_current_identity(lua_state: usize, image_base: usize, identity
     };
     let extra = read_ptr(lua_state + LS_EXTRA_SPACE).filter(|&p| plausible_ptr(p))
         .ok_or("guest extra space is unreadable")?;
-    let scope = IdentitySetScope {
+    let mut scope = IdentitySetScope {
         lua_state, extra, image_base, generation: 0, original_tls: None,
     };
     scope.verify_build()?;
@@ -1025,52 +1038,7 @@ pub(crate) fn set_current_identity(lua_state: usize, image_base: usize, identity
         return Err("active guest identity context is inconsistent".into());
     }
     let (context, previous_tls) = scope.current_tls()?;
-    let _observed = u64::from_le_bytes(previous_tls[0x28..0x30].try_into().unwrap());
-    let result = (|| -> Result<(), String> {
-        if !write_u32(extra + EXTRA_IDENTITY, identity)
-            || !write_u64(extra + EXTRA_CAPABILITIES, target_mask)
-            || read_u32(extra + EXTRA_IDENTITY) != Some(identity)
-            || read_u64(extra + EXTRA_CAPABILITIES) != Some(target_mask) {
-            return Err("guest identity fields could not be updated".into());
-        }
-        let mut engine_save = [0u8; 0x38];
-        let called = crate::exec::with_guest_fs(|| {
-            guard::guarded(|| unsafe {
-                let set: unsafe extern "sysv64" fn(*mut u8, usize) =
-                    core::mem::transmute(image_base + TLS_CONTEXT_FROM_L_RVA);
-                set(engine_save.as_mut_ptr(), lua_state);
-                true
-            }, |_| false)
-        });
-        if !called { return Err("engine TLS identity setter faulted".into()); }
-        let resulting_tls_mask = read_u64(context + 0x28);
-        let tls_mask_matches = resulting_tls_mask == Some(target_mask)
-            || ((identity == 0 || identity == 2)
-                && resulting_tls_mask == Some(TLS_CONTEXT_DEFAULT_MASK));
-        if usize::from_le_bytes(engine_save[..8].try_into().unwrap()) != context
-            || engine_save[8..0x18] != previous_tls[..0x10]
-            || engine_save[0x18..0x20] != previous_tls[0x10..0x18]
-            || engine_save[0x20..0x28] != previous_tls[0x28..0x30]
-            || engine_save[0x28..0x30] != previous_tls[0x18..0x20]
-            || engine_save[0x30] != previous_tls[0x20]
-            || !tls_mask_matches
-            || read_u64(context + 0x30) != Some(0) {
-            return Err("engine TLS identity readback did not match".into());
-        }
-        Ok(())
-    })();
-    if let Err(reason) = result {
-        let tls_rollback = IdentitySetScope::restore_tls(context, &previous_tls);
-        let fields_rollback = write_u32(extra + EXTRA_IDENTITY, prior_identity)
-            && write_u64(extra + EXTRA_CAPABILITIES, prior_mask)
-            && read_u32(extra + EXTRA_IDENTITY) == Some(prior_identity)
-            && read_u64(extra + EXTRA_CAPABILITIES) == Some(prior_mask);
-        if tls_rollback.is_err() || !fields_rollback {
-            return Err(format!("{reason}; identity rollback failed"));
-        }
-        return Err(reason);
-    }
-    Ok(())
+    scope.apply(identity, target_mask, prior_identity, prior_mask, context, &previous_tls)
 }
 
             
