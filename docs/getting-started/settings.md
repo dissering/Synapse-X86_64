@@ -23,8 +23,6 @@ Changes take effect immediately in the running app and are written when the app 
 
 **Reset Settings** deletes `settings.bin`, `settings.bin.bak`, any legacy `settings.txt` and the theme media folder, then restarts Synapse X.
 
-The account key is entered in the Account Key window (`Synapse X.exe --account-key`). It is stored in `settings.bin` and is never sent back to the UI once saved.
-
 ## Updates
 
 On startup Synapse X checks GitHub for a newer release and prompts when one exists.

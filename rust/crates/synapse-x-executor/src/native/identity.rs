@@ -168,3 +168,52 @@ pub fn register() -> Result<(), String> {
                                                                                                                                     
      
  
+
+/// Former `-- @wrapper identity.WRAPPER` block, now owned by this module.
+pub(crate) const WRAPPER_SOURCE: &str = r#"local set_identity_raw = __synapse_setthreadidentity_raw
+function setthreadidentity(identity)
+    assert(type(identity) == "number", "setthreadidentity expects a number")
+    if identity ~= identity or identity == math.huge or identity == -math.huge
+        or identity ~= math.floor(identity) or identity == 1 or identity < 0 or identity > 8 then
+        return false
+    end
+    local ok, reason = set_identity_raw(identity)
+    assert(ok, reason or "setthreadidentity failed")
+    return true
+end"#;
+
+/// Executor name/version and the identify/hwid forwards.
+///
+/// Startup stage `executor_identity`; the shared prelude state is in scope.
+pub(crate) const PRELUDE_IDENTITY_SOURCE: &str = r#"local EXECUTOR_NAME = "Synapse X"
+local EXECUTOR_VERSION = "2.1.3b"
+rawset(genv, "executorVers", EXECUTOR_VERSION)
+rawset(genv, "executorVersion", EXECUTOR_VERSION)
+
+publish("identifyexecutor", function()
+    return EXECUTOR_NAME, EXECUTOR_VERSION
+end)
+
+publish("getexecutorname", function()
+    return EXECUTOR_NAME, EXECUTOR_VERSION
+end)
+
+publish("gethwid", function()
+    return synx.native("gethwid")
+end)
+
+__prelude.executor_version = EXECUTOR_VERSION"#;
+
+/// Thread identity forwards.
+///
+/// Startup stage `thread_identity`; the shared prelude state is in scope.
+pub(crate) const PRELUDE_THREAD_IDENTITY_SOURCE: &str = r#"publish("getthreadidentity", function()
+    return synx.native("getthreadidentity")
+end)
+
+publish("setthreadidentity", function(identity)
+    if type(identity) ~= "number" then
+        error("setthreadidentity expects a number", 2)
+    end
+    return synx.native("setthreadidentity", identity)
+end)"#;

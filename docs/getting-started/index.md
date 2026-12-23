@@ -24,12 +24,11 @@ Synapse X requests administrator elevation on launch (UAC prompt). If the game r
 
 The executor DLL is loaded from `synapse_x_executor.dll` next to `Synapse X.exe`.
 
-Two command-line switches change what starts:
+One command-line switch changes what starts:
 
 | Command | Starts |
 | --- | --- |
 | `Synapse X.exe --mcp` | The stdio MCP server, without windows. See [MCP](../mcp/index.md). |
-| `Synapse X.exe --account-key` | The Account Key window for entering a key (the UI still starts). |
 
 ## Where Synapse X keeps its files
 

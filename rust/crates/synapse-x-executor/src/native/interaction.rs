@@ -388,3 +388,15 @@ pub fn register() -> Result<(), String> {
          
      
  
+
+/// Former `-- @wrapper interaction.WRAPPER` block, now owned by this module.
+pub(crate) const WRAPPER_SOURCE: &str = r#"local touch_raw = __synx_firetouchinterest_raw
+local prompt_raw = __synx_fireproximityprompt_raw
+function firetouchinterest(part, other, toggle)
+    local ok, reason = touch_raw(part, other, toggle)
+    assert(ok, reason or "firetouchinterest failed")
+end
+function fireproximityprompt(prompt)
+    local ok, reason = prompt_raw(prompt)
+    assert(ok, reason or "fireproximityprompt failed")
+end"#;

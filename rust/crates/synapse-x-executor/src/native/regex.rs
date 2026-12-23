@@ -326,3 +326,60 @@ pub fn register() -> Result<(), String> {
                                                                                      
      
  
+
+/// Former `-- @wrapper regex.WRAPPER` block, now owned by this module.
+pub(crate) const WRAPPER_SOURCE: &str = r#"local raw_validate = __synapse_regex_validate_raw
+local raw_match = __synapse_regex_match_raw
+local raw_replace = __synapse_regex_replace_raw
+local raw_escape = __synapse_regex_escape_raw
+
+local Methods = {}
+function Methods:Match(text)
+    assert(type(text) == "string", "Regex:Match expects text")
+    local results = table.pack(raw_match(self.Pattern, text))
+    if results[1] == nil then error(results[2] or "Regex:Match failed", 2) end
+    if results[1] == false then return nil end
+    local captures = {}
+    for index = 2, results.n do captures[index - 1] = results[index] end
+    return {Captures = captures}
+end
+function Methods:Replace(text, replacement)
+    assert(type(text) == "string" and type(replacement) == "string",
+        "Regex:Replace expects text and replacement")
+    local result, reason = raw_replace(self.Pattern, text, replacement)
+    if result == nil then error(reason or "Regex:Replace failed", 2) end
+    return result
+end
+
+Regex = {}
+function Regex.new(pattern)
+    assert(type(pattern) == "string", "Regex.new expects a pattern")
+    local valid, reason = raw_validate(pattern)
+    if not valid then error(reason or "invalid regex pattern", 2) end
+    return setmetatable({Pattern = pattern}, {__index = Methods})
+end
+function Regex.Escape(text)
+    assert(type(text) == "string", "Regex.Escape expects text")
+    local result, reason = raw_escape(text)
+    if result == nil then error(reason or "Regex.Escape failed", 2) end
+    return result
+end"#;
+
+#[cfg(test)]
+mod tests {
+    use super::WRAPPER_SOURCE;
+
+    #[test]
+    fn wrapper_source_keeps_the_regex_surface() {
+        for needle in [
+            "Regex = {}",
+            "function Regex.new(pattern)",
+            "function Methods:Match(text)",
+            "function Methods:Replace(text, replacement)",
+            "function Regex.Escape(text)",
+        ] {
+            assert!(WRAPPER_SOURCE.contains(needle), "regex wrapper lost {needle:?}");
+        }
+        crate::scripts::luau::compile(WRAPPER_SOURCE).expect("regex wrapper source compiles");
+    }
+}

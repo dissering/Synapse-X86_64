@@ -9,6 +9,8 @@ use guest::{layout::{LS_BASE, LS_CALL_INFO, LS_GLOBAL, LS_GLOBALS, LS_NAMECALL, 
     TAG_THREAD, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE}, memory::{plausible_ptr, read_ptr,
     read_raw, read_u8, read_u32, write_ptr, write_raw}, Guest};
 
+use crate::native::support;
+
 const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
 const SET_FIELD_RVA: usize = 0x236_4694;
 const CREATE_TABLE_RVA: usize = 0x236_5184;
@@ -54,6 +56,7 @@ const KIND_CONNECTION_FUNCTION: u64 = 15;
 const KIND_WAITING_CONNECTION: u64 = 16;
 const KIND_CFIRESIGNAL: u64 = 17;
 const KIND_DEFERSIGNAL: u64 = 18;
+const KIND_NAMECALL_GUARD: u64 = 19;
 const METHOD_DISABLE: u64 = 1;
 const METHOD_ENABLE: u64 = 2;
 const METHOD_DISCONNECT: u64 = 3;
@@ -1803,6 +1806,131 @@ fn firesignal_full(lua_state: usize) -> Result<usize, usize> {
     Ok(0)
 }
 
+fn guarded_method(method: Option<&str>) -> bool {
+    matches!(method, Some("Connect" | "Once" | "ConnectParallel"))
+}
+
+fn namecall_guard(lua_state: usize, closure: usize) -> Result<usize, usize> {
+    let Some(state) = upvalue_cell(closure, 1).filter(|cell| support::cell_tag(cell) == TAG_TABLE)
+        else { return Ok(0); };
+    let state = support::cell_address(&state);
+    let Some(original) = support::lookup_string_field(state, "original").map(|(value, tag)| support::cell_from(value, tag)).filter(|cell| support::cell_tag(cell) == TAG_FUNCTION)
+        else { return Ok(0); };
+    let Some(packed) = pack_arguments(lua_state, 1) else { return Ok(0); };
+    if !keep_cell(lua_state, &table_cell(packed)) { return Ok(0); }
+    let method = support::global_function(lua_state, "getnamecallmethod")
+        .map(|function| support::call_lua(lua_state, function, &[]))
+        .transpose()?
+        .filter(|&count| count >= 1)
+        .and_then(|_| support::result_cell(lua_state, 0))
+        .and_then(|cell| support::string_value(&cell));
+    let guard_method = guarded_method(method.as_deref());
+    let executor = match support::global_function(lua_state, "__synx_signal_executor_caller_raw") {
+        Some(function) => match support::call_lua(lua_state, function, &[]) {
+            Ok(count) => count >= 1 && support::truthy(support::result_cell(lua_state, 0)),
+            Err(address) if address == usize::MAX => return Err(address),
+            Err(_) => false,
+        },
+        None => false,
+    };
+    if guard_method && executor {
+        let argument = support::lookup_number_field(packed, 2)
+            .map(|(value, tag)| support::cell_from(value, tag));
+        if let Some(argument) = argument.filter(|cell| support::cell_tag(cell) == TAG_FUNCTION) {
+            if let Some(guard) = support::global_function(lua_state, "__synx_signal_guard_callback_raw") {
+                let count = support::call_lua(lua_state, guard, &[argument])?;
+                if count >= 1 {
+                    if let Some(replacement) = support::result_cell(lua_state, 0) {
+                        support::set_table_value(lua_state, &support::table_cell(packed),
+                            &support::number_cell(2.0), &replacement);
+                    }
+                }
+            }
+        }
+    }
+    let values = unpack_arguments(packed);
+    support::call_lua(lua_state, support::cell_address(&original), &values)
+}
+
+fn install_signal_guard(lua_state: usize) -> Result<(), usize> {
+    let Some(game) = support::global_value(lua_state, "game") else { return Ok(()); };
+    let Some(service_name) = support::push_text(lua_state, "RunService") else { return Ok(()); };
+    let run_service = match support::call_object(lua_state, &game, "GetService", &[service_name]) {
+        Ok(count) if count >= 1 => support::result_cell(lua_state, 0),
+        _ => None,
+    };
+    let Some(run_service) = run_service else { return Ok(()); };
+    let Ok(Some(sample)) = support::index_object(lua_state, &run_service, "Heartbeat")
+        else { return Ok(()); };
+    let (Some(getrawmetatable), Some(pcall)) = (support::global_function(lua_state, "getrawmetatable"),
+        support::global_function(lua_state, "pcall")) else { return Ok(()); };
+    let count = match support::call_lua(lua_state, pcall,
+        &[support::function_cell(getrawmetatable), sample]) {
+        Ok(count) => count,
+        Err(_) => return Ok(()),
+    };
+    if count < 2 || !support::result_boolean(lua_state, 0) { return Ok(()); }
+    let Some(metatable) = support::result_cell(lua_state, 1).filter(|cell| support::cell_tag(cell) == 6)
+        else { return Ok(()); };
+    let metatable = support::cell_address(&metatable);
+    if support::lookup_string_field(metatable, "__namecall")
+        .is_none_or(|(_, tag)| tag & support::TAG_MASK != TAG_FUNCTION) { return Ok(()); }
+    let (Some(hook), Some(_getnamecall)) = (support::global_function(lua_state, "hookmetamethod"),
+        support::global_function(lua_state, "getnamecallmethod")) else { return Ok(()); };
+    let Some(state) = support::create_table(lua_state, 0, 2) else { return Ok(()); };
+    if !keep_cell(lua_state, &table_cell(state)) { return Ok(()); }
+    let Some(replacement) = build_closure(lua_state, c"signal namecall guard", KIND_NAMECALL_GUARD,
+        &[table_cell(state)]) else { return Ok(()); };
+    let Some(method_name) = support::push_text(lua_state, "__namecall") else { return Ok(()); };
+    let count = match support::call_lua(lua_state, pcall,
+        &[support::function_cell(hook), sample, method_name, support::function_cell(replacement)]) {
+        Ok(count) => count,
+        Err(_) => return Ok(()),
+    };
+    let hooked = count >= 1 && support::result_boolean(lua_state, 0);
+    let previous = if count >= 2 { support::result_cell(lua_state, 1) } else { None };
+    if hooked && previous.as_ref().is_some_and(|cell| support::cell_tag(cell) == TAG_FUNCTION) {
+        let previous = previous.unwrap();
+        let _ = support::set_field_value(lua_state, state,
+            "original", &previous);
+        return Ok(());
+    }
+    let Some(environment) = support::global_function(lua_state, "getgenv")
+        .map(|function| support::call_lua(lua_state, function, &[]))
+        .transpose()?
+        .filter(|&count| count >= 1)
+        .and_then(|_| support::result_cell(lua_state, 0))
+        .filter(|cell| support::cell_tag(cell) == 6) else { return Ok(()); };
+    let report = support::lookup_string_field(support::cell_address(&environment), "__synx_report_error_raw")
+        .filter(|(_, tag)| tag & support::TAG_MASK == TAG_FUNCTION)
+        .map(|(value, _)| value);
+    if let Some(report) = report {
+        let previous_cell = previous.unwrap_or_else(nil_cell);
+        let text = match support::global_function(lua_state, "tostring") {
+            Some(tostring) => match support::call_lua(lua_state, tostring, &[previous_cell]) {
+                Ok(count) if count >= 1 => support::result_cell(lua_state, 0)
+                    .and_then(|cell| support::string_value(&cell)).unwrap_or_default(),
+                _ => String::new(),
+            },
+            None => String::new(),
+        };
+        let message = format!("signal callback guard unavailable: {text}");
+        if let (Some(kind), Some(source), Some(message_cell), Some(empty)) =
+            (support::push_text(lua_state, "internal"), support::push_text(lua_state, "Synapse X Executor"),
+                support::push_text(lua_state, &message), support::push_text(lua_state, "")) {
+            let _ = support::call_lua(lua_state, pcall,
+                &[support::function_cell(report), kind, source, message_cell, empty]);
+        }
+    }
+    Ok(())
+}
+
+unsafe extern "sysv64" fn install_signal_guard_native(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let _ = install_signal_guard(lua_state);
+    0
+}
+
 fn typeof_is(lua_state: usize, value: &[u8; TVALUE_STRIDE], expected: &str)
     -> Result<bool, usize> {
     let Some(type_of) = global_function(lua_state, "typeof") else { return Ok(false); };
@@ -2018,6 +2146,7 @@ unsafe extern "sysv64" fn signal_forward_inner(lua_state: usize) -> usize {
             "cfiresignal expects an RBXScriptSignal"),
         KIND_DEFERSIGNAL => fire_connections_api(lua_state, false, true,
             "defersignal expects an RBXScriptSignal"),
+        KIND_NAMECALL_GUARD => namecall_guard(lua_state, closure),
         _ => Ok(0),
     };
     match outcome {
@@ -2061,6 +2190,9 @@ pub fn register() -> Result<(), String> {
         push(snapshot.lua_state, owner_actor_raw,
             c"__synx_signal_owner_actor_raw".as_ptr(), 0, 0);
         set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__synx_signal_owner_actor_raw".as_ptr());
+        push(snapshot.lua_state, install_signal_guard_native,
+            c"__synx_signal_guard_install_raw".as_ptr(), 0, 0);
+        set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__synx_signal_guard_install_raw".as_ptr());
     });
     let lua_state = snapshot.lua_state;
     let image = snapshot.image_base;
@@ -2168,9 +2300,60 @@ pub fn register() -> Result<(), String> {
      
  
 
+/// Signal, touch and prompt forwards.
+///
+/// Startup stage `signal_api`; the shared prelude state is in scope.
+pub(crate) const PRELUDE_API_SOURCE: &str = r#"publish("getconnections", function(signal)
+    return synx.native("getconnections", signal)
+end)
+
+publish("firesignal", function(signal, ...)
+    if synx.has("firesignal") then
+        return synx.native("firesignal", signal, ...)
+    end
+
+
+    local connections = getconnections(signal)
+    local arguments = table.pack(...)
+    for _, connection in ipairs(connections) do
+        if type(connection) == "table" and connection.Enabled == true
+            and connection.ForeignState == false and type(connection.Function) == "function" then
+            task.spawn(connection.Function, table.unpack(arguments, 1, arguments.n))
+        end
+    end
+end)
+
+publish("replicatesignal", function(signal, ...)
+    return synx.native("replicatesignal", signal, ...)
+end)
+
+publish("firetouchinterest", function(part, target, toggle)
+    assert(type(toggle) == "boolean" or toggle == 0 or toggle == 1,
+        "firetouchinterest toggle must be a boolean, 0, or 1")
+
+    return synx.native("firetouchinterest", part, target, toggle)
+end)
+
+publish("fireproximityprompt", function(prompt)
+    if typeof(prompt) ~= "Instance" or not prompt:IsA("ProximityPrompt") then
+        error("fireproximityprompt expects a ProximityPrompt", 2)
+    end
+    return synx.native("fireproximityprompt", prompt)
+end)"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn namecall_guard_only_wraps_connect_methods() {
+        assert!(guarded_method(Some("Connect")));
+        assert!(guarded_method(Some("Once")));
+        assert!(guarded_method(Some("ConnectParallel")));
+        assert!(!guarded_method(Some("Fire")));
+        assert!(!guarded_method(Some("")));
+        assert!(!guarded_method(None));
+    }
 
     #[test]
     fn kind_decoding_rejects_non_numeric_upvalues() {
@@ -2264,5 +2447,23 @@ mod tests {
         assert!(!number_nonzero(Some(&cell_f64(0.0))));
         assert!(!number_nonzero(Some(&nil_cell())));
         assert!(!number_nonzero(None));
+    }
+}
+/// Former `-- @wrapper signal.WRAPPER` block, now owned by this module.
+pub(crate) const WRAPPER_SOURCE: &str = r#"-- getconnections, firesignal and the callback guard live in native::signal.
+__synx_signal_guard_install_raw()"#;
+
+#[cfg(test)]
+mod wrapper_tests {
+    use super::WRAPPER_SOURCE;
+
+    #[test]
+    fn wrapper_installs_the_native_namecall_guard() {
+        let statements: Vec<&str> = WRAPPER_SOURCE.lines().map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("--")).collect();
+        assert_eq!(statements, ["__synx_signal_guard_install_raw()"]);
+        assert!(!WRAPPER_SOURCE.contains("hookmetamethod"),
+            "the guard lives in native::signal, not in the staged source");
+        crate::scripts::luau::compile(WRAPPER_SOURCE).expect("signal wrapper source compiles");
     }
 }

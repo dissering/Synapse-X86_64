@@ -239,3 +239,227 @@ pub fn register() -> Result<(), String> {
     });
     Ok(())
 }
+
+/// The HttpGet/HttpPost and privileged-method guard.
+/// Runs in environment stage 12.
+pub(crate) const HTTPGET_GUARD_SOURCE: &str = r#"do
+
+local data_model, send_request = game, request
+local function http_get(self, url, no_cache)
+    assert(self == data_model, "HttpGet expects the DataModel as its first argument")
+    assert(type(url) == "string", "HttpGet expects a URL string")
+    assert(no_cache == nil or type(no_cache) == "boolean", "HttpGet NoCache flag must be a boolean")
+    -- Loaders (Luarmor among them) embed a per-request timestamp/token in the
+    -- response and reject a saved or replayed copy as outdated. Always fetch a
+    -- fresh body; the engine performs its own safe caching where appropriate.
+    local response = send_request({ Url = url, Method = "GET" })
+    assert(response.Success, "HttpGet failed: HTTP " .. tostring(response.StatusCode))
+    return response.Body
+end
+local function http_post(self, url, data, content_type)
+    assert(self == data_model, "HttpPost expects the DataModel as its first argument")
+    assert(type(url) == "string", "HttpPost expects a URL string")
+    assert(type(data) == "string", "HttpPost expects a body string")
+    assert(content_type == nil or type(content_type) == "string",
+        "HttpPost content type must be a string")
+    local response = send_request({Url = url, Method = "POST", Body = data,
+        Headers = {["Content-Type"] = content_type or "application/json"}})
+    assert(response.Success, "HttpPost failed: HTTP " .. tostring(response.StatusCode))
+    return response.Body
+end
+local function is_http_get(method)
+    return method == "HttpGet" or method == "HttpGetAsync"
+end
+local function is_http_post(method)
+    return method == "HttpPost" or method == "HttpPostAsync"
+end
+
+local denied_by_class = {
+    MarketplaceService = {
+        "PerformPurchase", "PerformPurchaseV2", "PerformBulkPurchase",
+        "PerformSubscriptionPurchase", "PerformSubscriptionPurchaseV2",
+        "PerformCancelSubscription", "PrepareCollectiblesPurchase",
+        "PromptPurchase", "PromptProductPurchase", "PromptGamePassPurchase",
+        "PromptBundlePurchase", "PromptBulkPurchase", "PromptPremiumPurchase",
+        "PromptSubscriptionPurchase", "PromptCancelSubscription",
+        "PromptRobloxSubscriptionPurchase", "PromptVIPServerPurchase",
+        "PromptCollectiblesPurchase", "PromptNativePurchase",
+        "PromptNativePurchaseWithContext", "PromptNativePurchaseWithLocalPlayer",
+        "PromptNativePurchaseWithLocalPlayerWithPaymentSessionId",
+        "PromptNativePurchaseWithPaymentSessionId", "PromptRobloxPurchase",
+        "PromptThirdPartyPurchase", "GetRobuxBalance",
+        "GetUserSubscriptionPaymentHistoryAsync",
+        "GetUserSubscriptionDetailsInternalAsync",
+    },
+    HttpRbxApiService = {
+        "GetAsyncFullUrl", "GetAsync", "PostAsync", "PostAsyncFullUrl",
+        "RequestAsync",
+    },
+    HttpService = { "RequestInternal", "requestInternal" },
+    OpenCloudService = { "HttpRequestAsync", "InvokeAsync", "GetApiV1" },
+    ContentProvider = { "SetBaseUrl" },
+    AccountService = {
+        "GetCredentialsHeaders", "GetDeviceAccessToken",
+        "GetDeviceIntegrityToken", "GetDeviceIntegrityTokenYield",
+    },
+    CaptureService = {
+        "RetrieveCaptures", "GetCaptureUploadDataAsync", "CreatePostAsync",
+        "DeleteCapture", "DeleteCapturesAsync",
+    },
+    LinkingService = { "OpenUrl" },
+    MessageBusService = {
+        "Call", "Publish", "MakeRequest", "PublishProtocolMethodRequest",
+        "PublishProtocolMethodResponse", "Subscribe", "GetLast",
+    },
+    BrowserService = { "OpenBrowserWindow", "ExecuteJavaScript", "OpenNativeOverlay" },
+    GuiService = { "OpenBrowserWindow", "OpenNativeOverlay" },
+    ScriptContext = { "AddCoreScriptLocal" },
+    AvatarEditorService = {
+        "NoPromptApplyProfileConfiguration", "NoPromptCreateOutfit",
+        "NoPromptDeleteOutfit", "NoPromptRenameOutfit", "NoPromptSaveAvatar",
+        "NoPromptSaveAvatarThumbnailCustomization", "NoPromptSetFavorite",
+        "NoPromptUpdateOutfit", "PerformCreateOutfitWithDescription",
+        "PerformRenameOutfit", "PerformSaveAvatarWithDescription",
+        "PerformUpdateOutfit", "SetAllowInventoryReadAccess",
+        "PerformDeleteOutfit", "PerformSetFavorite",
+    },
+    Players = { "ReportAbuse", "ReportAbuseV3" },
+}
+local denied_by_method = {}
+for class, methods in denied_by_class do
+    for _, method in methods do
+        local owners = denied_by_method[method]
+        if owners == nil then owners = {}; denied_by_method[method] = owners end
+        owners[class] = true
+    end
+end
+
+local renderstep_bindings = {}
+function getrendersteppedlist()
+    local result = {}
+    for _, entry in pairs(renderstep_bindings) do
+        local bound_thread = entry.Thread
+        if type(bound_thread) ~= "thread" then
+            bound_thread = coroutine.create(entry.Guarded or entry.Function)
+        end
+        result[#result + 1] = {Name = entry.Name, Priority = entry.Priority,
+            Function = entry.Function, Thread = bound_thread}
+    end
+    table.sort(result, function(a, b)
+        if a.Priority == b.Priority then return a.Name < b.Name end
+        return a.Priority < b.Priority
+    end)
+    return result
+end
+
+local instance_ok, instance_mt = pcall(getrawmetatable, data_model)
+assert(instance_ok and type(instance_mt) == "table", "Instance metatable is unavailable")
+local originals = rawget(getgenv(), "__synx_instance_metamethods")
+if type(originals) ~= "table" then
+    originals = {
+        index = rawget(instance_mt, "__index"),
+        namecall = rawget(instance_mt, "__namecall"),
+        newindex = rawget(instance_mt, "__newindex"),
+    }
+    rawset(getgenv(), "__synx_instance_metamethods", originals)
+end
+local original_index = originals.index
+if type(original_index) ~= "function" then original_index = rawget(instance_mt, "__index") end
+local original_namecall = originals.namecall
+if type(original_namecall) ~= "function" then original_namecall = rawget(instance_mt, "__namecall") end
+assert(type(original_index) == "function" and type(original_namecall) == "function",
+    "Instance metamethods are unavailable")
+
+local function denied(self, method)
+    local owners = denied_by_method[method]
+    if owners == nil or not checkcaller() or typeof(self) ~= "Instance" then return false end
+    return owners[original_index(self, "ClassName")] == true
+end
+local function blocked(self, method)
+    error("blocked privileged service method: " .. original_index(self, "ClassName") .. "." .. method, 2)
+end
+
+local function index_guard(self, key)
+    if self == data_model and is_http_get(key) then return http_get end
+    if self == data_model and is_http_post(key) then return http_post end
+    if denied(self, key) then blocked(self, key) end
+    return original_index(self, key)
+end
+
+local function namecall_guard(self, ...)
+    local method = getnamecallmethod()
+    if self == data_model and is_http_get(method) then
+        return http_get(self, ...)
+    end
+    if self == data_model and is_http_post(method) then
+        return http_post(self, ...)
+    end
+    if typeof(self) ~= "Instance" then return original_namecall(self, ...) end
+    if denied_by_method[method] ~= nil then
+        if denied(self, method) then blocked(self, method) end
+        return original_namecall(self, ...)
+    end
+    if method == "BindToRenderStep" or method == "UnbindFromRenderStep" then
+        if denied(self, method) then blocked(self, method) end
+        if original_index(self, "ClassName") == "RunService" then
+            local arguments = table.pack(...)
+            local name = arguments[1]
+            local callback = nil
+            if method == "BindToRenderStep" and type(arguments[2]) == "number"
+                and type(arguments[3]) == "function" then
+                callback = arguments[3]
+                arguments[3] = function(...)
+                    return xpcall(callback, __synx_report_callback_error, ...)
+                end
+            end
+            local returns = table.pack(original_namecall(self, table.unpack(arguments, 1, arguments.n)))
+            if type(name) == "string" then
+                if callback ~= nil then
+                    local bound_thread = coroutine.running()
+                    if type(bound_thread) ~= "thread" then
+                        bound_thread = coroutine.create(arguments[3])
+                    end
+                    renderstep_bindings[name] = {Name = name, Priority = arguments[2],
+                        Function = callback, Guarded = arguments[3], Thread = bound_thread}
+                elseif method == "UnbindFromRenderStep" then
+                    renderstep_bindings[name] = nil
+                end
+            end
+            return table.unpack(returns, 1, returns.n)
+        end
+    end
+    return original_namecall(self, ...)
+end
+
+local guard_factory = rawget(getgenv(), "__synx_metamethod_guard_raw")
+assert(type(guard_factory) == "function", "metamethod guard backend is unavailable")
+local function guard_specials(extra)
+    local seen, names = {}, {}
+    local function add(name)
+        if type(name) == "string" and name ~= "" and not seen[name] then
+            seen[name] = true
+            names[#names + 1] = name
+        end
+    end
+    for _, name in ipairs(extra) do add(name) end
+    for name in pairs(denied_by_method) do add(name) end
+    table.sort(names)
+    return table.concat(names, "\0")
+end
+local function install_guard(method_name, original, handler, specials, mode)
+    assert(type(original) == "function", "Instance " .. method_name .. " metamethod is unavailable")
+    local guard = guard_factory(original, handler, specials, mode)
+    assert(type(guard) == "function", "could not create Instance " .. method_name .. " guard")
+    local readonly = isreadonly(instance_mt)
+    if readonly then setreadonly(instance_mt, false) end
+    local ok, reason = pcall(rawset, instance_mt, method_name, guard)
+    if readonly then setreadonly(instance_mt, true) end
+    assert(ok, reason)
+end
+install_guard("__index", original_index, index_guard,
+    guard_specials({"HttpGet", "HttpGetAsync", "HttpPost", "HttpPostAsync"}), 0)
+install_guard("__namecall", original_namecall, namecall_guard,
+    guard_specials({"HttpGet", "HttpGetAsync", "HttpPost", "HttpPostAsync",
+        "BindToRenderStep", "UnbindFromRenderStep"}), 2)
+
+end"#;

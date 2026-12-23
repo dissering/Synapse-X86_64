@@ -20,7 +20,9 @@ const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
 const SET_FIELD_RVA: usize = 0x236_4694;
 const LUA_GLOBALSINDEX: i32 = -10002;
 const MAX_SOURCES: usize = 64;
-const MAX_TOTAL_BYTES: usize = 10 * 1024 * 1024;
+// The queue carries executable source too: keep its aggregate bound at one
+// full script so many queued entries cannot multiply the cap.
+const MAX_TOTAL_BYTES: usize = crate::MAX_SCRIPT_BYTES;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 
@@ -193,3 +195,17 @@ pub fn stop() {
                                                                                                         
      
  
+
+/// Former `-- @wrapper teleport.WRAPPER` block, now owned by this module.
+pub(crate) const WRAPPER_SOURCE: &str = r#"local native_queue_on_teleport = __synx_queue_on_teleport_raw
+local native_clear_queue_on_teleport = __synx_clear_queue_on_teleport_raw
+function queue_on_teleport(source)
+    local ok, reason = native_queue_on_teleport(source)
+    assert(ok, reason or "queue_on_teleport is unavailable")
+end
+queueonteleport, queue_teleport, queueteleport = queue_on_teleport, queue_on_teleport, queue_on_teleport
+function clearqueueonteleport()
+    local ok, reason = native_clear_queue_on_teleport()
+    assert(ok, reason or "clearqueueonteleport is unavailable")
+end
+clear_teleport_queue, clearteleportqueue = clearqueueonteleport, clearqueueonteleport"#;

@@ -1,20 +1,22 @@
-// The legacy `bit` library used to be a pure-Lua reimplementation inside the
-// extensions wrapper. Every operation is 32-bit unsigned integer math, so it
-// lives here; the wrapper only builds the public table out of these callbacks.
+// The `bit` table: sixteen independent field closures assembled natively.
+//
+// Each field owns its argument contract. The arithmetic and logic fields are
+// variadic and coerce every argument the way Lua arithmetic does; the
+// conversion, rotate and shift fields are strict and raise "number expected"
+// for a missing or non-numeric required argument.
 
 use std::arch::asm;
-use std::ffi::c_char;
 
 use guest::layout::{LS_BASE, LS_TOP, TAG_NUMBER, TAG_STRING, TSTRING_DATA, TSTRING_LEN,
     TVALUE_STRIDE};
 use guest::memory::{plausible_ptr, read_ptr, read_raw, read_u32, write_ptr, write_raw};
 
-const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
-const SET_FIELD_RVA: usize = 0x236_4694;
-const LUA_GLOBALSINDEX: i32 = -10002;
+use crate::native::support;
+
 const MOD: f64 = 4_294_967_296.0;
 const MOD_BITS: u64 = 1 << 32;
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
+const NUMBER_EXPECTED: &str = "number expected";
 
 struct FsRestore(usize);
 impl FsRestore {
@@ -112,184 +114,285 @@ fn push_number(lua_state: usize, value: f64) -> i32 {
     if write_raw(top, &cell) && write_ptr(lua_state + LS_TOP, top + TVALUE_STRIDE) { 1 } else { 0 }
 }
 
-fn first_value(lua_state: usize) -> Option<f64> {
-    let value = number_argument(lua_state, 1)?;
-    Some(value)
+/// One entry of the public `bit` table. The variant decides the argument
+/// contract: variadic fields skip non-numbers, strict fields refuse them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Field {
+    Badd, Bsub, Bmul, Bdiv, Band, Bor, Bxor,
+    Bnot, Bswap, Ror, Rol, Lshift, Rshift, Arshift, Tohex, Tobit,
 }
 
-fn variadic(lua_state: usize, operation: fn(u32, u32) -> u32) -> i32 {
-    let count = argument_count(lua_state);
-    if count == 0 { return push_number(lua_state, 0.0); }
-    let mut result: Option<u32> = None;
-    for index in 1..=count {
-        if let Some(number) = number_argument(lua_state, index) {
-            let current = tobit(number);
-            result = Some(match result {
-                None => current,
-                Some(previous) => operation(previous, current),
-            });
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum FieldValue {
+    Number(u32),
+    Text(String),
+}
+
+impl Field {
+    const ALL: [Self; 16] = [
+        Self::Badd, Self::Bsub, Self::Bmul, Self::Bdiv,
+        Self::Band, Self::Bor, Self::Bxor,
+        Self::Bnot, Self::Bswap, Self::Ror, Self::Rol,
+        Self::Lshift, Self::Rshift, Self::Arshift,
+        Self::Tohex, Self::Tobit,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Badd => "badd", Self::Bsub => "bsub", Self::Bmul => "bmul",
+            Self::Bdiv => "bdiv", Self::Band => "band", Self::Bor => "bor",
+            Self::Bxor => "bxor", Self::Bnot => "bnot", Self::Bswap => "bswap",
+            Self::Ror => "ror", Self::Rol => "rol", Self::Lshift => "lshift",
+            Self::Rshift => "rshift", Self::Arshift => "arshift",
+            Self::Tohex => "tohex", Self::Tobit => "tobit",
         }
     }
-    push_number(lua_state, f64::from(result.unwrap_or(0)))
-}
 
-fn push_error(lua_state: usize, message: &str) -> i32 {
-    let Some(top) = read_ptr(lua_state + LS_TOP).filter(|&p| plausible_ptr(p)) else { return 0; };
-    if !write_raw(top, &[0u8; TVALUE_STRIDE]) || !write_ptr(lua_state + LS_TOP, top + TVALUE_STRIDE) {
-        return 0;
+    fn callback(self) -> unsafe extern "sysv64" fn(usize) -> i32 {
+        match self {
+            Self::Badd => bit_badd, Self::Bsub => bit_bsub, Self::Bmul => bit_bmul,
+            Self::Bdiv => bit_bdiv, Self::Band => bit_band, Self::Bor => bit_bor,
+            Self::Bxor => bit_bxor, Self::Bnot => bit_bnot, Self::Bswap => bit_bswap,
+            Self::Ror => bit_ror, Self::Rol => bit_rol, Self::Lshift => bit_lshift,
+            Self::Rshift => bit_rshift, Self::Arshift => bit_arshift,
+            Self::Tohex => bit_tohex, Self::Tobit => bit_tobit,
+        }
     }
-    if crate::native::fs::push_bytes(lua_state, message.as_bytes()) == 1 { 2 } else { 1 }
-}
 
-fn unary(lua_state: usize, operation: fn(f64) -> f64) -> i32 {
-    match first_value(lua_state) {
-        Some(value) => push_number(lua_state, operation(value)),
-        None => push_error(lua_state, "number expected"),
+    #[cfg(test)]
+    fn strict(self) -> bool {
+        !matches!(self, Self::Badd | Self::Bsub | Self::Bmul | Self::Bdiv
+            | Self::Band | Self::Bor | Self::Bxor)
     }
-}
 
-unsafe extern "sysv64" fn badd(lua_state: usize) -> i32 {
-    let _fs = FsRestore::new();
-    variadic(lua_state, |a, b| a.wrapping_add(b))
-}
-
-unsafe extern "sysv64" fn bsub(lua_state: usize) -> i32 {
-    let _fs = FsRestore::new();
-    variadic(lua_state, |a, b| a.wrapping_sub(b))
-}
-
-unsafe extern "sysv64" fn bmul(lua_state: usize) -> i32 {
-    let _fs = FsRestore::new();
-    variadic(lua_state, multiply)
-}
-
-unsafe extern "sysv64" fn bdiv(lua_state: usize) -> i32 {
-    let _fs = FsRestore::new();
-    variadic(lua_state, |a, b| a.checked_div(b).unwrap_or(0))
-}
-
-unsafe extern "sysv64" fn band(lua_state: usize) -> i32 {
-    let _fs = FsRestore::new();
-    variadic(lua_state, |a, b| a & b)
-}
-
-unsafe extern "sysv64" fn bor(lua_state: usize) -> i32 {
-    let _fs = FsRestore::new();
-    variadic(lua_state, |a, b| a | b)
-}
-
-unsafe extern "sysv64" fn bxor(lua_state: usize) -> i32 {
-    let _fs = FsRestore::new();
-    variadic(lua_state, |a, b| a ^ b)
-}
-
-unsafe extern "sysv64" fn bnot(lua_state: usize) -> i32 {
-    let _fs = FsRestore::new();
-    unary(lua_state, |value| f64::from(!tobit(value)))
-}
-
-unsafe extern "sysv64" fn bswap(lua_state: usize) -> i32 {
-    let _fs = FsRestore::new();
-    unary(lua_state, |value| f64::from(tobit(value).swap_bytes()))
-}
-
-unsafe extern "sysv64" fn ror(lua_state: usize) -> i32 {
-    let _fs = FsRestore::new();
-    let (Some(value), Some(count)) = (number_argument(lua_state, 1), number_argument(lua_state, 2))
-        else { return push_error(lua_state, "number expected"); };
-    push_number(lua_state, f64::from(tobit(value).rotate_right(shift_count(count))))
-}
-
-unsafe extern "sysv64" fn rol(lua_state: usize) -> i32 {
-    let _fs = FsRestore::new();
-    let (Some(value), Some(count)) = (number_argument(lua_state, 1), number_argument(lua_state, 2))
-        else { return push_error(lua_state, "number expected"); };
-    push_number(lua_state, f64::from(tobit(value).rotate_left(shift_count(count))))
-}
-
-unsafe extern "sysv64" fn lshift(lua_state: usize) -> i32 {
-    let _fs = FsRestore::new();
-    let (Some(value), Some(count)) = (number_argument(lua_state, 1), number_argument(lua_state, 2))
-        else { return push_error(lua_state, "number expected"); };
-    push_number(lua_state, f64::from(tobit(value).wrapping_shl(shift_count(count))))
-}
-
-unsafe extern "sysv64" fn rshift(lua_state: usize) -> i32 {
-    let _fs = FsRestore::new();
-    let (Some(value), Some(count)) = (number_argument(lua_state, 1), number_argument(lua_state, 2))
-        else { return push_error(lua_state, "number expected"); };
-    push_number(lua_state, f64::from(tobit(value).wrapping_shr(shift_count(count))))
-}
-
-unsafe extern "sysv64" fn arshift(lua_state: usize) -> i32 {
-    let _fs = FsRestore::new();
-    let (Some(value), Some(count)) = (number_argument(lua_state, 1), number_argument(lua_state, 2))
-        else { return push_error(lua_state, "number expected"); };
-    let current = tobit(value);
-    let count = shift_count(count);
-    if count == 0 { return push_number(lua_state, f64::from(current)); }
-    push_number(lua_state, f64::from(((current as i32) >> count) as u32))
-}
-
-unsafe extern "sysv64" fn tohex(lua_state: usize) -> i32 {
-    let _fs = FsRestore::new();
-    match first_value(lua_state) {
-        Some(value) => crate::native::fs::push_bytes(lua_state, format!("{:08x}", tobit(value)).as_bytes()),
-        None => push_error(lua_state, "number expected"),
+    /// Required argument count for strict fields; variadic fields have none.
+    #[cfg(test)]
+    fn required_arguments(self) -> Option<usize> {
+        if !self.strict() { return None; }
+        Some(match self {
+            Self::Ror | Self::Rol | Self::Lshift | Self::Rshift | Self::Arshift => 2,
+            _ => 1,
+        })
     }
 }
 
-unsafe extern "sysv64" fn tobit_callback(lua_state: usize) -> i32 {
-    let _fs = FsRestore::new();
-    match first_value(lua_state) {
-        Some(value) => push_number(lua_state, f64::from(tobit(value))),
-        None => push_error(lua_state, "number expected"),
+fn required(arguments: &[Option<f64>], index: usize) -> Result<f64, &'static str> {
+    arguments.get(index).copied().flatten().ok_or(NUMBER_EXPECTED)
+}
+
+fn variadic(arguments: &[Option<f64>], operation: fn(u32, u32) -> u32) -> u32 {
+    let mut result: Option<u32> = None;
+    for argument in arguments.iter().flatten() {
+        let current = tobit(*argument);
+        result = Some(match result {
+            None => current,
+            Some(previous) => operation(previous, current),
+        });
+    }
+    result.unwrap_or(0)
+}
+
+/// Pure core of every field, shared by the closures and the unit tests.
+fn evaluate(field: Field, arguments: &[Option<f64>]) -> Result<FieldValue, &'static str> {
+    match field {
+        Field::Badd => Ok(FieldValue::Number(variadic(arguments, |a, b| a.wrapping_add(b)))),
+        Field::Bsub => Ok(FieldValue::Number(variadic(arguments, |a, b| a.wrapping_sub(b)))),
+        Field::Bmul => Ok(FieldValue::Number(variadic(arguments, multiply))),
+        Field::Bdiv => Ok(FieldValue::Number(variadic(arguments,
+            |a, b| a.checked_div(b).unwrap_or(0)))),
+        Field::Band => Ok(FieldValue::Number(variadic(arguments, |a, b| a & b))),
+        Field::Bor => Ok(FieldValue::Number(variadic(arguments, |a, b| a | b))),
+        Field::Bxor => Ok(FieldValue::Number(variadic(arguments, |a, b| a ^ b))),
+        Field::Bnot => Ok(FieldValue::Number(!tobit(required(arguments, 0)?))),
+        Field::Bswap => Ok(FieldValue::Number(tobit(required(arguments, 0)?).swap_bytes())),
+        Field::Ror => Ok(FieldValue::Number(
+            tobit(required(arguments, 0)?).rotate_right(shift_count(required(arguments, 1)?)))),
+        Field::Rol => Ok(FieldValue::Number(
+            tobit(required(arguments, 0)?).rotate_left(shift_count(required(arguments, 1)?)))),
+        Field::Lshift => Ok(FieldValue::Number(
+            tobit(required(arguments, 0)?).wrapping_shl(shift_count(required(arguments, 1)?)))),
+        Field::Rshift => Ok(FieldValue::Number(
+            tobit(required(arguments, 0)?).wrapping_shr(shift_count(required(arguments, 1)?)))),
+        Field::Arshift => {
+            let value = tobit(required(arguments, 0)?);
+            let count = shift_count(required(arguments, 1)?);
+            Ok(FieldValue::Number(if count == 0 { value } else {
+                ((value as i32) >> count) as u32
+            }))
+        },
+        Field::Tohex => Ok(FieldValue::Text(format!("{:08x}", tobit(required(arguments, 0)?)))),
+        Field::Tobit => Ok(FieldValue::Number(tobit(required(arguments, 0)?))),
     }
 }
+
+fn dispatch(lua_state: usize, field: Field) -> i32 {
+    let count = argument_count(lua_state);
+    let mut arguments = Vec::with_capacity(count);
+    for index in 1..=count {
+        arguments.push(number_argument(lua_state, index));
+    }
+    match evaluate(field, &arguments) {
+        Ok(FieldValue::Number(value)) => push_number(lua_state, f64::from(value)),
+        Ok(FieldValue::Text(text)) => crate::native::fs::push_bytes(lua_state, text.as_bytes()),
+        Err(message) => support::fail(lua_state, message),
+    }
+}
+
+macro_rules! field_callbacks {
+    ($($callback:ident => $field:ident),+ $(,)?) => {
+        $(
+            unsafe extern "sysv64" fn $callback(lua_state: usize) -> i32 {
+                let _fs = FsRestore::new();
+                dispatch(lua_state, Field::$field)
+            }
+        )+
+    };
+}
+
+field_callbacks!(
+    bit_badd => Badd, bit_bsub => Bsub, bit_bmul => Bmul, bit_bdiv => Bdiv,
+    bit_band => Band, bit_bor => Bor, bit_bxor => Bxor,
+    bit_bnot => Bnot, bit_bswap => Bswap, bit_ror => Ror, bit_rol => Rol,
+    bit_lshift => Lshift, bit_rshift => Rshift, bit_arshift => Arshift,
+    bit_tohex => Tohex, bit_tobit => Tobit,
+);
 
 pub fn register() -> Result<(), String> {
     let snapshot = guest::exec::ready_snapshot()?;
-    guest::exec::with_guest_fs(|| unsafe {
-        let push: unsafe extern "sysv64" fn(usize, unsafe extern "sysv64" fn(usize) -> i32,
-            *const c_char, i32, usize) = std::mem::transmute(snapshot.image_base + PUSH_CCLOSURE_RVA);
-        let set: unsafe extern "sysv64" fn(usize, i32, *const c_char) =
-            std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
-        for (name, callback) in [
-            (c"__synx_bit_badd", badd as unsafe extern "sysv64" fn(usize) -> i32),
-            (c"__synx_bit_bsub", bsub),
-            (c"__synx_bit_bmul", bmul),
-            (c"__synx_bit_bdiv", bdiv),
-            (c"__synx_bit_band", band),
-            (c"__synx_bit_bor", bor),
-            (c"__synx_bit_bxor", bxor),
-            (c"__synx_bit_bnot", bnot),
-            (c"__synx_bit_bswap", bswap),
-            (c"__synx_bit_ror", ror),
-            (c"__synx_bit_rol", rol),
-            (c"__synx_bit_lshift", lshift),
-            (c"__synx_bit_rshift", rshift),
-            (c"__synx_bit_arshift", arshift),
-            (c"__synx_bit_tohex", tohex),
-            (c"__synx_bit_tobit", tobit_callback),
-        ] {
-            push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
-            set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());
+    support::install(snapshot.image_base, snapshot.lua_state)?;
+    let lua_state = snapshot.lua_state;
+    let saved_top = read_ptr(lua_state + LS_TOP)
+        .filter(|&top| plausible_ptr(top))
+        .ok_or("bit library stack is unreadable")?;
+    let mut callbacks = support::Callbacks::new()
+        .ok_or("bit library thunk page is unavailable")?;
+    let table = support::create_table(lua_state, 0, Field::ALL.len() as i32)
+        .ok_or("bit library table could not be created")?;
+    for field in Field::ALL {
+        let name = field.name();
+        let cname = std::ffi::CString::new(name).map_err(|error| error.to_string())?;
+        let slot = read_ptr(lua_state + LS_TOP).ok_or("bit library stack is unreadable")?;
+        let thunk = callbacks.thunk(field.callback()).ok_or("bit library thunk is unavailable")?;
+        let closure = support::push_closure(lua_state, thunk, &cname, &[])
+            .ok_or("bit library closure could not be created")?;
+        if !write_ptr(lua_state + LS_TOP, slot) {
+            return Err("bit library stack could not be restored".into());
         }
-        Ok(())
-    })
+        if !support::set_field_value(lua_state, table, name, &support::function_cell(closure)) {
+            return Err(format!("bit.{name} could not be installed"));
+        }
+    }
+    if !support::publish_value(lua_state, "bit", &support::table_cell(table)) {
+        return Err("bit library could not be published".into());
+    }
+    write_ptr(lua_state + LS_TOP, saved_top);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
-    fn reference_variadic(values: &[f64], operation: fn(u32, u32) -> u32) -> u32 {
-        let mut result: Option<u32> = None;
-        for value in values {
-            let current = tobit(*value);
-            result = Some(match result { None => current, Some(previous) => operation(previous, current) });
+    fn valid_arguments(field: Field) -> Vec<Option<f64>> {
+        match field {
+            Field::Badd | Field::Bsub | Field::Bmul | Field::Bdiv
+            | Field::Band | Field::Bor | Field::Bxor => vec![Some(12.0), Some(10.0)],
+            Field::Ror | Field::Rol | Field::Lshift | Field::Rshift | Field::Arshift =>
+                vec![Some(0x1234_5678 as f64), Some(8.0)],
+            _ => vec![Some(0x1234_5678 as f64)],
         }
-        result.unwrap_or(0)
+    }
+
+    fn number(field: Field, arguments: &[Option<f64>]) -> u32 {
+        match evaluate(field, arguments) {
+            Ok(FieldValue::Number(value)) => value,
+            other => panic!("{}: {other:?}", field.name()),
+        }
+    }
+
+    #[test]
+    fn field_names_are_exact_unique_and_in_install_order() {
+        let expected = ["badd", "bsub", "bmul", "bdiv", "band", "bor", "bxor", "bnot",
+            "bswap", "ror", "rol", "lshift", "rshift", "arshift", "tohex", "tobit"];
+        assert_eq!(Field::ALL.map(Field::name), expected);
+        let names: HashSet<&str> = expected.into_iter().collect();
+        assert_eq!(names.len(), expected.len());
+    }
+
+    #[test]
+    fn every_field_succeeds_on_its_valid_arguments() {
+        for field in Field::ALL {
+            let value = evaluate(field, &valid_arguments(field))
+                .unwrap_or_else(|message| panic!("{}: {message}", field.name()));
+            assert_eq!(matches!(value, FieldValue::Text(_)), field == Field::Tohex,
+                "{} result kind", field.name());
+        }
+    }
+
+    #[test]
+    fn every_strict_field_raises_number_expected_per_required_argument() {
+        assert_eq!(NUMBER_EXPECTED, "number expected");
+        for field in Field::ALL.into_iter().filter(|field| field.strict()) {
+            let required = field.required_arguments().unwrap();
+            for index in 0..required {
+                let mut arguments = valid_arguments(field);
+                arguments[index] = None;
+                assert_eq!(evaluate(field, &arguments), Err(NUMBER_EXPECTED),
+                    "{} argument {}", field.name(), index + 1);
+            }
+            let short = &valid_arguments(field)[..required - 1];
+            assert_eq!(evaluate(field, short), Err(NUMBER_EXPECTED),
+                "{} short argument list", field.name());
+        }
+        for field in Field::ALL.into_iter().filter(|field| !field.strict()) {
+            assert_eq!(field.required_arguments(), None);
+        }
+        // Strict fields only look at their required prefix.
+        assert_eq!(evaluate(Field::Ror, &[Some(1.0), Some(1.0), None]),
+            evaluate(Field::Ror, &[Some(1.0), Some(1.0)]));
+    }
+
+    #[test]
+    fn variadic_fields_skip_non_numbers_and_empty_is_zero() {
+        for field in Field::ALL.into_iter().filter(|field| !field.strict()) {
+            assert_eq!(number(field, &[]), 0, "{}", field.name());
+            assert_eq!(number(field, &[None, Some(5.0), None]), number(field, &[Some(5.0)]),
+                "{}", field.name());
+        }
+        assert_eq!(number(Field::Badd, &[Some(1.0), Some(2.0), Some(3.0)]), 6);
+        assert_eq!(number(Field::Bsub, &[Some(0.0), Some(1.0)]), u32::MAX);
+        assert_eq!(number(Field::Band, &[Some(0xf0f0u32 as f64), Some(0x0ff0u32 as f64)]), 0x00f0);
+        assert_eq!(number(Field::Bor, &[Some(0xf0f0u32 as f64), Some(0x0ff0u32 as f64)]), 0xfff0);
+        assert_eq!(number(Field::Bxor, &[Some(0xf0f0u32 as f64), Some(0x0ff0u32 as f64)]), 0xff00);
+        assert_eq!(number(Field::Bdiv, &[Some(100.0), Some(0.0)]), 0);
+        assert_eq!(multiply(0xffff_ffff, 0xffff_ffff), 1);
+    }
+
+    #[test]
+    fn each_field_matches_its_operation() {
+        let value = 0x1234_5678u32;
+        assert_eq!(number(Field::Bnot, &[Some(0.0)]), u32::MAX);
+        assert_eq!(number(Field::Bswap, &[Some(value as f64)]), value.swap_bytes());
+        assert_eq!(number(Field::Ror, &[Some(value as f64), Some(8.0)]), value.rotate_right(8));
+        assert_eq!(number(Field::Rol, &[Some(value as f64), Some(8.0)]), value.rotate_left(8));
+        assert_eq!(number(Field::Lshift, &[Some(value as f64), Some(4.0)]), value.wrapping_shl(4));
+        assert_eq!(number(Field::Rshift, &[Some(value as f64), Some(4.0)]), value.wrapping_shr(4));
+        assert_eq!(number(Field::Arshift, &[Some(0x8000_0001u32 as f64), Some(1.0)]), 0xc000_0000);
+        assert_eq!(number(Field::Arshift, &[Some(0x8000_0001u32 as f64), Some(0.0)]), 0x8000_0001);
+        assert_eq!(evaluate(Field::Tohex, &[Some(0xdead_beefu32 as f64)]),
+            Ok(FieldValue::Text("deadbeef".into())));
+        assert_eq!(number(Field::Tobit, &[Some(-1.0)]), u32::MAX);
+    }
+
+    #[test]
+    fn shifts_and_rotates_wrap_their_count() {
+        let value = 0x1234_5678u32;
+        assert_eq!(number(Field::Ror, &[Some(value as f64), Some(32.0)]), value);
+        assert_eq!(number(Field::Ror, &[Some(value as f64), Some(-1.0)]), value.rotate_right(31));
+        assert_eq!(number(Field::Lshift, &[Some(value as f64), Some(33.0)]), value.wrapping_shl(1));
+        assert_eq!(number(Field::Rshift, &[Some(value as f64), Some(32.0)]), value);
+        assert_eq!(shift_count(f64::NAN), 0);
     }
 
     #[test]
@@ -304,54 +407,6 @@ mod tests {
         assert_eq!(tobit(f64::NAN), 0);
         assert_eq!(tobit(f64::INFINITY), 0);
         assert_eq!(tobit(f64::NEG_INFINITY), 0);
-    }
-
-    #[test]
-    fn arithmetic_matches_wrapping_semantics() {
-        assert_eq!(reference_variadic(&[1.0, 2.0, 3.0], |a, b| a.wrapping_add(b)), 6);
-        assert_eq!(reference_variadic(&[1.0], |a, b| a.wrapping_add(b)), 1);
-        assert_eq!(reference_variadic(&[], |a, b| a.wrapping_add(b)), 0);
-        assert_eq!(reference_variadic(&[0.0, 1.0], |a, b| a.wrapping_sub(b)), u32::MAX);
-        assert_eq!(reference_variadic(&[-1.0, 1.0], |a, b| a.wrapping_sub(b)), u32::MAX - 1);
-        assert_eq!(multiply(0xffff_ffff, 0xffff_ffff), 1);
-        assert_eq!(multiply(0x1234_5678, 0x9abc_def0), 0x1234_5678u64.wrapping_mul(0x9abc_def0) as u32);
-        assert_eq!(multiply(65536, 65536), 0);
-        assert_eq!(reference_variadic(&[100.0, 7.0], |a, b| if b == 0 { 0 } else { a / b }), 14);
-        assert_eq!(reference_variadic(&[100.0, 0.0], |a, b| if b == 0 { 0 } else { a / b }), 0);
-    }
-
-    #[test]
-    fn bitwise_operations_match_bit32() {
-        assert_eq!(reference_variadic(&[f64::from(0xf0f0u32), f64::from(0x0ff0u32)], |a, b| a & b), 0x00f0);
-        assert_eq!(reference_variadic(&[f64::from(0xf0f0u32), f64::from(0x0ff0u32)], |a, b| a | b), 0xfff0);
-        assert_eq!(reference_variadic(&[f64::from(0xf0f0u32), f64::from(0x0ff0u32)], |a, b| a ^ b), 0xff00);
-        assert_eq!(!tobit(0.0), u32::MAX);
-        assert_eq!(!tobit(0x0f0f_0f0f as f64), 0xf0f0_f0f0);
-        assert_eq!(tobit(0x1234_5678 as f64).swap_bytes(), 0x7856_3412);
-        for value in [0u32, 1, 0x1234_5678, 0xffff_ffff, 0x8000_0000] {
-            assert_eq!(tobit(f64::from(value)).swap_bytes(), value.swap_bytes());
-        }
-    }
-
-    #[test]
-    fn shifts_and_rotates_match_lua_math() {
-        let value = 0x1234_5678u32;
-        assert_eq!(tobit(f64::from(value)).rotate_left(8), value.rotate_left(8));
-        assert_eq!(tobit(f64::from(value)).rotate_right(8), value.rotate_right(8));
-        assert_eq!(tobit(f64::from(value)).wrapping_shl(4), value.wrapping_shl(4));
-        assert_eq!(tobit(f64::from(value)).wrapping_shr(4), value.wrapping_shr(4));
-        assert_eq!(((0x8000_0001u32 as i32) >> 1) as u32, 0xc000_0000);
-        assert_eq!(shift_count(32.0), 0);
-        assert_eq!(shift_count(33.0), 1);
-        assert_eq!(shift_count(-1.0), 31);
-        assert_eq!(shift_count(f64::NAN), 0);
-    }
-
-    #[test]
-    fn tohex_is_eight_lowercase_digits() {
-        for value in [0u32, 1, 0xdead_beef, 0xffff_ffff, 0x00ff_00ff] {
-            assert_eq!(format!("{:08x}", tobit(f64::from(value))), format!("{value:08x}"));
-        }
     }
 
     #[test]

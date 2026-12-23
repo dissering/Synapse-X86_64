@@ -269,3 +269,114 @@ pub fn register() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Former `-- @wrapper metamethod.WRAPPER` block, now owned by this module.
+pub(crate) const METAMETHOD_SOURCE: &str = r##"local raw_getmetatable = getrawmetatable
+local raw_setmetatable = setrawmetatable
+local raw_setreadonly = setreadonly
+local raw_isreadonly = isreadonly
+
+function getrawmetatable(...)
+    assert(select("#", ...) >= 1, "getrawmetatable expects a value")
+    return raw_getmetatable(...)
+end
+
+function isreadonly(object)
+    assert(type(object) == "table", "isreadonly expects a table")
+    return raw_isreadonly(object)
+end
+
+function setreadonly(object, readonly)
+    assert(type(object) == "table", "setreadonly expects a table")
+    assert(type(readonly) == "boolean", "setreadonly expects a boolean")
+    raw_setreadonly(object, readonly)
+    assert(raw_isreadonly(object) == readonly, "setreadonly did not update the table")
+end
+
+function setrawmetatable(...)
+    assert(select("#", ...) >= 2, "setrawmetatable expects a value and a metatable")
+    local object, metatable = ...
+    assert(metatable == nil or type(metatable) == "table", "metatable must be a table or nil")
+                                                                             
+                                                                         
+    local readonly = type(object) == "table" and raw_isreadonly(object)
+    if readonly then raw_setreadonly(object, false) end
+    local ok, result = pcall(raw_setmetatable, object, metatable)
+    if readonly then raw_setreadonly(object, true) end
+    assert(ok, result)
+    assert(raw_getmetatable(object) == metatable, "setrawmetatable did not update the metatable")
+    return object
+end
+
+function hookmetamethod(object, method, replacement)
+    assert(type(method) == "string", "hookmetamethod expects a method name")
+    assert(type(replacement) == "function", "hookmetamethod expects a function")
+    local metatable = getrawmetatable(object)
+    assert(type(metatable) == "table", "object has no metatable")
+    local previous = rawget(metatable, method)
+    assert(type(previous) == "function", "metamethod is not a function")
+    local environment = getgenv()
+    local raw_hook_function = rawget(environment, "__synx_hookfunction_metamethod")
+    if type(raw_hook_function) ~= "function" then
+        raw_hook_function = rawget(environment, "hookfunction")
+    end
+    if type(raw_hook_function) == "function" then
+        local ok, hooked_original, handle = pcall(raw_hook_function, previous, replacement, method)
+        if ok and type(hooked_original) == "function" and type(handle) == "string" then
+            local hide_function = rawget(environment, "setstackhidden")
+            if type(hide_function) == "function" then
+                pcall(hide_function, replacement, true)
+            end
+            return hooked_original, handle
+        end
+    end
+    local readonly = isreadonly(metatable)
+    if readonly then setreadonly(metatable, false) end
+    local ok, err = pcall(rawset, metatable, method, replacement)
+    if readonly then setreadonly(metatable, true) end
+    assert(ok, err)
+    return previous
+end
+hook_meta_method = hookmetamethod"##;
+
+/// Metatable access and readonly forwards.
+///
+/// Startup stage `metatable_api`; the shared prelude state is in scope.
+pub(crate) const PRELUDE_API_SOURCE: &str = r#"publish("hookmetamethod", function(object, method, replacement)
+    return synx.native("hookmetamethod", object, method, replacement)
+end)
+
+publish("getrawmetatable", function(object)
+    return synx.native("getrawmetatable", object)
+end)
+
+publish("setrawmetatable", function(object, metatable)
+    return synx.native("setrawmetatable", object, metatable)
+end)
+
+publish("isreadonly", function(object)
+    if type(object) == "table" then
+        return table.isfrozen(object)
+    end
+    return synx.native("isreadonly", object)
+end)
+
+publish("setreadonly", function(object, readonly)
+    if type(object) == "table" and readonly == true then
+        table.freeze(object)
+        return object
+    end
+    return synx.native("setreadonly", object, readonly == true)
+end)
+
+publish("makereadonly", function(object)
+    assert(type(object) == "table", "makereadonly expects a table")
+    setreadonly(object, true)
+    return object
+end)
+
+publish("makewriteable", function(object)
+    assert(type(object) == "table", "makewriteable expects a table")
+    setreadonly(object, false)
+    return object
+end)"#;

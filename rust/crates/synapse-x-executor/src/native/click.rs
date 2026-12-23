@@ -289,3 +289,10 @@ pub fn register() -> Result<(), String> {
                                                                     
      
  
+
+/// Former `-- @wrapper click.WRAPPER` block, now owned by this module.
+pub(crate) const WRAPPER_SOURCE: &str = r#"local fire_raw = __synx_fireclickdetector_raw
+function fireclickdetector(detector, distance, event)
+    local ok, reason = fire_raw(detector, distance, event)
+    assert(ok, reason or "fireclickdetector failed")
+end"#;

@@ -132,6 +132,17 @@ pub(crate) fn visit_objects(global: usize, visit: impl FnMut(usize, u8) -> bool)
     walk(global, false, visit).map(|_| ()).map_err(|reason| format!("GC object walk: {reason:?}"))
 }
 
+/// Snapshots the selected GC objects in walk order. The returned pointers are
+/// only valid while the caller keeps them reachable (a rooted Lua table).
+pub(crate) fn snapshot_objects(lua_state: usize, tables: bool) -> Result<Vec<(usize, u8)>, String> {
+    let global = read_ptr(lua_state + LS_GLOBAL).filter(|&p| plausible_ptr(p))
+        .ok_or_else(|| "GC global state is unavailable".to_string())?;
+    let mut values = Vec::new();
+    walk(global, tables, |object, tag| { values.push((object, tag)); true })
+        .map_err(|reason| format!("GC object walk: {reason:?}"))?;
+    Ok(values)
+}
+
 unsafe extern "sysv64" fn getgc(lua_state: usize) -> i32 {
     let _fs = FsRestore::new();
     let Some(base) = read_ptr(lua_state + LS_BASE) else { return 0; };
@@ -555,3 +566,19 @@ pub fn register() -> Result<(), String> {
                                             
      
  
+
+/// getreg/getgc/filtergc forwards.
+///
+/// Startup stage `gc_api`; the shared prelude state is in scope.
+pub(crate) const PRELUDE_API_SOURCE: &str = r#"publish("getreg", function()
+    return synx.native("getreg")
+end)
+
+publish("getgc", function(include_tables)
+    local result = synx.native("getgc", include_tables == true)
+    if type(result) == "table" then setmetatable(result, { __mode = "v" }) end
+    return result
+end)
+
+
+publish("filtergc", function(...) return synx.native("filtergc", ...) end)"#;

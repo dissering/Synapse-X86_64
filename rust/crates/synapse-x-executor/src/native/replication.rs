@@ -791,3 +791,12 @@ pub fn register() -> Result<(), String> {
                                                                                             
      
  
+
+/// Former `-- @wrapper replication.WRAPPER` block, now owned by this module.
+pub(crate) const WRAPPER_SOURCE: &str = r#"local replicate = __synx_replicatesignal_raw
+assert(type(replicate) == "function", "signal replication provider is unavailable")
+function replicatesignal(signal, ...)
+    assert(typeof(signal) == "RBXScriptSignal", "replicatesignal expects an RBXScriptSignal")
+    local accepted, reason = replicate(signal, ...)
+    if accepted ~= true then error(reason or "replicatesignal: native dispatch failed", 2) end
+end"#;

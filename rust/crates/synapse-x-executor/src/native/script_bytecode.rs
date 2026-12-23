@@ -203,3 +203,50 @@ pub fn register() -> Result<(), String> {
                                                 
      
  
+
+/// Former `-- @wrapper script_bytecode.WRAPPER` block, now owned by this module.
+pub(crate) const WRAPPER_SOURCE: &str = r#"local raw_getscriptbytecode = __synx_getscriptbytecode_raw
+local raw_getscriptclosure = __synx_getscriptclosure_raw
+function getscriptbytecode(script)
+    local bytes, reason = raw_getscriptbytecode(script)
+    assert(bytes ~= nil, reason or "script bytecode unavailable")
+    return bytes
+end
+dumpstring = getscriptbytecode
+
+function getscripthash(script)
+    assert(typeof(script) == "Instance" and
+        (script:IsA("LocalScript") or script:IsA("ModuleScript") or script:IsA("Script")),
+        "getscripthash expects a Script Instance")
+    local readable, source = pcall(function() return script.Source end)
+    if readable and type(source) == "string" and #source > 0 then
+        return crypt.hash(source, "sha384")
+    end
+    local bytecode = raw_getscriptbytecode(script)
+    if bytecode ~= nil then
+        return crypt.hash(bytecode, "sha384")
+    end
+    return nil
+end
+
+function getscriptclosure(script)
+    local closure, reason = raw_getscriptclosure(script)
+    assert(closure ~= nil, reason or "script closure unavailable")
+    local class = typeof(script) == "Instance" and script.ClassName or nil
+    local ok, environment
+    if class == "ModuleScript" then
+        ok, environment = pcall(getmenv, script)
+    elseif class == "LocalScript" or class == "Script" then
+        ok, environment = pcall(getsenv, script)
+    end
+    if not ok or type(environment) ~= "table" or environment.script ~= script then
+        environment = { script = script }
+        local renv_ok, renv = pcall(getrenv)
+        if renv_ok and type(renv) == "table" then
+            setmetatable(environment, { __index = renv })
+        end
+    end
+    setfenv(closure, environment)
+    return closure
+end
+getscriptfunction = getscriptclosure"#;

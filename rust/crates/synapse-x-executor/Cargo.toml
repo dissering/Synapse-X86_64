@@ -19,6 +19,7 @@ regex = "1"
 [dev-dependencies]
 base64 = "0.22"
 sha1 = "0.10"
+roblox-bridge = { path = "../roblox-bridge" }
 
 [lib]
 name = "synapse_x_executor"

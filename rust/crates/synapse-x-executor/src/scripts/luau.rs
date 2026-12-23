@@ -228,39 +228,12 @@ mod tests {
     }
 
     #[test]
-    fn init_lua_sections_and_wrappers_compile() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../env/init.lua");
-        let source = std::fs::read_to_string(path).expect("read env/init.lua")
-            .replace("\r\n", "\n").replace('\r', "\n");
-        let section = |start: &str, end: &str| -> &str {
-            let (_, tail) = source.split_once(start).expect(start);
-            let (body, _) = tail.split_once(end).expect(end);
-            body.trim()
-        };
-        super::compile(section("-- @section bootstrap", "-- @section prelude"))
-            .expect("bootstrap section compiles");
-        super::compile(section("-- @section prelude", "-- @section post-http"))
-            .expect("prelude section compiles");
-        super::compile(section("-- @section post-http", "-- @section httpget-guard"))
-            .expect("post-http section compiles");
-        super::compile(section("-- @section httpget-guard", "-- @section runtime-wrappers"))
-            .expect("httpget-guard section compiles");
-        let (_, mut rest) = source.split_once("-- @section runtime-wrappers\n")
-            .expect("runtime wrappers marker");
-        let mut count = 0usize;
-        while let Some((_, tail)) = rest.split_once("-- @wrapper ") {
-            let end = tail.find("\n-- @wrapper ").unwrap_or(tail.len());
-            let (name, body) = tail[..end].split_once('\n').expect("wrapper name");
-            if name != "actor.SOURCE_PREFIX" && name != "actor.SOURCE_SUFFIX" {
-                super::compile(body.trim()).unwrap_or_else(|error| {
-                    panic!("runtime wrapper {name} does not compile: {error}")
-                });
-                count += 1;
-            }
-            rest = &tail[end..];
-            if rest.is_empty() { break; }
-        }
-        assert_eq!(count, 26, "runtime wrapper count changed");
+    fn rust_owned_environment_sources_compile() {
+        crate::native::prelude::prewarm().expect("startup prelude stages compile");
+        super::compile(crate::native::decompiler::POST_HTTP_SOURCE)
+            .expect("post-http source compiles");
+        super::compile(crate::native::metamethod_guard::HTTPGET_GUARD_SOURCE)
+            .expect("httpget-guard source compiles");
     }
 }
 

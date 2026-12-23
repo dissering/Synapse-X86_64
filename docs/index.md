@@ -19,7 +19,10 @@ server.
 | Customization | [Themes](customization/themes/index.md) |
 
 The API reference is the ground truth for the executor surface: it is built
-from `rust/env/api.d.lua`, `rust/env/init.lua` and the native namespaces. Aliases
+from the Rust-owned type definitions in
+`rust/crates/synapse-x-type-definitions/src/lib.rs` and the native namespaces.
+Tooling materializes the `.d.lua` files under `.build/generated-definitions/`.
+Aliases
 are listed with their function, and entries that differ from the sUNC contract
 are marked **partial** instead of being rounded up.
 

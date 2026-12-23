@@ -363,6 +363,85 @@ unsafe extern "sysv64" fn identity_raw(lua_state: usize) -> i32 {
     }
 }
 
+const SLOT_OP_HOOK: f64 = 1.0;
+const SLOT_OP_STATE: f64 = 2.0;
+const SLOT_OP_RESTORE: f64 = 3.0;
+
+fn number_cell_value(cell: usize) -> Option<f64> {
+    if read_u32(cell + 12)? != TAG_NUMBER { return None; }
+    Some(f64::from_bits(guest::memory::read_ptr(cell)? as u64))
+}
+
+/// Thin slot primitive: `(parent_fn, index, replacement_or_nil, op)`.
+/// Operates on the parent prototype's child slot, so no guest address ever
+/// becomes a Lua identity.
+unsafe extern "sysv64" fn slot_raw(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let Some(parent) = lua_closure(lua_state, 0) else {
+        return fail(lua_state, "proto slot expects a Lua closure");
+    };
+    let Some(parent_proto) = closure_proto(parent) else {
+        return fail(lua_state, "proto slot expects a Lua closure");
+    };
+    let Some(index_cell) = slot(lua_state, 1) else {
+        return fail(lua_state, "proto slot index is missing");
+    };
+    let Some(index) = number_cell_value(index_cell) else {
+        return fail(lua_state, "proto slot index must be a number");
+    };
+    if !index.is_finite() || index < 1.0 || index.fract() != 0.0 || index > MAX_CHILDREN as f64 {
+        return fail(lua_state, "proto slot index is out of range");
+    }
+    let Some(children) = read_ptr(parent_proto + PROTO_CHILDREN).filter(|&p| plausible_ptr(p)) else {
+        return fail(lua_state, "proto slot table is unavailable");
+    };
+    let target_slot = children + (index as usize - 1) * 8;
+    if !checked_parent_slot(parent_proto, target_slot) {
+        return fail(lua_state, "proto slot index is out of range");
+    }
+    let Some(op) = slot(lua_state, 3).and_then(number_cell_value) else {
+        return fail(lua_state, "proto slot operation is missing");
+    };
+    let mut guard = STATE.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(state) = guard.as_mut().filter(|state| current(state, lua_state)) else {
+        return fail(lua_state, "proto hook session is unavailable");
+    };
+    // A hooked slot holds the replacement, so identify an active record by
+    // (parent, index) instead of trusting the current slot value.
+    let existing = state.hooks.values()
+        .find(|record| record.target.slot == target_slot && record.target.parent == parent_proto)
+        .map(|record| record.target);
+    let original = match existing {
+        Some(target) => target.original,
+        None => match read_ptr(target_slot).filter(|&p| plausible_ptr(p)) {
+            Some(original) => original,
+            None => return fail(lua_state, "proto slot is empty"),
+        },
+    };
+    let target = HookTarget { original, parent: parent_proto, slot: target_slot };
+    let result = if op == SLOT_OP_HOOK {
+        let Some(replacement) = lua_closure(lua_state, 2).and_then(closure_proto) else {
+            return fail(lua_state, "hookproto expects a Lua closure replacement");
+        };
+        Some(hook(state, target, replacement))
+    } else if op == SLOT_OP_STATE {
+        Some(hooked(state, target))
+    } else if op == SLOT_OP_RESTORE {
+        Some(restore(state, target))
+    } else {
+        return fail(lua_state, "proto slot operation is invalid");
+    };
+    match result {
+        Some(true) => push_cell(lua_state, 1, TAG_BOOLEAN),
+        Some(false) if op == SLOT_OP_HOOK =>
+            fail(lua_state, "hookproto could not replace the parent child"),
+        Some(false) if op == SLOT_OP_RESTORE =>
+            fail(lua_state, "restoreproto could not restore the child"),
+        Some(false) => push_cell(lua_state, 0, TAG_BOOLEAN),
+        None => 0,
+    }
+}
+
 unsafe extern "sysv64" fn adopt_guard_raw(lua_state: usize) -> i32 {
     let _fs = FsRestore::new();
     let adopted = {
@@ -487,6 +566,7 @@ pub fn register() -> Result<(), String> {
             (c"__synapse_hookproto_raw", hook_raw as unsafe extern "sysv64" fn(usize) -> i32),
             (c"__synapse_isprotohooked_raw", hooked_raw as unsafe extern "sysv64" fn(usize) -> i32),
             (c"__synapse_restoreproto_raw", restore_raw as unsafe extern "sysv64" fn(usize) -> i32),
+            (c"__synx_proto_slot_raw", slot_raw as unsafe extern "sysv64" fn(usize) -> i32),
         ] {
             push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());

@@ -124,6 +124,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Rust crypto tests failed.' }
           Pop-Location
 
+      - name: Run type definition tests
+        shell: pwsh
+        run: |
+          Push-Location rust
+          cargo test --release --locked -p synapse-x-type-definitions
+          if ($LASTEXITCODE -ne 0) { throw 'Type definition tests failed.' }
+          Pop-Location
+
       - name: Run clippy
         shell: pwsh
         run: |
@@ -170,6 +178,8 @@ jobs:
         with:
           arch: x64
 
+      - uses: dtolnay/rust-toolchain@stable
+
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '6.0.x'
@@ -196,7 +206,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .build/offline-tests-build
-          key: ${{ runner.os }}-offline-${{ hashFiles('tests/**', 'rust/env/init.lua') }}
+          key: ${{ runner.os }}-offline-${{ hashFiles('tests/**') }}
           restore-keys: |
             ${{ runner.os }}-offline-
 
@@ -253,11 +263,9 @@ jobs:
           $repo = (Get-Location).Path
           $luauSrc = Join-Path $repo '.build\luau-0.750-src'
           $luauLib = Join-Path $repo '.build\luau-0.750-build\Release\luau.lib'
-          $initPath = Join-Path $repo 'rust\env\init.lua'
           $workDir = Join-Path $repo '.build\offline-tests'
           $buildDir = Join-Path $repo '.build\offline-tests-build'
           if (-not (Test-Path -LiteralPath $luauLib -PathType Leaf)) { throw "Pinned Luau 0.750 library is missing: $luauLib" }
-          if (-not (Test-Path -LiteralPath $initPath -PathType Leaf)) { throw "Executor environment source is missing: $initPath" }
           New-Item -ItemType Directory -Path $workDir -Force | Out-Null
 
           $generator = if (Get-Command ninja -ErrorAction SilentlyContinue) { @('-G', 'Ninja Multi-Config') } else { @('-G', 'Visual Studio 17 2022', '-A', 'x64') }
@@ -268,88 +276,9 @@ jobs:
           $harness = Join-Path $buildDir 'Release\synapse_offline_tests.exe'
           if (-not (Test-Path -LiteralPath $harness -PathType Leaf)) { throw "Offline harness was not produced: $harness" }
 
-          function Normalize-Text([string]$text) {
-              return ($text -replace "`r`n", "`n" -replace "`r", "`n")
-          }
-          $source = Normalize-Text ([IO.File]::ReadAllText($initPath, [Text.Encoding]::UTF8))
-          function Extract-Between([string]$startMarker, [string]$endMarker) {
-              $start = $source.IndexOf($startMarker, [StringComparison]::Ordinal)
-              if ($start -lt 0) { throw "Missing source marker: $startMarker" }
-              $start += $startMarker.Length
-              $end = $source.IndexOf($endMarker, $start, [StringComparison]::Ordinal)
-              if ($end -lt 0) { throw "Missing source marker: $endMarker" }
-              return $source.Substring($start, $end - $start).Trim()
-          }
-
-          $debugWrapper = Extract-Between "-- @wrapper debug.WRAPPER`n" "-- @wrapper drawing.WRAPPER"
-          $errorReporting = Extract-Between "-- @error-reporting start`n" "-- @error-reporting end"
-          $cryptoWrapper = Extract-Between "-- @wrapper crypto.WRAPPER`n" "-- @wrapper debug.WRAPPER"
-          $osWrapper = Extract-Between "-- @wrapper os.WRAPPER`n" "-- @wrapper origin.WRAPPER"
-          $protoTrampolineStart = 'local raw_getthreadidentity = getthreadidentity'
-          $protoTrampolineEnd = 'local native_runonthread = runonthread'
-          $protoTrampoline = $protoTrampolineStart + "`n" + (Extract-Between $protoTrampolineStart $protoTrampolineEnd)
-
-          $preludeSynStart = 'local syn_namespace = type(rawget(genv, "syn"))'
-          $preludeSynEnd = 'rawset(genv, "syn", syn_namespace)'
-          $preludeStartIndex = $source.IndexOf($preludeSynStart, [StringComparison]::Ordinal)
-          if ($preludeStartIndex -lt 0) { throw 'Missing prelude syn namespace block.' }
-          $preludeEndIndex = $source.IndexOf($preludeSynEnd, $preludeStartIndex, [StringComparison]::Ordinal)
-          if ($preludeEndIndex -lt 0) { throw 'Missing end of prelude syn namespace block.' }
-          $preludeEndIndex += $preludeSynEnd.Length
-          $preludeSyn = $source.Substring($preludeStartIndex, $preludeEndIndex - $preludeStartIndex)
-
-          $protoSynStart = "do`n    local syn = rawget(getgenv(), `"syn`")"
-          $protoSynStartIndex = $source.IndexOf($protoSynStart, [StringComparison]::Ordinal)
-          if ($protoSynStartIndex -lt 0) { throw 'Missing proto syn block.' }
-          $protoSynEnd = "    rawset(getgenv(), `"syn`", syn)`nend"
-          $protoSynEndIndex = $source.IndexOf($protoSynEnd, $protoSynStartIndex, [StringComparison]::Ordinal)
-          if ($protoSynEndIndex -lt 0) { throw 'Missing end of proto syn block.' }
-          $protoSynEndIndex += $protoSynEnd.Length
-          $protoSyn = $source.Substring($protoSynStartIndex, $protoSynEndIndex - $protoSynStartIndex)
-
-          $bit32ShimStart = 'local private_bit32 = bit32'
-          $bit32ShimEnd = '"saveinstance: bit32.byteswap unavailable")'
-          $bit32Shim = $bit32ShimStart + "`n" + (Extract-Between $bit32ShimStart $bit32ShimEnd) + $bit32ShimEnd
-
           $utf8 = New-Object System.Text.UTF8Encoding($false)
-          $debugWrapperPath = Join-Path $workDir 'debug_wrapper.lua'
-          [IO.File]::WriteAllText($debugWrapperPath, ($debugWrapper + "`n"), $utf8)
-
-          function Expand-Case([string]$name, [hashtable]$replacements) {
-              $template = Join-Path (Join-Path $repo 'tests\cases') $name
-              $text = Normalize-Text ([IO.File]::ReadAllText($template, [Text.Encoding]::UTF8))
-              foreach ($key in $replacements.Keys) {
-                  $text = $text.Replace("-- @@$key@@", $replacements[$key])
-              }
-              if ($text -match '@@INSERT_') { throw "Template $name still has an unresolved insert marker." }
-              $path = Join-Path $workDir $name
-              [IO.File]::WriteAllText($path, $text, $utf8)
-              return $path
-          }
-
-          $synCase = Expand-Case 'syn_api.lua' @{
-              'INSERT_PRELUDE_SYN' = $preludeSyn
-              'INSERT_PROTO_SYN' = $protoSyn
-          }
-          $errorCase = Expand-Case 'error_reporting.lua' @{
-              'INSERT_ERROR_REPORTING' = $errorReporting
-          }
-          $cryptoCase = Expand-Case 'crypto_api.lua' @{
-              'INSERT_CRYPTO_WRAPPER' = $cryptoWrapper
-          }
-          $trampolineCase = Expand-Case 'trampoline_api.lua' @{
-              'INSERT_PROTO_TRAMPOLINE' = $protoTrampoline
-              'INSERT_PROTO_SYN' = $protoSyn
-          }
-          $osCase = Expand-Case 'os_api.lua' @{
-              'INSERT_OS_WRAPPER' = $osWrapper
-          }
-          $stockCase = Expand-Case 'stock_surface.lua' @{
-              'INSERT_BIT32_SHIM' = $bit32Shim
-          }
-          $debugCase = Normalize-Text ([IO.File]::ReadAllText((Join-Path $repo 'tests\cases\debug_fidelity.lua'), [Text.Encoding]::UTF8))
-          $debugCasePath = Join-Path $workDir 'debug_fidelity.lua'
-          [IO.File]::WriteAllText($debugCasePath, $debugCase, $utf8)
+          $emptyWrapper = Join-Path $workDir 'empty_wrapper.lua'
+          [IO.File]::WriteAllText($emptyWrapper, "-- offline runner: no wrapper extracted`n", $utf8)
 
           function Invoke-Harness([string[]]$arguments) {
               $info = New-Object System.Diagnostics.ProcessStartInfo
@@ -369,7 +298,7 @@ jobs:
 
           $failures = New-Object System.Collections.Generic.List[string]
           function Run-ResultCase([string]$label, [string]$casePath) {
-              $result = Invoke-Harness @($debugWrapperPath, $casePath)
+              $result = Invoke-Harness @($emptyWrapper, $casePath)
               $combined = $result.Output + $result.Error
               if ($result.Code -ne 0 -or $combined -notmatch 'RESULT passed=\d+ failed=0') {
                   $failures.Add($label)
@@ -381,36 +310,40 @@ jobs:
               }
           }
 
-          Run-ResultCase 'syn_api' $synCase
-          Run-ResultCase 'error_reporting' $errorCase
-          Run-ResultCase 'crypto_api' $cryptoCase
-          Run-ResultCase 'trampoline_api' $trampolineCase
-          Run-ResultCase 'os_api' $osCase
-          Run-ResultCase 'stock_surface' $stockCase
-
-          $stock = Invoke-Harness @($debugWrapperPath, $debugCasePath, 'stock')
-          $wrapped = Invoke-Harness @($debugWrapperPath, $debugCasePath)
-          if ($stock.Code -ne 0 -or $wrapped.Code -ne 0 -or $stock.Error -ne '' -or $wrapped.Error -ne '' -or $stock.Output -cne $wrapped.Output) {
-              $failures.Add('debug_fidelity')
-              Write-Output 'FAIL debug_fidelity'
-              if ($stock.Error) { Write-Output $stock.Error.Trim() }
-              if ($wrapped.Error) { Write-Output $wrapped.Error.Trim() }
-          } else {
-              $lineCount = ($stock.Output -split "`n").Count
-              Write-Output "ok   debug_fidelity (stock/wrapped matched, $lineCount lines)"
+          # Only cases that stub the executor surface themselves can run
+          # without slicing source out of the environment.
+          $recipes = @(
+              'dialog_item_api',
+              'error_reporting',
+              'hook_api',
+              'native_bundles',
+              'native_families',
+              'os_api',
+              'script_scan_family',
+              'volt_gaps'
+          )
+          foreach ($label in $recipes) {
+              Run-ResultCase $label (Join-Path $repo "tests\cases\$label.lua")
           }
 
           if ($failures.Count -ne 0) { throw ("Offline test failures: " + ($failures -join ', ')) }
           Write-Output 'Offline tests passed.'
+
+      - name: Materialize Lua type definitions
+        shell: pwsh
+        run: |
+          Push-Location rust
+          cargo run --locked -p synapse-x-type-definitions --bin materialize-definitions
+          if ($LASTEXITCODE -ne 0) { throw 'Definition materialization failed.' }
+          Pop-Location
 
       - name: Check editor completions
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $editorPath = 'ui-tauri\public\editor\editor.html'
-          $apiPath = 'rust\env\api.d.lua'
-          $initPath = 'rust\env\init.lua'
-          foreach ($path in @($editorPath, $apiPath, $initPath)) {
+          $apiPath = '.build\generated-definitions\api.d.lua'
+          foreach ($path in @($editorPath, $apiPath)) {
               if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Required file is missing: $path" }
           }
 
@@ -465,66 +398,6 @@ jobs:
               }
           }
 
-          # init.lua: published globals, global functions, syn members, and V3/legacy crypto tables.
-          $init = [IO.File]::ReadAllText($initPath, [Text.Encoding]::UTF8)
-          foreach ($m in [regex]::Matches($init, '(?m)^publish\("([^"]+)"')) { Add-Required $m.Groups[1].Value }
-          foreach ($m in [regex]::Matches($init, '(?m)^function\s+([A-Za-z_]\w*)\s*\(')) { Add-Required $m.Groups[1].Value }
-          foreach ($m in [regex]::Matches($init, '(?m)^\s*syn_namespace\.([A-Za-z_]\w*)\s*=')) { Add-Required ('syn.' + $m.Groups[1].Value) }
-          foreach ($m in [regex]::Matches($init, '(?m)^\s*syn\.([A-Za-z_]\w*)\s*=')) { Add-Required ('syn.' + $m.Groups[1].Value) }
-
-          function Add-CryptV3([string]$member) {
-              Add-Required ('syn.crypt.' + $member)
-              Add-Required ('syn.crypto.' + $member)
-          }
-
-          foreach ($m in [regex]::Matches($init, '(?m)^v3crypt\.([A-Za-z_]\w*)\s*=|^function\s+v3crypt\.([A-Za-z_]\w*)\s*\(')) {
-              $member = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
-              Add-CryptV3 $member
-          }
-          foreach ($m in [regex]::Matches($init, '(?m)^\s*local\s+(base64_namespace|lz4_namespace|zstd_namespace)\s*=\s*\{(?<body>.*?)\}', [Text.RegularExpressions.RegexOptions]::Singleline)) {
-              $prefix = switch ($m.Groups[1].Value) {
-                  'base64_namespace' { 'base64' }
-                  'lz4_namespace' { 'lz4' }
-                  'zstd_namespace' { 'zstd' }
-              }
-              foreach ($key in [regex]::Matches($m.Groups['body'].Value, '(?m)([A-Za-z_]\w*)\s*=')) {
-                  Add-CryptV3 ($prefix + '.' + $key.Groups[1].Value)
-              }
-          }
-          $tablePrefixes = @{
-              'crypt' = 'crypt.'
-              'custom' = 'custom.'
-              'hex_namespace' = 'hex.'
-              'url_namespace' = 'url.'
-              'derive' = 'derive.'
-              'user' = 'user.'
-              'user_prompt' = 'user.prompt.'
-              'seal' = 'seal.'
-              'sign' = 'sign.'
-              'detached' = 'sign.detached.'
-          }
-          foreach ($m in [regex]::Matches($init, '(?m)^function\s+([A-Za-z_]\w*)\.([A-Za-z_]\w*)\s*\(')) {
-              $tableName = $m.Groups[1].Value
-              $member = $m.Groups[2].Value
-              if (-not $tablePrefixes.ContainsKey($tableName)) { continue }
-              $relative = $tablePrefixes[$tableName] + $member
-              if ($tableName -eq 'crypt') {
-                  Add-Required $relative
-              } elseif ($tableName -eq 'custom') {
-                  Add-Required ('crypt.' + $relative)
-                  Add-CryptV3 $relative
-              } else {
-                  Add-CryptV3 $relative
-              }
-          }
-          foreach ($m in [regex]::Matches($init, '(?m)^\s*crypt_ordered\.([A-Za-z_]\w*)\s*=')) { Add-Required ('crypt.base64.' + $m.Groups[1].Value) }
-          foreach ($m in [regex]::Matches($init, '(?m)^\s*base64\.([A-Za-z_]\w*)\s*=')) { Add-Required ('base64.' + $m.Groups[1].Value) }
-          # Explicit aliases exposed by init.lua that are not plain assignments.
-          foreach ($name in @('syn.trampolinecall', 'syn.crypt.base64encode', 'syn.crypt.base64decode', 'syn.crypt.base64_encode', 'syn.crypt.base64_decode', 'syn.crypt.generatebytes', 'syn.crypt.generatekey')) {
-              Add-Required $name
-              if ($name.StartsWith('syn.crypt.')) { Add-Required ($name.Replace('syn.crypt.', 'syn.crypto.')) }
-          }
-
           $missing = @($required | Where-Object { -not $labels.Contains($_) } | Sort-Object)
           if ($missing.Count -ne 0) { throw ("Missing editor completions for $($missing.Count) API functions: " + ($missing -join ', ')) }
 
@@ -537,8 +410,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $apiPath = 'rust\env\api.d.lua'
-          $stubsPath = 'tests\luau\roblox_stubs.d.lua'
+          $apiPath = '.build\generated-definitions\api.d.lua'
+          $stubsPath = '.build\generated-definitions\roblox_stubs.d.lua'
           $strictCasePath = 'tests\cases\strict_api.lua'
           foreach ($path in @($apiPath, $stubsPath, $strictCasePath)) {
               if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing strict Luau check input: $path" }

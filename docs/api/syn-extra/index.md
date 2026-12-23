@@ -1,12 +1,13 @@
 ---
-title: "Syn (extra)"
+title: "Synx (deprecated)"
 ---
 
-# Syn (extra)
+# Synx (deprecated)
 
-Direct access to the executor's native functions by name. `synx.NATIVES` lists
-what this build can resolve, `synx.has(name)` checks one name, and
-`synx.native(name, ...)` calls it. An unresolved name raises
+Deprecated alias for the `syn` namespace: use `syn.native(name, ...)` and
+`syn.has(name)` instead. The compatibility table is kept for older scripts.
+
+`synx.NATIVES` lists what this build can resolve. An unresolved name raises
 `not supported by this executor: <name>` rather than returning silently.
 
 The namespace also mirrors the debug helpers (`getupvalue`, `getconstants`,

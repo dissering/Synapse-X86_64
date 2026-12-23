@@ -350,3 +350,21 @@ mod tests {
         assert_eq!(classify_fflag_type(Some(b"\xff\xfe")), Some("string"));
     }
 }
+
+/// Former `-- @wrapper fflag.WRAPPER` block, now owned by this module.
+pub(crate) const WRAPPER_SOURCE: &str = r#"local natives = rawget(getgenv(), "__synx_natives")
+assert(type(natives) == "table" and type(__synx_getfflag_raw) == "function"
+    and type(__synx_setfflag_raw) == "function", "FastFlag provider registration failed")
+rawset(natives, "getfflag", __synx_getfflag_raw)
+rawset(natives, "setfflag", __synx_setfflag_raw)
+function getfflag(name)
+    local value = __synx_getfflag_raw(name)
+    assert(value ~= nil, "FastFlag is unknown or its storage is unsupported")
+    return value
+end
+function setfflag(name, value)
+    assert(type(value) == "string", "setfflag expects a string value")
+    assert(__synx_setfflag_raw(name, value),
+        "FastFlag is unknown, its value is invalid, or its storage is unsupported")
+    return true
+end"#;

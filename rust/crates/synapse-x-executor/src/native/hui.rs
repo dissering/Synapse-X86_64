@@ -249,6 +249,22 @@ pub fn register() -> Result<(), String> {
     Ok(())
 }
 
+/// gethui with its cached hidden ScreenGui.
+///
+/// Startup stage `gethui`; the shared prelude state is in scope.
+pub(crate) const PRELUDE_API_SOURCE: &str = r#"local hidden_ui_holder
+publish("gethui", function()
+    local core = game:GetService("CoreGui")
+    if hidden_ui_holder and hidden_ui_holder.Parent == core then
+        return hidden_ui_holder
+    end
+    hidden_ui_holder = Instance.new("ScreenGui")
+    hidden_ui_holder.Name = "Synapse X Hidden UI"
+    hidden_ui_holder.ResetOnSpawn = false
+    hidden_ui_holder.Parent = core
+    return hidden_ui_holder
+end)"#;
+
 #[cfg(test)]
 mod tests {
     use super::holder_matches;

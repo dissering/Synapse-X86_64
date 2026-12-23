@@ -413,6 +413,103 @@ unsafe extern "sysv64" fn setsimulationradius_native(lua_state: usize) -> i32 {
     })())
 }
 
+/// Property enumeration and thread listing.
+///
+/// Startup stage `properties_api`; the shared prelude state is in scope.
+pub(crate) const PRELUDE_PROPERTIES_SOURCE: &str = r#"local function split_property_names(raw)
+    local names = {}
+    for name in string.gmatch(raw or "", "[^\n]+") do names[#names + 1] = name end
+    return names
+end
+local function read_hidden(instance, name)
+    local value, second, third, hidden, kind = __synapse_gethiddenproperty_raw(instance, name)
+    if value == nil then return nil, false end
+    if kind == 12 then return Vector3.new(value, second, third), hidden == true end
+    if kind == 17 or kind == 18 then return Color3.new(value, second, third), hidden == true end
+    return value, hidden == true
+end
+publish("getproperties", function(instance)
+    assert(typeof(instance) == "Instance", "getproperties expects an Instance")
+    local result = {}
+    for _, name in ipairs(split_property_names(__synx_property_names(instance))) do
+        local ok, value = pcall(function() return instance[name] end)
+        if ok and value ~= nil then
+            result[name] = value
+        else
+            local hidden_value = read_hidden(instance, name)
+            if hidden_value ~= nil then result[name] = hidden_value end
+        end
+    end
+    return result
+end)
+get_properties = getproperties
+
+publish("gethiddenproperties", function(instance)
+    assert(typeof(instance) == "Instance", "gethiddenproperties expects an Instance")
+    local result = {}
+    for _, name in ipairs(split_property_names(__synx_property_names(instance))) do
+        local readable = pcall(function() return instance[name] end)
+        if not readable then
+            local value, hidden = read_hidden(instance, name)
+            result[name] = value ~= nil and value or false
+        end
+    end
+    return result
+end)
+get_hidden_properties = gethiddenproperties
+
+publish("getallthreads", function(...) return synx.native("getallthreads", ...) end)
+get_all_threads = getallthreads"#;
+
+/// Heap reference searches.
+///
+/// Startup stage `references_api`; the shared prelude state is in scope.
+pub(crate) const PRELUDE_REFERENCES_SOURCE: &str = r#"local function references_to(target)
+    local result, seen = {}, setmetatable({}, { __mode = "k" })
+    local ok, values = pcall(getgc, true)
+    if ok and type(values) == "table" then
+        for _, value in ipairs(values) do
+            if type(value) == "table" and not seen[value] then
+                local holds = false
+                for key, item in next, value do
+                    if rawequal(key, target) or rawequal(item, target) then holds = true; break end
+                end
+                if not holds then
+                    local mt_ok, mt = pcall(getrawmetatable, value)
+                    if mt_ok and rawequal(mt, target) then holds = true end
+                end
+                if holds then seen[value] = true; result[#result + 1] = value end
+            end
+        end
+    end
+    local fn_ok, functions = pcall(getgc, false)
+    if fn_ok and type(functions) == "table" then
+        for _, fn in ipairs(functions) do
+            if type(fn) == "function" and fn ~= target and not seen[fn] then
+                local up_ok, upvalues = pcall(debug.getupvalues, fn)
+                if up_ok and type(upvalues) == "table" then
+                    for _, item in next, upvalues do
+                        if rawequal(item, target) then
+                            seen[fn] = true; result[#result + 1] = fn; break
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return result
+end
+publish("getfunctionreferences", function(target)
+    assert(type(target) == "function", "getfunctionreferences expects a function")
+    return references_to(target)
+end)
+get_function_references = getfunctionreferences
+publish("getobjectreferences", function(target)
+    assert(type(target) ~= "number", "getobjectreferences does not accept numbers")
+    return references_to(target)
+end)
+get_object_references = getobjectreferences"#;
+
 #[cfg(test)]
 mod tests {
     use super::{is_data_model, lua_number};

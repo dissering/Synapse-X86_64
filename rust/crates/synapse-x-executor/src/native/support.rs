@@ -16,6 +16,7 @@ pub(crate) const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
 pub(crate) const SET_FIELD_RVA: usize = 0x236_4694;
 pub(crate) const CREATE_TABLE_RVA: usize = 0x236_5184;
 pub(crate) const SET_TABLE_RVA: usize = 0x236_4756;
+pub(crate) const SET_METATABLE_RVA: usize = 0x236_5e24;
 pub(crate) const LUA_GLOBALSINDEX: i32 = -10002;
 pub(crate) const ERROR_SENTINEL: i32 = -2;
 pub(crate) const TAG_MASK: u32 = 0x0f;
@@ -59,6 +60,10 @@ pub(crate) fn install(image: usize, lua_state: usize) -> Result<(), String> {
 }
 
 pub(crate) fn image() -> usize { IMAGE_BASE.load(Ordering::Acquire) }
+
+pub(crate) fn executor_globals() -> Option<usize> {
+    Some(EXECUTOR_GLOBALS.load(Ordering::Acquire)).filter(|&table| table != 0)
+}
 
 pub(crate) fn cell_tag(cell: &Cell) -> u32 {
     u32::from_le_bytes(cell[12..16].try_into().unwrap()) & TAG_MASK
@@ -162,13 +167,42 @@ pub(crate) fn lookup_number_field(table: usize, index: usize) -> Option<(usize, 
     lookup_object_field(table, (index as f64).to_bits() as usize, TAG_NUMBER)
 }
 
+/// One `next(table, key)` step, so callers can walk a live table without
+/// exposing its internal nodes.
+pub(crate) fn next_entry(lua_state: usize, table: usize, key: &Cell)
+    -> Result<Option<(Cell, Cell)>, usize> {
+    let Some(next) = global_function(lua_state, "next") else { return Ok(None); };
+    let count = call_lua(lua_state, next, &[table_cell(table), *key])?;
+    if count == 0 { return Ok(None); }
+    let Some(key) = result_cell(lua_state, 0).filter(|cell| cell_tag(cell) != TAG_NIL)
+        else { return Ok(None); };
+    let value = result_cell(lua_state, 1).unwrap_or_else(nil_cell);
+    Ok(Some((key, value)))
+}
+
 pub(crate) fn global_value(lua_state: usize, name: &str) -> Option<Cell> {
     let globals = match EXECUTOR_GLOBALS.load(Ordering::Acquire) {
         0 => read_ptr(lua_state + LS_GLOBALS)?,
         saved => saved,
     };
-    if !is_table_object(globals) { return None; }
-    let mut table = globals;
+    table_global_value(globals, name)
+}
+
+/// Resolves `name` the way a chunk global read does: the per-script view
+/// first, then the shared executor table.
+pub(crate) fn script_global_value(lua_state: usize, name: &str) -> Option<Cell> {
+    let script = guest::env_native::script_environment();
+    if script != 0 {
+        if let Some(value) = table_global_value(script, name) { return Some(value); }
+    }
+    global_value(lua_state, name)
+}
+
+/// Resolves `name` from `table` through its `__index` table chain, the way a
+/// Lua global read resolves from a chunk environment.
+pub(crate) fn table_global_value(table: usize, name: &str) -> Option<Cell> {
+    if !is_table_object(table) { return None; }
+    let mut table = table;
     for _ in 0..MAX_GLOBAL_CHAIN {
         if let Some((value, tag)) = lookup_string_field(table, name) {
             if tag & TAG_MASK != TAG_NIL { return Some(cell_from(value, tag)); }
@@ -243,6 +277,65 @@ pub(crate) fn push_number(lua_state: usize, value: f64) -> i32 {
 
 pub(crate) fn push_nil(lua_state: usize) -> i32 {
     if push_cell(lua_state, &nil_cell()) { 1 } else { 0 }
+}
+
+/// Creates a table with the requested weak mode, as
+/// `setmetatable({}, {__mode=mode})`.
+pub(crate) fn create_weak_table(lua_state: usize, mode: &str) -> Option<usize> {
+    let image = IMAGE_BASE.load(Ordering::Acquire);
+    if image == 0 { return None; }
+    type Create = unsafe extern "sysv64" fn(usize, i32, i32);
+    type SetField = unsafe extern "sysv64" fn(usize, i32, *const c_char);
+    type SetMetatable = unsafe extern "sysv64" fn(usize, i32) -> i32;
+    let create: Create = unsafe { std::mem::transmute(image + CREATE_TABLE_RVA) };
+    let set_field: SetField = unsafe { std::mem::transmute(image + SET_FIELD_RVA) };
+    let set_metatable: SetMetatable = unsafe { std::mem::transmute(image + SET_METATABLE_RVA) };
+    let top = read_ptr(lua_state + LS_TOP)?;
+    let built = (|| -> Option<()> {
+        guest::exec::with_guest_fs(|| unsafe {
+            create(lua_state, 0, 0);
+            create(lua_state, 0, 0);
+        });
+        if crate::native::fs::push_bytes(lua_state, mode.as_bytes()) != 1 { return None; }
+        guest::exec::with_guest_fs(|| unsafe {
+            set_field(lua_state, -2, c"__mode".as_ptr());
+            set_metatable(lua_state, -2);
+        });
+        Some(())
+    })();
+    let _ = write_ptr(lua_state + LS_TOP, top);
+    built.and(read_ptr(top).filter(|&p| is_table_object(p)))
+}
+
+pub(crate) fn create_weak_key_table(lua_state: usize) -> Option<usize> {
+    create_weak_table(lua_state, "k")
+}
+
+pub(crate) fn set_metatable(lua_state: usize, object: &Cell, metatable: &Cell) -> bool {
+    let image = IMAGE_BASE.load(Ordering::Acquire);
+    if image == 0 { return false; }
+    type SetMetatable = unsafe extern "sysv64" fn(usize, i32) -> i32;
+    let set: SetMetatable = unsafe { std::mem::transmute(image + SET_METATABLE_RVA) };
+    let Some(top) = read_ptr(lua_state + LS_TOP) else { return false; };
+    if !write_raw(top, object) || !write_raw(top + TVALUE_STRIDE, metatable)
+        || !write_ptr(lua_state + LS_TOP, top + 2 * TVALUE_STRIDE) { return false; }
+    guest::exec::with_guest_fs(|| unsafe { set(lua_state, -2); });
+    let _ = write_ptr(lua_state + LS_TOP, top);
+    true
+}
+
+pub(crate) fn current_closure(lua_state: usize) -> Option<usize> {
+    let call_info = read_ptr(lua_state + guest::layout::LS_CALL_INFO)?;
+    let slot = read_ptr(call_info + 0x10).filter(|&p| guest::memory::plausible_ptr(p))?;
+    let stack = read_ptr(lua_state + guest::layout::LS_STACK)?;
+    let top = read_ptr(lua_state + guest::layout::LS_TOP)?;
+    if slot < stack || slot >= top || (slot - stack) % TVALUE_STRIDE != 0 { return None; }
+    if read_u32(slot + 12)? != 7 { return None; }
+    read_ptr(slot).filter(|&p| guest::memory::plausible_ptr(p))
+}
+
+pub(crate) fn upvalue(closure: usize, index: usize) -> Option<Cell> {
+    read_cell(closure.checked_add(0x30)?.checked_add(index.checked_mul(TVALUE_STRIDE)?)?)
 }
 
 pub(crate) fn set_field_value(lua_state: usize, table: usize, name: &str,
@@ -349,32 +442,16 @@ impl Callbacks {
         Some(Self { page: ThunkPage::new()?, error_target })
     }
 
+    pub(crate) fn thunk(&mut self, inner: unsafe extern "sysv64" fn(usize) -> i32)
+        -> Option<usize> {
+        self.page.callback_with_error(inner as *const () as usize,
+            self.error_target, ERROR_SENTINEL)
+    }
+
     pub(crate) fn closure(&mut self, lua_state: usize, name: &CStr,
         inner: unsafe extern "sysv64" fn(usize) -> i32, upvalues: &[Cell]) -> Option<usize> {
-        let thunk = self.page.callback_with_error(inner as *const () as usize,
-            self.error_target, ERROR_SENTINEL)?;
-        let callback: unsafe extern "sysv64" fn(usize) -> i32 = unsafe { std::mem::transmute(thunk) };
-        let image = IMAGE_BASE.load(Ordering::Acquire);
-        let continuation = crate::native::newcclosure::yieldable_continuation();
-        if image == 0 || continuation == 0 { return None; }
-        let slot = read_ptr(lua_state + LS_TOP).filter(|&p| plausible_ptr(p))?;
-        let mut top = slot;
-        for cell in upvalues {
-            if top.checked_add(TVALUE_STRIDE).is_none_or(|next| {
-                read_ptr(lua_state + LS_STACK_LAST).is_none_or(|last| next > last)
-            }) { return None; }
-            if !write_raw(top, cell) || !write_ptr(lua_state + LS_TOP, top + TVALUE_STRIDE) {
-                return None;
-            }
-            top += TVALUE_STRIDE;
-        }
-        guest::exec::with_guest_fs(|| unsafe {
-            let push: unsafe extern "sysv64" fn(usize,
-                unsafe extern "sysv64" fn(usize) -> i32, *const c_char, i32, usize) =
-                std::mem::transmute(image + PUSH_CCLOSURE_RVA);
-            push(lua_state, callback, name.as_ptr(), upvalues.len() as i32, continuation);
-        });
-        read_ptr(slot).filter(|&p| plausible_ptr(p))
+        let thunk = self.thunk(inner)?;
+        push_closure(lua_state, thunk, name, upvalues)
     }
 
     pub(crate) fn publish(&mut self, lua_state: usize, name: &str,
@@ -389,6 +466,53 @@ impl Callbacks {
         });
         Some(closure)
     }
+}
+
+/// Pushes a C closure over `upvalues` using an already-emitted thunk.
+pub(crate) fn push_closure(lua_state: usize, thunk: usize, name: &CStr,
+    upvalues: &[Cell]) -> Option<usize> {
+    let image = IMAGE_BASE.load(Ordering::Acquire);
+    let continuation = crate::native::newcclosure::yieldable_continuation();
+    if image == 0 || continuation == 0 { return None; }
+    let slot = read_ptr(lua_state + LS_TOP).filter(|&p| plausible_ptr(p))?;
+    let last = read_ptr(lua_state + LS_STACK_LAST)?;
+    let mut top = slot;
+    for cell in upvalues {
+        if top.checked_add(TVALUE_STRIDE).is_none_or(|next| next > last) { return None; }
+        if !write_raw(top, cell) || !write_ptr(lua_state + LS_TOP, top + TVALUE_STRIDE) {
+            return None;
+        }
+        top += TVALUE_STRIDE;
+    }
+    let callback: unsafe extern "sysv64" fn(usize) -> i32 = unsafe { std::mem::transmute(thunk) };
+    guest::exec::with_guest_fs(|| unsafe {
+        let push: unsafe extern "sysv64" fn(usize,
+            unsafe extern "sysv64" fn(usize) -> i32, *const c_char, i32, usize) =
+            std::mem::transmute(image + PUSH_CCLOSURE_RVA);
+        push(lua_state, callback, name.as_ptr(), upvalues.len() as i32, continuation);
+    });
+    read_ptr(slot).filter(|&p| plausible_ptr(p))
+}
+
+/// Roots a value under a fresh keepalive key, returned for later release.
+pub(crate) fn keep(lua_state: usize, cell: &Cell) -> Option<u64> {
+    let table = KEEPALIVE.load(Ordering::Acquire);
+    if table == 0 { return None; }
+    let key = NEXT_KEEPALIVE_KEY.fetch_add(1, Ordering::Relaxed);
+    set_table_value(lua_state, &table_cell(table), &number_cell(key as f64), cell)
+        .then_some(key)
+}
+
+pub(crate) fn kept(key: u64) -> Option<Cell> {
+    let table = KEEPALIVE.load(Ordering::Acquire);
+    if table == 0 { return None; }
+    lookup_number_field(table, key as usize).map(|(value, tag)| cell_from(value, tag))
+}
+
+pub(crate) fn release(lua_state: usize, key: u64) -> bool {
+    let table = KEEPALIVE.load(Ordering::Acquire);
+    if table == 0 { return false; }
+    set_table_value(lua_state, &table_cell(table), &number_cell(key as f64), &nil_cell())
 }
 
 /// Roots a value for the rest of the session.

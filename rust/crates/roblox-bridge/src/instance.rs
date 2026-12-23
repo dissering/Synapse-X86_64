@@ -117,6 +117,13 @@ impl Instance {
         self.0.children.borrow().clone()
     }
 
+    /// Stored reflected property names, sorted for deterministic walks.
+    pub fn property_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.0.properties.borrow().keys().cloned().collect();
+        names.sort();
+        names
+    }
+
     /// Bound real-process address (0 when virtual only).
     pub fn real_address(&self) -> usize {
         self.0.real_address.get()

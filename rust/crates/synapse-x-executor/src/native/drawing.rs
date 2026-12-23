@@ -633,3 +633,168 @@ pub fn stop() {
                                                   
      
  
+
+/// Former `-- @wrapper drawing.WRAPPER` block, now owned by this module.
+pub(crate) const WRAPPER_SOURCE: &str = r#"local native_new = __synx_drawing_new
+local native_set = __synx_drawing_set
+local native_remove = __synx_drawing_remove
+local native_clear = __synx_drawing_clear
+local live = {}
+local methods = {}
+function methods:Destroy()
+    local state = live[self]
+    if state then
+        assert(native_remove(state.id), "Drawing object could not be removed")
+        live[self] = nil
+    end
+end
+methods.Remove = methods.Destroy
+local mt = {
+    __index = function(self, key)
+        if key == "__OBJECT_EXISTS" then return live[self] ~= nil end
+        if methods[key] then return methods[key] end
+        local state = live[self]
+        assert(state, "Drawing object was destroyed")
+        local value = state.properties[key]
+        assert(value ~= nil, "unsupported Drawing property: " .. tostring(key))
+        return value
+    end,
+    __newindex = function(self, key, value)
+        local state = live[self]
+        assert(state, "Drawing object was destroyed")
+        local t = typeof(value)
+        if key == "TextBounds" then
+            assert(t == "Vector2", "unsupported Drawing property: TextBounds")
+            state.properties.TextBounds = value
+            return
+        elseif key == "Center" or key == "Outline" then
+            assert(t == "boolean", "unsupported Drawing property: " .. tostring(key))
+            state.properties[key] = value
+            return
+        elseif key == "Font" then
+            assert(t == "number", "unsupported Drawing property: " .. tostring(key))
+            state.properties[key] = value
+            return
+        elseif key == "OutlineColor" then
+            assert(t == "Color3", "unsupported Drawing property: " .. tostring(key))
+            state.properties[key] = value
+            return
+        end
+        local ok
+        if t == "Vector2" then
+            ok = native_set(state.id, key, value.X, value.Y)
+        elseif t == "Color3" then
+            ok = native_set(state.id, key, value.R, value.G, value.B)
+        else
+            ok = native_set(state.id, key, value)
+        end
+        assert(ok, "unsupported Drawing property: " .. tostring(key))
+        state.properties[key] = value
+    end,
+}
+Drawing = Drawing or {}
+Drawing.Fonts = { UI = 0, System = 1, Plex = 2, Monospace = 3 }
+function Drawing.new(kind)
+    local id = native_new(kind)
+    assert(id, "Drawing kind is not rendered: " .. tostring(kind))
+    local object = setmetatable({}, mt)
+    local properties = {
+        Visible = false, Color = Color3.new(1, 1, 1), Transparency = 1, ZIndex = 1,
+    }
+    if kind == "Square" or kind == "Rectangle" then
+        properties.Position = Vector2.new(0, 0)
+        properties.Size = Vector2.new(0, 0)
+        properties.Filled = false
+        properties.Thickness = 1
+    elseif kind == "Line" then
+        properties.From = Vector2.new(0, 0)
+        properties.To = Vector2.new(0, 0)
+        properties.Thickness = 1
+    elseif kind == "Circle" then
+        properties.Position = Vector2.new(0, 0)
+        properties.Radius = 0
+        properties.NumSides = 64
+        properties.Filled = false
+        properties.Thickness = 1
+    elseif kind == "Text" then
+        properties.Position = Vector2.new(0, 0)
+        properties.Text = ""
+        properties.TextBounds = Vector2.new(0, 0)
+        properties.Size = 14
+        properties.Center = false
+        properties.Font = 0
+        properties.Outline = false
+        properties.OutlineColor = Color3.new(0, 0, 0)
+    elseif kind == "Image" then
+        properties.Position = Vector2.new(0, 0)
+        properties.Size = Vector2.new(0, 0)
+        properties.Data = ""
+    elseif kind == "Triangle" or kind == "Quad" then
+        properties.PointA = Vector2.new(0, 0)
+        properties.PointB = Vector2.new(0, 0)
+        properties.PointC = Vector2.new(0, 0)
+        if kind == "Quad" then properties.PointD = Vector2.new(0, 0) end
+        properties.Filled = false
+        properties.Thickness = 1
+    end
+    live[object] = { id = id, properties = properties }
+    return object
+end
+function isrenderobj(object) return live[object] ~= nil end
+function getrenderproperty(object, property)
+    assert(isrenderobj(object), "not a Drawing object")
+    return object[property]
+end
+function setrenderproperty(object, property, value)
+    assert(isrenderobj(object), "not a Drawing object")
+    object[property] = value
+end
+function cleardrawcache()
+    assert(native_clear(), "Drawing cache could not be cleared")
+    live = {}
+end"#;
+
+/// The `Drawing` table and its forwards.
+///
+/// Startup stage `drawing_api`; the shared prelude state is in scope.
+pub(crate) const PRELUDE_API_SOURCE: &str = r#"Drawing = {}
+Drawing.Fonts = {
+    UI = 0,
+    System = 1,
+    Plex = 2,
+    Monospace = 3,
+}
+Drawing.new = mark_forwarder(function(kind)
+    return synx.native("drawing_new", kind)
+end)
+publish("cleardrawcache", function()
+    return synx.native("cleardrawcache")
+end)
+publish("isrenderobj", function(object)
+    return synx.native("isrenderobj", object)
+end)
+publish("getrenderproperty", function(object, property)
+    return synx.native("getrenderproperty", object, property)
+end)
+publish("setrenderproperty", function(object, property, value)
+    return synx.native("setrenderproperty", object, property, value)
+end)"#;
+
+#[cfg(test)]
+mod tests {
+    use super::WRAPPER_SOURCE;
+
+    #[test]
+    fn wrapper_source_keeps_the_drawing_contract() {
+        for needle in [
+            "Drawing = Drawing or {}",
+            "Drawing.Fonts = { UI = 0, System = 1, Plex = 2, Monospace = 3 }",
+            "Drawing object was destroyed",
+            "unsupported Drawing property: ",
+            "Drawing cache could not be cleared",
+        ] {
+            assert!(WRAPPER_SOURCE.contains(needle), "drawing wrapper lost {needle:?}");
+        }
+        crate::scripts::luau::compile(WRAPPER_SOURCE).expect("drawing wrapper source compiles");
+    }
+}

@@ -18,7 +18,6 @@ On first launch Synapse X writes a default `%LOCALAPPDATA%\Synapse X\theme\theme
 | Section | Window |
 | --- | --- |
 | `SynapseX` | Editor / main window |
-| `AccountKeyPrompt` | Account Key window |
 | `ScriptHub` | Script Hub |
 | `Options` | Options |
 | `ClientManager` | Client Manager |

@@ -151,6 +151,7 @@ function clearqueueonteleport() syn_calls[#syn_calls + 1] = {"clear_teleport"}; 
 function request(options) syn_calls[#syn_calls + 1] = {"request", options}; return { ok = true } end
 
 local syn_crypt_legacy = crypt
+-- @@INSERT_PROTO_HELPERS@@
 -- @@INSERT_PRELUDE_SYN@@
 local syn_before_proto = rawget(env, "syn")
 -- @@INSERT_PROTO_SYN@@

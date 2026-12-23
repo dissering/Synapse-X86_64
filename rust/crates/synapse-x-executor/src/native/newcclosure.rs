@@ -212,6 +212,13 @@ unsafe extern "sysv64" fn newcclosure(lua_state: usize) -> i32 {
     let push: unsafe extern "sysv64" fn(usize, unsafe extern "sysv64" fn(usize) -> i32, *const c_char, i32, usize) =
         unsafe { std::mem::transmute(image + PUSH_CCLOSURE_RVA) };
     unsafe { push(lua_state, synapse_newcclosure_forward, name, 1, continuation) };
+    // isnewcclosure lives in debug.rs; mark the result here so the Lua wrapper
+    // no longer has to.
+    if let Some(result) = read_ptr(lua_state + LS_TOP)
+        .and_then(|top| top.checked_sub(TVALUE_STRIDE))
+        .and_then(crate::native::support::read_cell) {
+        let _ = crate::native::debug::mark_new_cclosure(lua_state, &result);
+    }
     1
 }
 

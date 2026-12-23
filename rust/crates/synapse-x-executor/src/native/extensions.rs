@@ -10,6 +10,8 @@ use guest::layout::{LS_BASE, LS_TOP, TAG_BOOLEAN, TAG_NUMBER, TAG_STRING, TSTRIN
     TSTRING_LEN, TVALUE_STRIDE};
 use guest::memory::{plausible_ptr, read_ptr, read_raw, read_u32, write_ptr, write_raw};
 
+use crate::native::support;
+
 const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
 const SET_FIELD_RVA: usize = 0x236_4694;
 const LUA_GLOBALSINDEX: i32 = -10002;
@@ -519,6 +521,69 @@ unsafe extern "sysv64" fn abs_makefolder_raw(lua_state: usize) -> i32 {
     push_string_result(lua_state, result)
 }
 
+// Every entry republishes the target's own function object under the alias
+// name, so `clonereference == cloneref` and the rest stay identity-equal.
+// Targets are resolved in order, so a later entry may alias an earlier one.
+const EXTENSION_ALIASES: &[(&str, &str)] = &[
+    ("getsignalwhitelist", "__synx_signal_whitelist_raw"),
+    ("getsignalarguments", "__synx_signal_arguments_raw"),
+    ("isparallel", "__synx_is_parallel_raw"),
+    ("getdeletedactors", "__synx_get_deleted_actors_raw"),
+    ("setcallbackvalue", "__synx_callback_set_raw"),
+    ("getcallbackvalue", "__synx_callback_get_raw"),
+    ("getcallbackthread", "__synx_callback_thread_raw"),
+    ("can_signal_replicate", "cansignalreplicate"),
+    ("get_signal_arguments_info", "getsignalargumentsinfo"),
+    ("get_signal_arguments", "getsignalarguments"),
+    ("is_parallel", "isparallel"),
+    ("checkparallel", "isparallel"),
+    ("get_deleted_actors", "getdeletedactors"),
+    ("clonereference", "cloneref"),
+    ("compareclosures", "comparefunctions"),
+    ("comparefunction", "comparefunctions"),
+    ("clear_draw_cache", "cleardrawcache"),
+    ("create_comm_channel", "createcommchannel"),
+    ("get_comm_channel", "getcommchannel"),
+    ("gethiddenprop", "gethiddenproperty"),
+    ("get_hidden_prop", "gethiddenproperty"),
+    ("get_hidden_property", "gethiddenproperty"),
+    ("sethiddenprop", "sethiddenproperty"),
+    ("set_hidden_prop", "sethiddenproperty"),
+    ("set_hidden_property", "sethiddenproperty"),
+    ("get_render_property", "getrenderproperty"),
+    ("set_render_property", "setrenderproperty"),
+    ("isrenderobject", "isrenderobj"),
+    ("is_render_obj", "isrenderobj"),
+    ("getreferencedby", "getobjectreferences"),
+    ("getreferences", "getobjectreferences"),
+    ("runfile", "dofile"),
+    ("set_stack_hidden", "setstackhidden"),
+    ("is_stack_hidden", "isstackhidden"),
+    ("iscustomcclosure", "isnewcclosure"),
+    ("isexecutorfunction", "isexecutorclosure"),
+    ("getfriends", "getconnections"),
+    ("get_signal_cons", "getconnections"),
+    ("setcallbackmember", "setcallbackvalue"),
+    ("set_callback_value", "setcallbackvalue"),
+    ("set_callback_member", "setcallbackvalue"),
+    ("getcallbackmember", "getcallbackvalue"),
+    ("get_callback_value", "getcallbackvalue"),
+    ("get_callback_member", "getcallbackvalue"),
+    ("get_callback_thread", "getcallbackthread"),
+];
+
+fn install_extension_aliases(lua_state: usize) -> i32 {
+    for (alias, target) in EXTENSION_ALIASES {
+        let Some(value) = support::global_value(lua_state, target) else { return 0; };
+        if !support::publish_value(lua_state, alias, &value) { return 0; }
+    }
+    0
+}
+
+unsafe extern "sysv64" fn install_extension_aliases_native(lua_state: usize) -> i32 {
+    install_extension_aliases(lua_state)
+}
+
 pub fn register() -> Result<(), String> {
     let snapshot = guest::exec::ready_snapshot()?;
     crate::communication::error::clear();
@@ -538,6 +603,7 @@ pub fn register() -> Result<(), String> {
             (c"__synx_abs_makefolder_raw", abs_makefolder_raw),
             (c"__synx_report_script_error_raw", report_script_error_raw),
             (c"__synx_console_enabled_raw", console_enabled_raw),
+            (c"__synx_install_extension_aliases_raw", install_extension_aliases_native),
         ] {
             push(snapshot.lua_state, callback, name.as_ptr(), 0, 0);
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());
@@ -545,3 +611,136 @@ pub fn register() -> Result<(), String> {
         Ok(())
     })
 }
+
+/// Debug extension forwards installed into `synx` and `debug`.
+///
+/// Startup stage `extensions_api`; the shared prelude state is in scope.
+pub(crate) const PRELUDE_API_SOURCE: &str = r#"do
+    local extensions = {
+        getupvalue = "getupvalue",
+        getconstant = "getconstant",
+        getconstants = "getconstants",
+        setconstant = "setconstant",
+        getproto = "getproto",
+        getprotos = "getprotos",
+        getstack = "getstack",
+        setstack = "setstack",
+        getupvalues = "getupvalues",
+        setupvalue = "setupvalue",
+        getinfo = "getinfo",
+    }
+    for exposed, native_name in pairs(extensions) do
+        local function_ = function(...)
+            return synx.native(native_name, ...)
+        end
+        mark_forwarder(function_)
+        synx[exposed] = function_
+
+
+        pcall(rawset, debug, exposed, function_)
+    end
+end"#;
+
+#[cfg(test)]
+mod tests {
+    use super::EXTENSION_ALIASES;
+    use std::collections::HashSet;
+
+    #[test]
+    fn aliases_are_unique_and_never_shadow_their_target() {
+        let mut names = HashSet::new();
+        for (alias, target) in EXTENSION_ALIASES {
+            assert_ne!(alias, target);
+            assert!(!alias.is_empty() && !target.is_empty());
+            assert!(names.insert(*alias), "duplicate alias {alias}");
+        }
+    }
+
+    #[test]
+    fn an_alias_that_targets_another_alias_reads_it_after_publication() {
+        let mut published: HashSet<&str> = HashSet::new();
+        for (alias, target) in EXTENSION_ALIASES {
+            if EXTENSION_ALIASES.iter().any(|(other, _)| other == target) {
+                assert!(published.contains(target),
+                    "alias {alias} reads {target} before it is published");
+            }
+            published.insert(*alias);
+        }
+    }
+}
+
+/// Former `-- @wrapper extensions.WRAPPER` block, now owned by this module.
+pub(crate) const WRAPPER_SOURCE: &str = r#"-- Signal metadata now lives in the signal_info native module; the asserts
+-- stay here so the RBXScriptSignal error text is unchanged.
+__synx_signal_info_init_raw(__synx_signal_layout_raw)
+function cansignalreplicate(signal)
+    assert(typeof(signal) == "RBXScriptSignal", "cansignalreplicate expects an RBXScriptSignal")
+    return __synx_can_signal_replicate_raw(signal)
+end
+function getsignalargumentsinfo(signal)
+    assert(typeof(signal) == "RBXScriptSignal", "getsignalargumentsinfo expects an RBXScriptSignal")
+    return __synx_signal_arguments_info_raw(signal)
+end
+local extension_env = getgenv()
+local extension_raw_getenv = extension_env
+local function extension_require(name)
+    local value = rawget(extension_raw_getenv, name)
+    assert(type(value) == "function", "native extension is unavailable: " .. tostring(name))
+    return value
+end
+
+------------------------------------------------------------------------
+-- simple aliases and small pure-Lua APIs
+------------------------------------------------------------------------
+GetObjects = function(instance, asset)
+    assert(typeof(instance) == "Instance", "GetObjects expects an Instance")
+    assert(type(asset) == "string", "GetObjects expects an asset string")
+    local service = game:GetService("InsertService")
+    local container = service:LoadLocalAsset(asset)
+    if type(container) == "string" then error(container, 2) end
+    assert(typeof(container) == "Instance", "GetObjects could not load the asset")
+    return { container }
+end
+do
+    local previous_getobjects = getobjects
+    function getobjects(asset)
+        if type(asset) == "number" and asset == asset and asset ~= math.huge
+            and asset ~= -math.huge and asset == math.floor(asset) then
+            asset = "rbxassetid://" .. string.format("%.0f", asset)
+        end
+        assert(type(asset) == "string", "getobjects expects an asset string")
+        return previous_getobjects(asset)
+    end
+end
+__synx_install_closure_helpers_raw()
+
+------------------------------------------------------------------------
+-- callbacks and event members
+------------------------------------------------------------------------
+__synx_callback_extension_init_raw(__synx_callback_get_base_raw)
+__synx_install_extension_aliases_raw()
+__synx_install_alias_rows_raw()
+------------------------------------------------------------------------
+-- actors and LuaStateProxy
+------------------------------------------------------------------------
+__synx_install_luastate_proxy_raw()
+
+------------------------------------------------------------------------
+-- compression
+------------------------------------------------------------------------
+__synx_install_codec_aliases_raw()
+
+------------------------------------------------------------------------
+-- filesystem extras and file dialogs
+------------------------------------------------------------------------
+------------------------------------------------------------------------
+-- HTTP aliases and legacy wrappers
+------------------------------------------------------------------------
+__synx_install_http_aliases_raw()
+
+------------------------------------------------------------------------
+-- saveplace
+------------------------------------------------------------------------
+
+            
+                                                                        "#;

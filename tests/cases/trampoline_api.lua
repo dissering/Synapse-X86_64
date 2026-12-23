@@ -71,6 +71,7 @@ rawset(getgenv(), "syn", {})
 
 
 -- @@INSERT_PROTO_TRAMPOLINE@@
+-- @@INSERT_PROTO_HELPERS@@
 -- @@INSERT_PROTO_SYN@@
 
 

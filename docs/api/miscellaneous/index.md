@@ -49,7 +49,7 @@ The `syn` V3 namespace mirrors several of these (`syn.write_clipboard`,
 | --- | --- | --- | --- |
 | `queue_on_teleport` | `queue_on_teleport(source: string): ()` | Queues a script to run after the next teleport. Aliases: `queueonteleport`, `queue_teleport`, `queueteleport`. | existing |
 | `clearqueueonteleport` | `clearqueueonteleport(): ()` | Clears the teleport queue. Aliases: `clear_teleport_queue`, `clearteleportqueue`. | existing |
-| `saveinstance` | `saveinstance(path: string): ()` | Serializes the game to an `.rbxlx` file at a workspace path. | partial |
+| `saveinstance` | `saveinstance(options?: string \| Instance \| table, more_options?: table): ()` | Serializes the game (or one Instance) to RBXLX in the workspace. | partial |
 | `saveplace` | `saveplace(path: string): ()` | Saves the place; forwards to `saveinstance`. | partial |
 
 ### Threads and globals
@@ -73,8 +73,17 @@ print(getclipboard()) -- hello from Synapse X
 ## Notes
 
 **partial** entries: `setrbxclipboard` is an alias of `setclipboard` here, with
-no separate Studio clipboard, and `saveinstance` / `saveplace` take a path
-string only rather than an instance/options form.
+no separate Studio clipboard. `saveinstance` accepts a path string, an
+Instance, an options table or an instance list, but only the options this
+native port implements take effect; the rest are accepted and ignored.
+
+`saveinstance` is this project's own Rust serializer
+(`rust/crates/synapse-x-executor/src/native/saveinstance.rs`): it walks the
+DataModel through the executor API and writes RBXLX into the workspace. Option
+names are case-insensitive and keep their aliases (`FileName` -> `FilePath`,
+`noscripts` -> scripts off, `timeout`, ...). The save is bounded in depth, node
+count and output size, and fails closed on malformed data. It no longer bundles
+UniversalSynSaveInstance; `NOTICE.txt` records the retirement.
 
 `request` is documented with the WebSocket functions under [HTTP and WebSocket](../http-websocket/index.md).
 

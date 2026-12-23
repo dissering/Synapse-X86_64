@@ -20,15 +20,7 @@ use std::sync::atomic::Ordering as AtomicOrdering;
 
                                                                           
                                                                                
-const ENV_SOURCE: &str = include_str!(concat!(env!("OUT_DIR"), "/init.lua"));
-const BOOTSTRAP_MARKER: &str = "-- @section bootstrap";
-const PRELUDE_MARKER: &str = "-- @section prelude";
-const POST_HTTP_MARKER: &str = "-- @section post-http";
-const HTTPGET_GUARD_MARKER: &str = "-- @section httpget-guard";
-const RUNTIME_WRAPPERS_MARKER: &str = "-- @section runtime-wrappers";
 
-static PRELUDE_BYTECODE: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
-static BOOTSTRAP_BYTECODE: OnceLock<Result<Vec<Vec<u8>>, String>> = OnceLock::new();
 static POST_HTTP_BYTECODE: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
 static HTTPGET_GUARD_BYTECODE: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
 static HARDWARE_ID_BYTECODE: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
@@ -38,16 +30,27 @@ static ENV_PROGRESS: Mutex<Option<(u64, u8)>> = Mutex::new(None);
 static SKIP_ENVIRONMENT: AtomicBool = AtomicBool::new(false);
 pub(crate) const ENVIRONMENT_STAGE_COUNT: u8 = 15;
 
+/// Largest script or file payload the executor accepts anywhere: the control
+/// pipe source frame, the filesystem argument/data paths and the teleport
+/// queue all share it. Lengths cross the wire as u32, so the cap must stay
+/// comfortably inside that range.
+pub(crate) const MAX_SCRIPT_BYTES: usize = 256 * 1024 * 1024;
+
+const _: () = {
+    assert!(MAX_SCRIPT_BYTES <= u32::MAX as usize);
+    // Half the wire range stays free: a length plus framing arithmetic cannot
+    // wrap, and a truncated or corrupt length is still refused downstream.
+    assert!(MAX_SCRIPT_BYTES <= u32::MAX as usize / 2);
+};
+
 const RUNTIME_WRAPPER_NAMES: &[&str] = &[
     "actor.WRAPPER",
     "callback.WRAPPER",
     "click.WRAPPER",
     "crypto.WRAPPER",
-    "debug.WRAPPER",
     "drawing.WRAPPER",
     "extensions.WRAPPER",
     "fflag.WRAPPER",
-    "fpscap.WRAPPER",
     "fs.LISTFILES_WRAPPER",
     "fs.LOADSTRING_WRAPPER",
     "function_hash.WRAPPER",
@@ -58,13 +61,41 @@ const RUNTIME_WRAPPER_NAMES: &[&str] = &[
     "metamethod.WRAPPER",
     "misc.WRAPPER",
     "origin.WRAPPER",
-    "proto_hook.WRAPPER",
     "replication.WRAPPER",
     "regex.WRAPPER",
     "script_bytecode.WRAPPER",
     "signal.WRAPPER",
     "teleport.WRAPPER",
     "websocket.WRAPPER",
+];
+
+/// Wrappers whose source lives in the Rust module that owns them. They still
+/// run at their original point in the sequence: the stage machinery asks for
+/// them by name exactly as before.
+const OWNED_WRAPPERS: &[(&str, &str)] = &[
+    ("actor.WRAPPER", native::actor::WRAPPER_SOURCE),
+    ("callback.WRAPPER", native::callback::WRAPPER_SOURCE),
+    ("click.WRAPPER", native::click::WRAPPER_SOURCE),
+    ("crypto.WRAPPER", native::crypto::WRAPPER_SOURCE),
+    ("drawing.WRAPPER", native::drawing::WRAPPER_SOURCE),
+    ("extensions.WRAPPER", native::extensions::WRAPPER_SOURCE),
+    ("fflag.WRAPPER", native::fflag::WRAPPER_SOURCE),
+    ("fs.LISTFILES_WRAPPER", native::fs::LISTFILES_SOURCE),
+    ("fs.LOADSTRING_WRAPPER", native::fs::LOADSTRING_SOURCE),
+    ("function_hash.WRAPPER", native::function_hash::WRAPPER_SOURCE),
+    ("hidden.WRAPPER", native::hidden::WRAPPER_SOURCE),
+    ("http.WRAPPER", native::http::WRAPPER_SOURCE),
+    ("identity.WRAPPER", native::identity::WRAPPER_SOURCE),
+    ("interaction.WRAPPER", native::interaction::WRAPPER_SOURCE),
+    ("metamethod.WRAPPER", native::metatable::METAMETHOD_SOURCE),
+    ("misc.WRAPPER", native::misc::WRAPPER_SOURCE),
+    ("origin.WRAPPER", native::origin::WRAPPER_SOURCE),
+    ("regex.WRAPPER", native::regex::WRAPPER_SOURCE),
+    ("replication.WRAPPER", native::replication::WRAPPER_SOURCE),
+    ("script_bytecode.WRAPPER", native::script_bytecode::WRAPPER_SOURCE),
+    ("signal.WRAPPER", native::signal::WRAPPER_SOURCE),
+    ("teleport.WRAPPER", native::teleport::WRAPPER_SOURCE),
+    ("websocket.WRAPPER", native::websocket::WRAPPER_SOURCE),
 ];
 
 pub fn set_skip_environment(enabled: bool) {
@@ -75,51 +106,12 @@ pub(crate) fn environment_skipped() -> bool {
     SKIP_ENVIRONMENT.load(AtomicOrdering::SeqCst)
 }
 
-fn environment_section(start: &str, end: Option<&str>) -> Result<&'static str, String> {
-    let (_, after_start) = ENV_SOURCE.split_once(start)
-        .ok_or_else(|| format!("init.lua is missing {start}"))?;
-    let section = match end {
-        Some(end) => after_start.split_once(end)
-            .map(|(section, _)| section)
-            .ok_or_else(|| format!("init.lua is missing {end}"))?,
-        None => after_start,
-    };
-    let section = section.trim();
-    if section.is_empty() { return Err(format!("init.lua has an empty {start} section")); }
-    Ok(section)
-}
-
-fn bootstrap_bytecode() -> Result<&'static [Vec<u8>], String> {
-    match BOOTSTRAP_BYTECODE.get_or_init(|| {
-        let source = environment_section(BOOTSTRAP_MARKER, Some(PRELUDE_MARKER))?;
-        let chunks = source.split("-- @chunk").skip(1)
-            .map(scripts::luau::compile).collect::<Result<Vec<_>, _>>()?;
-        if chunks.len() != 4 { return Err(format!("expected four bootstrap chunks, got {}", chunks.len())); }
-        Ok(chunks)
-    }) {
-        Ok(bytecode) => Ok(bytecode.as_slice()),
-        Err(error) => Err(error.clone()),
-    }
-}
-
-fn prelude_bytecode() -> Result<&'static [u8], String> {
-    match PRELUDE_BYTECODE.get_or_init(||
-        environment_section(PRELUDE_MARKER, Some(POST_HTTP_MARKER)).and_then(scripts::luau::compile)) {
-        Ok(bytecode) => Ok(bytecode.as_slice()),
-        Err(error) => Err(error.clone()),
-    }
-}
-
 fn post_http_bytecode() -> Result<&'static [u8], String> {
     match POST_HTTP_BYTECODE.get_or_init(||
-        environment_section(POST_HTTP_MARKER, Some(HTTPGET_GUARD_MARKER)).and_then(scripts::luau::compile)) {
+        scripts::luau::compile(native::decompiler::POST_HTTP_SOURCE)) {
         Ok(bytecode) => Ok(bytecode.as_slice()),
         Err(error) => Err(error.clone()),
     }
-}
-
-pub(crate) fn httpget_guard_source() -> Result<&'static str, String> {
-    environment_section(HTTPGET_GUARD_MARKER, Some(RUNTIME_WRAPPERS_MARKER))
 }
 
 // Runtime wrappers and the prelude define their closures with this environment
@@ -262,20 +254,46 @@ fn environment_finalize_bytecode() -> Result<Vec<u8>, String> {
 }
 
                                                                 
+// Every staged wrapper must have an owner: there is no Lua source left to
+// fall back to, so a missing entry is a build error rather than a runtime one.
+const fn wrapper_name_eq(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    if left.len() != right.len() { return false; }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] { return false; }
+        index += 1;
+    }
+    true
+}
+
+const _: () = {
+    let mut name = 0;
+    while name < RUNTIME_WRAPPER_NAMES.len() {
+        let mut owner = 0;
+        let mut found = false;
+        while owner < OWNED_WRAPPERS.len() {
+            if wrapper_name_eq(RUNTIME_WRAPPER_NAMES[name], OWNED_WRAPPERS[owner].0) {
+                found = true;
+                break;
+            }
+            owner += 1;
+        }
+        assert!(found, "every runtime wrapper must have an owning Rust source");
+        name += 1;
+    }
+};
+
 pub(crate) fn runtime_wrapper_source(name: &str) -> &'static str {
-    let (_, source) = ENV_SOURCE.split_once(RUNTIME_WRAPPERS_MARKER)
-        .expect("init.lua is missing its runtime-wrappers section");
-    let marker = format!("\n-- @wrapper {name}\n");
-    let (_, source) = source.split_once(&marker)
-        .unwrap_or_else(|| panic!("init.lua is missing runtime wrapper {name}"));
-    let source = source.split_once("\n-- @wrapper ")
-        .map_or(source, |(section, _)| section).trim();
-    assert!(!source.is_empty(), "init.lua runtime wrapper {name} is empty");
-    source
+    match OWNED_WRAPPERS.iter().find(|(owned, _)| *owned == name) {
+        Some((_, source)) => source,
+        None => panic!("runtime wrapper {name} has no owning Rust source; add it to OWNED_WRAPPERS"),
+    }
 }
 
 fn httpget_guard_bytecode() -> Result<&'static [u8], String> {
-    match HTTPGET_GUARD_BYTECODE.get_or_init(|| httpget_guard_source().and_then(scripts::luau::compile)) {
+    match HTTPGET_GUARD_BYTECODE.get_or_init(||
+        scripts::luau::compile(native::metamethod_guard::HTTPGET_GUARD_SOURCE)) {
         Ok(bytecode) => Ok(bytecode.as_slice()),
         Err(error) => Err(error.clone()),
     }
@@ -309,9 +327,8 @@ pub(crate) fn runtime_wrapper_bytecode(name: &str) -> Result<&'static [u8], Stri
 pub(crate) fn prewarm_environment_bytecode() -> Result<(), String> {
     let started = std::time::Instant::now();
     let warm = matches!(RUNTIME_WRAPPER_BYTECODE.get(), Some(Ok(_)));
-    bootstrap_bytecode()?;
+    native::prelude::prewarm()?;
     hardware_id_bytecode()?;
-    prelude_bytecode()?;
     post_http_bytecode()?;
     httpget_guard_bytecode()?;
     if !warm {
@@ -517,21 +534,22 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
     let installation = (|| -> Result<(), String> {
         if stage == 1 {
         guest::env_native::prepare(snapshot.lua_state, snapshot.image_base)?;
-        for (index, bytecode) in bootstrap_bytecode()?.iter().enumerate().take(2) {
+        for (index, bytecode) in native::prelude::bootstrap_bytecode()?.iter().enumerate().take(2) {
             let returned = run_chunk(bytecode, &format!("synx_bootstrap_{index}"))?;
             logging::trace::info(&format!("bootstrap part {index} returned {returned:?}"));
         }
         }
         if stage == 2 {
-        for (index, bytecode) in bootstrap_bytecode()?.iter().enumerate().skip(2) {
+        for (index, bytecode) in native::prelude::bootstrap_bytecode()?.iter().enumerate().skip(2) {
             let returned = run_chunk(bytecode, &format!("synx_bootstrap_{index}"))?;
             logging::trace::info(&format!("bootstrap part {index} returned {returned:?}"));
         }
         run_chunk(hardware_id_bytecode()?, "synx_hardware_id")?;
         }
         if stage == 3 {
-        let prelude_result = run_chunk(prelude_bytecode()?, "synx_environment")?;
-        logging::trace::info(&format!("extended environment returned {prelude_result:?}"));
+        native::prelude::install()?;
+        logging::trace::info("extended environment installed");
+        native::syn_namespace::install_prelude()?;
         }
         if stage == 4 {
         let snapshot = guest::exec::ready_snapshot()?;
@@ -540,9 +558,12 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
         // newcclosure bridge must exist before any of them register.
         native::newcclosure::register()?;
         native::fs::register()?;
+        native::memory::register()?;
         native::codec::register()?;
         native::bit::register()?;
         native::extensions::register()?;
+ native::dialog_item::register()?;
+ native::paint::register()?;
         native::loadedmodules::register()?;
         native::run_on_thread::register()?;
         native::actor::register()?;
@@ -551,7 +572,6 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
         native::misc::register()?;
         run_chunk(runtime_wrapper_bytecode("misc.WRAPPER")?, "synx_misc_wrappers")?;
         native::fpscap::register()?;
-        run_chunk(runtime_wrapper_bytecode("fpscap.WRAPPER")?, "synx_fpscap_wrappers")?;
         }
         if stage == 5 {
         // The executor os table builds error and yield thunks, so it needs the
@@ -569,6 +589,7 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
         native::callback::register()?;
         run_chunk(runtime_wrapper_bytecode("callback.WRAPPER")?, "synx_callback_wrapper")?;
         native::signal::register()?;
+        native::signal_family::register()?;
         native::signal_info::register()?;
         }
         if stage == 6 {
@@ -610,6 +631,9 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
         if stage == 10 {
     native::decompiler::register()?;
     run_chunk(post_http_bytecode()?, "synx_decompiler_wrappers")?;
+    // The native saveinstance serializer installs exactly where the Lua
+    // vendor block used to end the post-http section.
+    native::saveinstance::install()?;
     logging::trace::info("Synapse v2.7 decompiler installed");
         }
         if stage == 11 {
@@ -629,8 +653,11 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
     native::origin::register()?;
     native::window::register()?;
     native::proto_hook::register()?;
+    native::proto_hook_env::register()?;
+    native::proto_proxy_core::register()?;
     native::debug::register()?;
     native::gc::register()?;
+    native::script_scan::register()?;
     native::drawing::register()?;
     run_chunk(runtime_wrapper_bytecode("drawing.WRAPPER")?, "synx_drawing_wrapper")?;
         }
@@ -641,8 +668,9 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
     renderer::drawing_library::install_after_preflight(generation)?;
         }
         if stage == 15 {
-    run_chunk(runtime_wrapper_bytecode("debug.WRAPPER")?, "synx_debug_wrappers")?;
-    run_chunk(runtime_wrapper_bytecode("proto_hook.WRAPPER")?, "synx_proto_hook_wrappers")?;
+    native::aliases::register()?;
+    native::debug::install_wrapper()?;
+    native::syn_namespace::install_proto()?;
     run_chunk(runtime_wrapper_bytecode("extensions.WRAPPER")?, "synx_extension_wrappers")?;
     logging::trace::info("metatable functions installed");
     if let Err(reason) = native::deferred::install() {
@@ -947,3 +975,76 @@ pub extern "system" fn DllMain(module: Hmodule, reason: Dword, _reserved: *mut c
          
      
  
+
+#[cfg(test)]
+mod owned_wrapper_tests {
+    use super::{OWNED_WRAPPERS, RUNTIME_WRAPPER_NAMES};
+
+    #[test]
+    fn owned_wrappers_are_unique_known_and_compile() {
+        let mut names = std::collections::HashSet::new();
+        for (name, source) in OWNED_WRAPPERS {
+            assert!(names.insert(*name), "duplicate owned wrapper {name}");
+            assert!(RUNTIME_WRAPPER_NAMES.contains(name), "{name} is not run by a stage");
+            assert!(!source.trim().is_empty(), "{name} is empty");
+            crate::scripts::luau::compile(source)
+                .unwrap_or_else(|error| panic!("{name} does not compile: {error}"));
+        }
+        // Every staged wrapper must have an owner; an unowned name would
+        // panic at runtime.
+        for &name in RUNTIME_WRAPPER_NAMES {
+            assert!(names.contains(name), "{name} has no owning Rust source");
+        }
+    }
+
+    #[test]
+    fn owned_wrappers_keep_their_public_contract_text() {
+        let expected: &[(&str, &[&str])] = &[
+            ("actor.WRAPPER", &["runonactor cannot marshal argument of type ",
+                "runonactor supports at most 62 distinct Instance arguments",
+                "runonactor could not create a communication channel: ",
+                "runonactor source must be a string up to 256 KiB",
+                "invalid runonactor argument encoding"]),
+            ("callback.WRAPPER", &["__synx_callback_init_raw()"]),
+            ("click.WRAPPER", &["fireclickdetector failed"]),
+            ("crypto.WRAPPER", &["unsupported encryption mode",
+                "crypt.random size must be an integer from 0 to 1024",
+                "syn.crypt.derive.key length must be an integer from 1 to 1024",
+                "invalid UserEncryptionMode"]),
+            ("drawing.WRAPPER", &["Drawing kind is not rendered: ",
+                "unsupported Drawing property: ", "Drawing object was destroyed",
+                "Drawing cache could not be cleared"]),
+            ("extensions.WRAPPER", &["__synx_install_alias_rows_raw()"]),
+            ("fflag.WRAPPER", &["setfflag expects a string value"]),
+            ("fs.LISTFILES_WRAPPER", &["filesystem metadata registration failed"]),
+            ("fs.LOADSTRING_WRAPPER", &["loadstring compiler registration failed"]),
+            ("function_hash.WRAPPER", &["function hash provider registration failed"]),
+            ("hidden.WRAPPER", &["gethiddenproperty expects an Instance and property name"]),
+            ("http.WRAPPER", &["request expects an options table"]),
+            ("identity.WRAPPER", &["setthreadidentity expects a number"]),
+            ("interaction.WRAPPER", &["fireproximityprompt failed"]),
+            ("metamethod.WRAPPER", &["hookmetamethod expects a method name"]),
+            ("misc.WRAPPER", &["mousescroll expects a non-zero delta",
+                "key code must be a Windows virtual-key code", "Windows operation failed"]),
+            ("origin.WRAPPER", &["isourclosure = isexecutorclosure"]),
+            ("regex.WRAPPER", &["Regex.new expects a pattern", "Regex:Match expects text",
+                "Regex:Replace expects text and replacement", "Regex.Escape expects text"]),
+            ("replication.WRAPPER", &["replicatesignal expects an RBXScriptSignal"]),
+            ("script_bytecode.WRAPPER", &["getscripthash expects a Script Instance"]),
+            ("signal.WRAPPER", &["__synx_signal_guard_install_raw()"]),
+            ("teleport.WRAPPER", &["queue_on_teleport is unavailable"]),
+            ("websocket.WRAPPER", &["WebSocket.connect expects a URL",
+                "Send expects a string", "WebSocket is closed",
+                "Wait requires a yieldable thread"]),
+        ];
+        assert_eq!(expected.len(), OWNED_WRAPPERS.len());
+        for (name, needles) in expected {
+            let source = OWNED_WRAPPERS.iter().find(|(owned, _)| owned == name)
+                .map(|(_, source)| *source)
+                .unwrap_or_else(|| panic!("missing owned wrapper {name}"));
+            for needle in *needles {
+                assert!(source.contains(needle), "{name} lost {needle:?}");
+            }
+        }
+    }
+}

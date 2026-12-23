@@ -250,6 +250,57 @@ fn install_closure_helpers(lua_state: usize) -> Result<usize, usize> {
     Ok(0)
 }
 
+/// Closure classification, cloning and hooking forwards.
+///
+/// Startup stage `closure_api`; the shared prelude state is in scope.
+pub(crate) const PRELUDE_API_SOURCE: &str = r#"publish("checkcaller", function()
+    return synx.native("checkcaller")
+end)
+
+publish("iscclosure", function(function_)
+    return synx.native("iscclosure", function_)
+end)
+
+publish("islclosure", function(function_)
+    return synx.native("islclosure", function_)
+end)
+
+publish("isexecutorclosure", function(function_)
+    return synx.native("isexecutorclosure", function_)
+end)
+
+publish("clonefunction", function(function_)
+    return synx.native("clonefunction", function_)
+end)
+
+publish("newcclosure", function(function_, name)
+    return synx.native("newcclosure", function_, name)
+end)
+
+publish("newlclosure", function(function_)
+    assert(type(function_) == "function", "newlclosure expects a function")
+    return function(...)
+        return function_(...)
+    end
+end)
+
+publish("hookfunction", function(target, replacement)
+    if type(target) ~= "function" or type(replacement) ~= "function" then
+        error("hookfunction expects two functions", 2)
+    end
+    return synx.native("hookfunction", target, replacement)
+end)
+
+publish("restorefunction", function(target)
+    return synx.native("restorefunction", target)
+end)
+
+publish("comparefunctions", function(first, second)
+    assert(type(first) == "function" and type(second) == "function",
+        "comparefunctions expects two functions")
+    return first == second
+end)"#;
+
 #[cfg(test)]
 mod tests {
     use super::should_track;

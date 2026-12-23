@@ -364,3 +364,59 @@ pub fn register() -> Result<(), String> {
     });
     Ok(())
 }
+
+/// Former `-- @wrapper hidden.WRAPPER` block, now owned by this module.
+pub(crate) const WRAPPER_SOURCE: &str = r#"local property_info_raw = __synapse_property_info_raw
+local set_scriptable_raw = setscriptable
+local function toggle_property_scriptable(instance, property, enabled)
+    local ok, result = pcall(set_scriptable_raw, instance, property, enabled)
+    return ok and result == true
+end
+function gethiddenproperty(instance, property)
+    assert(type(property) == "string",
+        "gethiddenproperty expects an Instance and property name")
+    local exists, scriptable, kind = property_info_raw(instance, property)
+    if exists ~= true then
+        error("gethiddenproperty: property or type is unavailable", 2)
+    end
+    local hidden = scriptable ~= true
+    if kind == 18 or kind == 30 or kind == 63 then
+        local value, second, third, rawHidden, rawKind =
+            __synapse_gethiddenproperty_raw(instance, property)
+        if value == nil then
+            error("gethiddenproperty: can't get value (Unable to get property "
+                .. property .. ")", 2)
+        end
+        if rawKind == 18 then
+            return Color3.new(value, second, third), rawHidden == true
+        end
+        return value, rawHidden == true
+    end
+    if hidden and not toggle_property_scriptable(instance, property, true) then
+        error("gethiddenproperty: property or type is unavailable", 2)
+    end
+    local ok, value = pcall(function() return instance[property] end)
+    if hidden then pcall(set_scriptable_raw, instance, property, false) end
+    if not ok then
+        error("gethiddenproperty: can't get value (" .. tostring(value) .. ")", 2)
+    end
+    return value, hidden
+end
+function sethiddenproperty(instance, property, value)
+    assert(type(property) == "string",
+        "sethiddenproperty expects an Instance and property name")
+    local exists, scriptable = property_info_raw(instance, property)
+    if exists ~= true then
+        error("sethiddenproperty: property, type, or value is unavailable", 2)
+    end
+    local hidden = scriptable ~= true
+    if hidden and not toggle_property_scriptable(instance, property, true) then
+        error("sethiddenproperty: property, type, or value is unavailable", 2)
+    end
+    local ok = pcall(function() instance[property] = value end)
+    if hidden then pcall(set_scriptable_raw, instance, property, false) end
+    if not ok then
+        error("sethiddenproperty: property, type, or value is unavailable", 2)
+    end
+    return hidden
+end"#;

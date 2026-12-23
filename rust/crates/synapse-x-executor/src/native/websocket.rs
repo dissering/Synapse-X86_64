@@ -444,3 +444,100 @@ pub fn register() -> Result<(), String> {
                                
      
  
+
+/// Former `-- @wrapper websocket.WRAPPER` block, now owned by this module.
+pub(crate) const WRAPPER_SOURCE: &str = r#"WebSocket = WebSocket or {}
+
+local function signal()
+    local listeners = {}
+    local event = {}
+    local function connect(callback, once)
+        assert(type(callback) == "function", "Connect expects a function")
+        local record = { callback = callback, once = once }
+        local connection = { Connected = true }
+        function connection:Disconnect()
+            self.Connected = false
+            listeners[record] = nil
+        end
+        record.connection = connection
+        listeners[record] = true
+        return connection
+    end
+    function event:Connect(callback) return connect(callback, false) end
+    function event:Once(callback) return connect(callback, true) end
+    function event:Wait()
+        assert(coroutine.isyieldable(), "Wait requires a yieldable thread")
+        local waiting = coroutine.running()
+        self:Once(function(...) task.spawn(waiting, ...) end)
+        return coroutine.yield()
+    end
+    return event, function(...)
+        local pending = {}
+        for record in pairs(listeners) do pending[#pending + 1] = record end
+        for _, record in ipairs(pending) do
+            if record.connection.Connected then
+                                                                              
+                                                                                
+                if record.once then record.connection:Disconnect() end
+                task.spawn(record.callback, ...)
+            end
+        end
+    end
+end
+
+function WebSocket.connect(url)
+    assert(type(url) == "string", "WebSocket.connect expects a URL")
+    local id, err = __synx_ws_connect(url)
+    assert(id, err)
+    local on_message, fire_message = signal()
+    local on_close, fire_close = signal()
+    local socket = { OnMessage = on_message, OnClose = on_close }
+    local closed = false
+    local closing = false
+    function socket:Send(message, is_binary)
+        assert(not closed and not closing, "WebSocket is closed")
+        assert(type(message) == "string", "Send expects a string")
+        local ok, reason = __synx_ws_send(id, message, is_binary == true)
+        assert(ok, reason)
+    end
+    function socket:Close()
+        if closed or closing then return end
+        closing = true
+        __synx_ws_close(id)
+    end
+    task.spawn(function()
+        while not closed do
+            local kind, payload = __synx_ws_poll(id)
+            if kind == 1 then
+                fire_message(payload)
+            elseif kind == 2 then
+                closed = true
+                fire_close()
+                break
+            else
+                task.wait(0.03)
+            end
+        end
+    end)
+    return socket
+end
+websocket = WebSocket
+rawset(getgenv(), "websocket", WebSocket)"#;
+
+#[cfg(test)]
+mod tests {
+    use super::WRAPPER_SOURCE;
+
+    #[test]
+    fn wrapper_source_keeps_the_websocket_surface() {
+        for needle in [
+            "WebSocket = WebSocket or {}",
+            r#"rawset(getgenv(), "websocket", WebSocket)"#,
+            "WebSocket is closed",
+            "Wait requires a yieldable thread",
+        ] {
+            assert!(WRAPPER_SOURCE.contains(needle), "websocket wrapper lost {needle:?}");
+        }
+        crate::scripts::luau::compile(WRAPPER_SOURCE).expect("websocket wrapper source compiles");
+    }
+}

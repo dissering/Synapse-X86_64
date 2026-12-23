@@ -5,20 +5,19 @@ use std::ffi::{c_char, CString};
 use std::arch::asm;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use guest::layout::{LS_BASE, LS_GLOBAL, LS_GLOBALS, LS_TOP, TAG_FUNCTION, TAG_NIL, TAG_NUMBER, TAG_STRING, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
 use guest::memory::{plausible_ptr, read_ptr, read_u32, read_u64, write_ptr, write_raw};
-use crate::{logging::trace, native::support, scripts::luau};
+use crate::{logging::trace, native::support, scripts::luau, MAX_SCRIPT_BYTES};
 
 const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
 const SET_FIELD_RVA: usize = 0x236_4694;
 const PUSH_LSTRING_RVA: usize = 0x236_4f3d;
 const LUA_GLOBALSINDEX: i32 = -10002;
-const MAX_ARGUMENT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_CHUNK_NAME_BYTES: usize = 4096;
 // Luau's luaO_chunkid buffer size; compile errors must read exactly like the
 // guest VM's own short_src truncation.
@@ -31,10 +30,7 @@ const READY_JOB_RETENTION: Duration = Duration::from_secs(120);
                                                                              
 const TAG_STEP_BUDGET: Duration = Duration::from_millis(5);
 const MAX_LUA_JOB_ID: u64 = 1 << 53;
-const MODULE_PIN_FLAGS: u32 = 0x0000_0004 | 0x0000_0001;                      
-                                                                            
-                                                                                 
-const MAX_FILE_DATA_BYTES: usize = 32 * 1024 * 1024;
+const MODULE_PIN_FLAGS: u32 = 0x0000_0004 | 0x0000_0001;
 
 
 static IMAGE_BASE: OnceLock<usize> = OnceLock::new();
@@ -230,19 +226,25 @@ fn slot(lua_state: usize, arg: usize) -> Option<usize> {
     (plausible_ptr(base) && top >= address + TVALUE_STRIDE).then_some(address)
 }
 
+/// The guest string length is a u32; the cap must accept it exactly and
+/// refuse one byte more.
+fn checked_length(length: u32, limit: usize) -> Option<usize> {
+    let length = length as usize;
+    (length <= limit).then_some(length)
+}
+
 fn bytes_arg_with_limit(lua_state: usize, arg: usize, limit: usize) -> Option<Vec<u8>> {
     let slot = slot(lua_state, arg)?;
     if read_u32(slot + 0x0c)? != TAG_STRING { return None; }
     let string = read_ptr(slot)?;
-    let length = read_u32(string + TSTRING_LEN)? as usize;
-    if length > limit { return None; }
+    let length = checked_length(read_u32(string + TSTRING_LEN)?, limit)?;
     if length == 0 { return Some(Vec::new()); }
     let mut out = vec![0; length];
     guest::memory::read_raw(string + TSTRING_DATA, &mut out).then_some(out)
 }
 
 pub(crate) fn bytes_arg(lua_state: usize, arg: usize) -> Option<Vec<u8>> {
-    bytes_arg_with_limit(lua_state, arg, MAX_ARGUMENT_BYTES)
+    bytes_arg_with_limit(lua_state, arg, MAX_SCRIPT_BYTES)
 }
 
 pub(crate) fn path_arg(lua_state: usize, arg: usize) -> Option<PathBuf> {
@@ -256,7 +258,7 @@ fn checked_path_arg(lua_state: usize, allow_root: bool) -> Result<PathBuf, Strin
 
 fn checked_path_arg_at(lua_state: usize, index: usize, allow_root: bool) -> Result<PathBuf, String> {
     let bytes = bytes_arg(lua_state, index)
-        .ok_or_else(|| format!("argument #{index} must be a path string (at most 10 MiB)"))?;
+        .ok_or_else(|| format!("argument #{index} must be a path string (at most 256 MiB)"))?;
     let path = std::str::from_utf8(&bytes).map_err(|_| "path is not valid UTF-8")?;
     resolve_under(workspace(), path, allow_root)
 }
@@ -278,6 +280,25 @@ fn blocked_program_path(path: &Path) -> bool {
         .is_some_and(|extension| BLOCKED_PROGRAM_EXTENSIONS.contains(&extension.as_str()))
 }
 
+/// Reads a whole file but never buffers more than `limit` bytes: the metadata
+/// check rejects the common case early, and the `take` bound still holds if
+/// the file grows between the check and the read.
+fn read_file_bounded(path: &Path, limit: usize, operation: &str) -> Result<Vec<u8>, String> {
+    let metadata = fs::metadata(path).map_err(|error| io_error(operation, error))?;
+    if metadata.len() > limit as u64 {
+        return Err("file is too large".into());
+    }
+    let file = fs::File::open(path).map_err(|error| io_error(operation, error))?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| io_error(operation, error))?;
+    if bytes.len() > limit {
+        return Err("file is too large".into());
+    }
+    Ok(bytes)
+}
+
 fn write_path(path: &Path, bytes: &[u8], append: bool) -> Result<(), String> {
     let operation = if append { "appendfile" } else { "writefile" };
     if let Some(parent) = path.parent() {
@@ -286,6 +307,21 @@ fn write_path(path: &Path, bytes: &[u8], append: bool) -> Result<(), String> {
     let mut file = OpenOptions::new().create(true).write(true)
         .append(append).truncate(!append).open(path).map_err(|e| io_error(operation, e))?;
     file.write_all(bytes).map_err(|e| io_error(operation, e))
+}
+
+/// Resolves a guest path with the same rules `writefile` uses.
+pub(crate) fn resolve_workspace_path(path: &str, allow_root: bool) -> Result<PathBuf, String> {
+    resolve_under(workspace(), path, allow_root)
+}
+
+/// Writes a whole file inside the workspace, refusing program extensions.
+pub(crate) fn write_workspace_file(path: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let full_path = resolve_workspace_path(path, false)?;
+    if blocked_program_path(&full_path) {
+        return Err("writefile: writing executable or program files is blocked".into());
+    }
+    write_path(&full_path, bytes, false)?;
+    Ok(full_path)
 }
 
 fn path_kind(path: &Path, folder: bool) -> Result<bool, String> {
@@ -587,8 +623,8 @@ fn write_callback(lua_state: usize, append: bool) -> i32 {
         if blocked_program_path(&path) {
             return Err("writefile: writing executable or program files is blocked".into());
         }
-        let bytes = bytes_arg_with_limit(lua_state, 2, MAX_FILE_DATA_BYTES)
-            .ok_or("argument #2 must be a data string (at most 32 MiB)")?;
+        let bytes = bytes_arg_with_limit(lua_state, 2, MAX_SCRIPT_BYTES)
+            .ok_or("argument #2 must be a data string (at most 256 MiB)")?;
         write_path(&path, &bytes, append)
     });
     fs_base.restore();
@@ -613,8 +649,8 @@ fn rename_callback(lua_state: usize, operation: &'static str) -> i32 {
     let fs_base = GuestFsRestore::new();
     let result = (|| -> Result<(), String> {
         let source = checked_path_arg(lua_state, false)?;
-        let raw_target = bytes_arg_with_limit(lua_state, 2, MAX_ARGUMENT_BYTES)
-            .ok_or("argument #2 must be a path string (at most 10 MiB)")?;
+        let raw_target = bytes_arg_with_limit(lua_state, 2, MAX_SCRIPT_BYTES)
+            .ok_or("argument #2 must be a path string (at most 256 MiB)")?;
         let target_text = std::str::from_utf8(&raw_target)
             .map_err(|_| "path is not valid UTF-8")?;
         let target = resolve_under(workspace(), target_text, false)?;
@@ -702,7 +738,7 @@ unsafe extern "sysv64" fn copyfile_api(lua_state: usize) -> i32 {
 unsafe extern "sysv64" fn readfile(lua_state: usize) -> i32 {
     let fs_base = GuestFsRestore::new();
     let bytes = checked_path_arg(lua_state, false)
-        .and_then(|path| fs::read(path).map_err(|e| io_error("readfile", e)));
+        .and_then(|path| read_file_bounded(&path, MAX_SCRIPT_BYTES, "readfile"));
     fs_base.restore();
     match bytes {
         Ok(bytes) => push_bytes(lua_state, &bytes),
@@ -1054,15 +1090,14 @@ unsafe extern "sysv64" fn loadfile(lua_state: usize) -> i32 {
     let path_text = bytes_arg(lua_state, 1)
         .and_then(|bytes| nul_terminated_text(&bytes).map(str::to_string));
     let source = checked_path_arg(lua_state, false)
-        .and_then(|path| fs::read(path).map_err(|e| io_error("loadfile", e)));
+        .and_then(|path| read_file_bounded(&path, MAX_SCRIPT_BYTES, "loadfile"));
     fs_base.restore();
     match source {
         // Lua's loadfile names the chunk after the path it was given.
-        Ok(source) if source.len() <= MAX_ARGUMENT_BYTES => {
+        Ok(source) => {
             let chunk = path_text.map_or_else(|| "loadfile".to_string(), |path| format!("@{path}"));
             load_source(lua_state, &source, &chunk, "raw_loadfile")
         }
-        Ok(_) => push_load_error(lua_state, "file is too large"),
         Err(error) => push_load_error(lua_state, &error),
     }
 }
@@ -1234,9 +1269,135 @@ pub fn register() -> Result<(), String> {
      
  
 
+/// Filesystem forwards and their async aliases.
+///
+/// Startup stage `filesystem_api`; the shared prelude state is in scope.
+pub(crate) const PRELUDE_API_SOURCE: &str = r#"publish("readfile", function(path)
+    return synx.native("readfile", path)
+end)
+
+publish("writefile", function(path, contents)
+    return synx.native("writefile", path, contents)
+end)
+
+publish("appendfile", function(path, contents)
+    return synx.native("appendfile", path, contents)
+end)
+
+publish("appendfileasync", function(path, contents)
+    task.wait()
+    return appendfile(path, contents)
+end)
+
+publish("isfile", function(path)
+    return synx.native("isfile", path)
+end)
+
+publish("isfolder", function(path)
+    return synx.native("isfolder", path)
+end)
+
+publish("makefolder", function(path)
+    return synx.native("makefolder", path)
+end)
+
+publish("delfile", function(path)
+    return synx.native("delfile", path)
+end)
+
+publish("delfolder", function(path)
+    return synx.native("delfolder", path)
+end)
+
+publish("listfiles", function(path)
+    return synx.native("listfiles", path)
+end)
+
+publish("getfilesize", function(path)
+    return synx.native("getfilesize", path)
+end)
+
+publish("renamefile", function(old_path, new_path)
+    return synx.native("renamefile", old_path, new_path)
+end)
+
+publish("movefile", function(old_path, new_path)
+    return synx.native("movefile", old_path, new_path)
+end)
+
+publish("loadfile", function(path)
+    local contents = readfile(path)
+    local compiled, error_ = loadstring(contents, "=" .. tostring(path))
+    if compiled == nil then
+        error(error_, 2)
+    end
+    return compiled
+end)
+
+publish("loadfileasync", function(path)
+    task.wait()
+    return loadfile(path)
+end)
+
+publish("readfileasync", function(path)
+    task.wait()
+    return readfile(path)
+end)
+
+publish("writefileasync", function(path, contents)
+    task.wait()
+    return writefile(path, contents)
+end)
+
+publish("dofile", function(path)
+    return loadfile(path)()
+end)
+
+publish("getcustomasset", function(path)
+    assert(type(path) == "string", "getcustomasset expects a workspace path")
+    local content = synx.native("getcustomasset", path)
+    assert(type(content) == "string", "getcustomasset could not stage the workspace file")
+    return content
+end)
+
+getsynasset = getcustomasset"#;
+
 #[cfg(test)]
 mod tests {
-    use super::{chunk_id, format_compile_error, select_chunk_name};
+    use super::{checked_length, chunk_id, format_compile_error, read_file_bounded,
+        select_chunk_name, MAX_SCRIPT_BYTES};
+
+    #[test]
+    fn payload_length_accepts_the_cap_and_refuses_one_more() {
+        assert_eq!(MAX_SCRIPT_BYTES, 256 * 1024 * 1024);
+        assert_eq!(checked_length(0, MAX_SCRIPT_BYTES), Some(0));
+        assert_eq!(
+            checked_length(MAX_SCRIPT_BYTES as u32, MAX_SCRIPT_BYTES),
+            Some(MAX_SCRIPT_BYTES)
+        );
+        assert_eq!(checked_length(MAX_SCRIPT_BYTES as u32 + 1, MAX_SCRIPT_BYTES), None);
+        // A corrupted length field is refused, not wrapped or truncated.
+        assert_eq!(checked_length(u32::MAX, MAX_SCRIPT_BYTES), None);
+    }
+
+    #[test]
+    fn bounded_file_reads_refuse_one_byte_over_the_limit() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "synx-fs-bound-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::write(&path, b"12345").unwrap();
+        assert_eq!(read_file_bounded(&path, 5, "readfile").unwrap(), b"12345");
+        assert_eq!(
+            read_file_bounded(&path, 4, "readfile").unwrap_err(),
+            "file is too large"
+        );
+        assert_eq!(read_file_bounded(&path, MAX_SCRIPT_BYTES, "readfile").unwrap().len(), 5);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn chunk_id_matches_luau_short_src() {
@@ -1277,3 +1438,149 @@ mod tests {
         assert_eq!(format_compile_error("=Custom", "Custom:1: boom".into()), "Custom:1: boom");
     }
 }
+
+/// Former `-- @wrapper fs.LISTFILES_WRAPPER` block, now owned by this module.
+pub(crate) const LISTFILES_SOURCE: &str = r#"local listfiles_raw = __synx_listfiles_raw
+local function checked(raw, ...)
+    local value, reason = raw(...)
+    if value == nil then error(reason or "filesystem operation failed", 3) end
+    return value
+end
+local read_raw, write_raw, append_raw = __synx_readfile_raw, __synx_writefile_raw, __synx_appendfile_raw
+local file_raw, folder_raw = __synx_isfile_raw, __synx_isfolder_raw
+local mkdir_raw, unlink_raw, rmdir_raw = __synx_makefolder_raw, __synx_delfile_raw, __synx_delfolder_raw
+local size_raw, rename_raw, move_raw = __synx_getfilesize_raw, __synx_renamefile_raw, __synx_movefile_raw
+assert(type(size_raw) == "function" and type(rename_raw) == "function"
+    and type(move_raw) == "function", "filesystem metadata registration failed")
+function readfile(path) return checked(read_raw, path) end
+function writefile(path, data) checked(write_raw, path, data) end
+function appendfile(path, data) checked(append_raw, path, data) end
+function isfile(path) return checked(file_raw, path) end
+function isfolder(path) return checked(folder_raw, path) end
+function makefolder(path) checked(mkdir_raw, path) end
+function delfile(path) checked(unlink_raw, path) end
+function delfolder(path) checked(rmdir_raw, path) end
+function getfilesize(path) return checked(size_raw, path) end
+function renamefile(old_path, new_path)
+    if type(old_path) == "string" and type(new_path) == "string" and
+        not string.find(new_path, "[/\\]") then
+        local folder = string.match(old_path, "^(.*)[/\\][^/\\]+$")
+        if folder then new_path = folder .. "/" .. new_path end
+    end
+    checked(rename_raw, old_path, new_path)
+end
+function movefile(old_path, new_path) checked(move_raw, old_path, new_path) end
+function listfiles(path, recursive)
+    local result = {}
+    local function collect(folder)
+        local entries = {}
+        for entry in string.gmatch(checked(listfiles_raw, folder), "[^%z]+") do
+            entries[#entries + 1] = entry
+        end
+        for _, entry in ipairs(entries) do
+            result[#result + 1] = entry
+            if recursive == true then
+                local ok, is_folder = pcall(isfolder, entry)
+                if ok and is_folder then
+                    local ok2, nested = pcall(listfiles, entry, true)
+                    if ok2 and type(nested) == "table" then
+                        for _, child in ipairs(nested) do result[#result + 1] = child end
+                    end
+                end
+            end
+        end
+    end
+    collect(path)
+    return result
+end
+function writecustomasset(path, data)
+    writefile(path, data)
+    return getcustomasset(path)
+end
+openfiledialog = openfiledialog or function(options) return nil end
+savefiledialog = savefiledialog or function(content, options) return nil end
+function dofile(path)
+    local compiled, reason = loadfile(path)
+    if not compiled then error(reason, 2) end
+    return compiled()
+end"#;
+
+/// Former `-- @wrapper fs.LOADSTRING_WRAPPER` block, now owned by this module.
+pub(crate) const LOADSTRING_SOURCE: &str = r#"-- Keep in step with the executor's MAX_SCRIPT_BYTES.
+local MAX_SCRIPT_BYTES = 256 * 1024 * 1024
+local loadstring_raw = __synx_loadstring_raw
+local loadfile_raw = __synx_loadfile_raw
+local readfile_raw = __synx_readfile_raw
+local compile_start = __synx_compile_start_raw
+local compile_poll = __synx_compile_poll_raw
+local owner_info = debug and debug.info
+assert(type(loadstring_raw) == "function" and type(loadfile_raw) == "function"
+    and type(compile_start) == "function" and type(compile_poll) == "function",
+    "loadstring compiler registration failed")
+
+local function can_yield_for_compile()
+    if type(task) ~= "table" or type(task.wait) ~= "function"
+        or not coroutine.isyieldable() then return false end
+    local environment = getgenv()
+    local owns_thread = rawget(environment, "checkcaller")
+    if type(owns_thread) == "function" then
+        local ok, owned = pcall(owns_thread)
+        if ok and owned then return true end
+    end
+                                                                              
+                                                                              
+    local owns_closure = rawget(environment, "isexecutorclosure")
+    if type(owner_info) ~= "function" or type(owns_closure) ~= "function" then
+        return false
+    end
+    local caller = owner_info(4, "f")
+    if type(caller) ~= "function" then return false end
+    local checked, owned = pcall(owns_closure, caller)
+    return checked and owned == true
+end
+
+                                                                         
+                                                                                 
+function loadstring(source, chunk_name)
+    if type(source) ~= "string" or #source < 16384 or not can_yield_for_compile() then
+        return loadstring_raw(source, chunk_name)
+    end
+    local job, reason = compile_start(source, chunk_name)
+    while job == false do
+        task.wait()
+        job, reason = compile_start(source, chunk_name)
+    end
+    if job == nil then return nil, reason end
+                                                                             
+                                                                         
+                                                                        
+    local pending_closure
+    while true do
+        local done, compiled, compile_error = compile_poll(job, pending_closure)
+        if compiled ~= nil then
+            assert(type(compiled) == "function", "loadstring returned an invalid closure")
+            assert(pending_closure == nil or pending_closure == compiled,
+                "loadstring pending closure changed")
+            pending_closure = compiled
+        end
+        if done then
+            if compile_error ~= nil then return nil, compile_error end
+            if pending_closure ~= nil then return pending_closure end
+            return nil, "loadstring returned no closure"
+        end
+        task.wait()
+    end
+end
+
+function loadfile(path)
+    if not can_yield_for_compile() then return loadfile_raw(path) end
+    local source, reason = readfile_raw(path)
+    if source == nil then
+        if type(reason) == "string" and string.sub(reason, 1, 9) == "readfile:" then
+            reason = "loadfile:" .. string.sub(reason, 10)
+        end
+        return nil, reason
+    end
+    if #source > MAX_SCRIPT_BYTES then return nil, "file is too large" end
+    return loadstring(source, "loadfile")
+end"#;

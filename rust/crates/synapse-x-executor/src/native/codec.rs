@@ -351,6 +351,52 @@ pub fn register() -> Result<(), String> {
     })
 }
 
+/// Base64 forwards that prefer the native codec.
+///
+/// Startup stage `base64_api`; the shared prelude state is in scope.
+pub(crate) const PRELUDE_BASE64_SOURCE: &str = r#"publish("base64encode", function(data)
+    assert(type(data) == "string", "base64encode expects a string")
+    if synx.has("base64encode") then
+        return synx.native("base64encode", data)
+    end
+    local encoded, reason = __synx_base64_encode_raw(data)
+    if encoded == nil then error(reason, 2) end
+    return encoded
+end)
+
+publish("base64decode", function(data)
+    assert(type(data) == "string", "base64decode expects a string")
+    if synx.has("base64decode") then
+        return synx.native("base64decode", data)
+    end
+    local decoded, reason = __synx_base64_decode_raw(data)
+    if decoded == nil then error(reason, 2) end
+    return decoded
+end)"#;
+
+/// LZ4 forwards that prefer the native codec.
+///
+/// Startup stage `lz4_api`; the shared prelude state is in scope.
+pub(crate) const PRELUDE_LZ4_SOURCE: &str = r#"publish("lz4compress", function(data)
+    if synx.has("lz4compress") then
+        return synx.native("lz4compress", data)
+    end
+    assert(type(data) == "string", "lz4compress expects a string")
+    local compressed, reason = __synx_lz4_compress_raw(data)
+    if compressed == nil then error(reason, 2) end
+    return compressed
+end)
+
+publish("lz4decompress", function(data, size)
+    if synx.has("lz4decompress") then
+        return synx.native("lz4decompress", data, size)
+    end
+    assert(type(data) == "string", "lz4decompress expects a string")
+    local decompressed, reason = __synx_lz4_decompress_raw(data, size)
+    if decompressed == nil then error(reason, 2) end
+    return decompressed
+end)"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;

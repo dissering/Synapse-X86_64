@@ -288,3 +288,16 @@ pub fn register() -> Result<(), String> {
                                                                               
      
  
+
+/// Former `-- @wrapper origin.WRAPPER` block, now owned by this module.
+pub(crate) const WRAPPER_SOURCE: &str = r#"local native_origin, raw_clone, wrap = isexecutorclosure, clonefunction, newcclosure
+local clones = setmetatable({}, { __mode = "k" })
+clonefunction = wrap(function(source)
+    local result = raw_clone(source)
+    if type(result) == "function" then clones[result] = true end
+    return result
+end)
+isexecutorclosure = wrap(function(value)
+    return type(value) == "function" and (clones[value] == true or native_origin(value))
+end)
+checkclosure, isourclosure = isexecutorclosure, isexecutorclosure"#;

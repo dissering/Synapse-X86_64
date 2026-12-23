@@ -4,7 +4,7 @@
                           
 use std::{arch::asm, collections::HashMap, ffi::c_char, sync::{Mutex, atomic::{AtomicUsize, Ordering}}};
 
-use crate::native::support;
+use crate::native::support::{self, Cell};
 use guest::{Guest, layout::{LS_BASE, LS_EXTRA_SPACE, LS_GLOBAL, LS_GLOBALS,
     LS_STACK, LS_STACK_LAST, LS_TOP, TAG_BOOLEAN, TAG_NIL, TAG_NUMBER,
     TAG_STRING, TAG_TABLE, TAG_THREAD, TAG_FUNCTION, CLOSURE_PROTO,
@@ -977,6 +977,280 @@ unsafe extern "sysv64" fn getcurrentactor_native(lua_state: usize) -> i32 {
     support::finish(get_current_actor(lua_state))
 }
 
+static LUASTATE_PROXY_ID: AtomicUsize = AtomicUsize::new(0);
+static PROXY_NEW_THUNK: AtomicUsize = AtomicUsize::new(0);
+static GETLUASTATE_THUNK: AtomicUsize = AtomicUsize::new(0);
+static GETGAMESTATE_THUNK: AtomicUsize = AtomicUsize::new(0);
+static GETACTORSTATES_THUNK: AtomicUsize = AtomicUsize::new(0);
+static PROXY_GETACTORS_THUNK: AtomicUsize = AtomicUsize::new(0);
+static PROXY_EXECUTE_THUNK: AtomicUsize = AtomicUsize::new(0);
+
+const MAX_ACTOR_STATES: usize = 1 << 16;
+
+fn proxy_kind(is_instance: bool, class_name: &str) -> bool {
+    is_instance && class_name == "Actor"
+}
+
+fn next_proxy_id() -> f64 {
+    LUASTATE_PROXY_ID.fetch_add(1, Ordering::Relaxed).wrapping_add(1) as f64
+}
+
+fn proxy_thunk(slot: &AtomicUsize) -> Option<usize> {
+    Some(slot.load(Ordering::Acquire)).filter(|&value| value != 0)
+}
+
+fn actor_instance(value: &Cell) -> bool {
+    (|| -> Option<bool> {
+        if support::cell_tag(value) != USERDATA_TAG { return Some(false); }
+        let userdata = support::cell_address(value);
+        if read_u8(userdata + 1)? != USERDATA_TAG as u8 { return Some(false); }
+        let instance = read_ptr(userdata + INSTANCE_PAIR_OFFSET)?;
+        let mut guest = Guest::new();
+        if !guest.attach_at(IMAGE_BASE.load(Ordering::Acquire)) { return None; }
+        if !guest.is_instance(instance) { return Some(false); }
+        let mut class = String::new();
+        let named = guest.class_name(instance, &mut class);
+        Some(named && proxy_kind(true, &class))
+    })().unwrap_or(false)
+}
+
+fn pop_cells(lua_state: usize, count: usize) {
+    if let Some(top) = read_ptr(lua_state + LS_TOP) {
+        let _ = write_ptr(lua_state + LS_TOP, top.saturating_sub(count * TVALUE_STRIDE));
+    }
+}
+
+fn new_signal(lua_state: usize) -> Result<Cell, usize> {
+    let signal = support::global_table(lua_state, "Signal").ok_or(0usize)?;
+    let new = support::table_field_function(signal, "new").ok_or(0usize)?;
+    let count = support::call_lua(lua_state, new, &[])?;
+    Ok(if count >= 1 {
+        support::result_cell(lua_state, 0).unwrap_or_else(support::nil_cell)
+    } else { support::nil_cell() })
+}
+
+fn make_proxy(lua_state: usize, meta: &Cell, is_actor: bool, actor: &Cell)
+    -> Result<Cell, usize> {
+    if support::cell_tag(meta) != TAG_TABLE { return Err(0); }
+    let _actor_keep = support::Keep::store(lua_state, actor).ok_or(0usize)?;
+    let event = new_signal(lua_state)?;
+    let _event_keep = support::Keep::store(lua_state, &event).ok_or(0usize)?;
+    let proxy = support::create_table(lua_state, 0, 5).ok_or(0usize)?;
+    let _proxy_keep = support::Keep::store(lua_state, &support::table_cell(proxy))
+        .ok_or(0usize)?;
+    for (name, value) in [
+        ("Id", support::number_cell(next_proxy_id())),
+        ("IsActorState", support::boolean_cell(is_actor)),
+        ("Event", event),
+    ] {
+        if !support::set_field_value(lua_state, proxy, name, &value) { return Err(0); }
+    }
+    let getactors = support::push_closure(lua_state,
+        proxy_thunk(&PROXY_GETACTORS_THUNK).ok_or(0usize)?, c"GetActors", &[])
+        .ok_or(0usize)?;
+    let stored = support::set_field_value(lua_state, proxy, "GetActors",
+        &support::function_cell(getactors));
+    pop_cells(lua_state, 1);
+    if !stored { return Err(0); }
+    let execute = support::push_closure(lua_state,
+        proxy_thunk(&PROXY_EXECUTE_THUNK).ok_or(0usize)?, c"Execute", &[*actor])
+        .ok_or(0usize)?;
+    let stored = support::set_field_value(lua_state, proxy, "Execute",
+        &support::function_cell(execute));
+    pop_cells(lua_state, 1);
+    if !stored { return Err(0); }
+    if !support::set_metatable(lua_state, &support::table_cell(proxy), meta) {
+        return Err(0);
+    }
+    Ok(support::table_cell(proxy))
+}
+
+fn proxy_from_meta(lua_state: usize, is_actor: bool, actor: &Cell) -> Result<usize, usize> {
+    let closure = support::current_closure(lua_state).ok_or(0usize)?;
+    let meta = support::upvalue(closure, 0).ok_or(0usize)?;
+    let proxy = make_proxy(lua_state, &meta, is_actor, actor)?;
+    Ok(if support::push_cell(lua_state, &proxy) { 1 } else { 0 })
+}
+
+fn proxy_new(lua_state: usize) -> Result<usize, usize> {
+    proxy_from_meta(lua_state, false, &support::nil_cell())
+}
+
+fn getluastate(lua_state: usize) -> Result<usize, usize> {
+    let target = support::argument_cell(lua_state, 1).unwrap_or_else(support::nil_cell);
+    if support::cell_tag(&target) == TAG_NIL {
+        return proxy_from_meta(lua_state, false, &support::nil_cell());
+    }
+    if actor_instance(&target) {
+        return proxy_from_meta(lua_state, true, &target);
+    }
+    Ok(support::push_nil(lua_state) as usize)
+}
+
+fn getgamestate(lua_state: usize) -> Result<usize, usize> {
+    proxy_from_meta(lua_state, false, &support::nil_cell())
+}
+
+fn pcall_getactors(lua_state: usize) -> Result<Option<Cell>, usize> {
+    let Some(pcall) = support::global_function(lua_state, "pcall") else { return Ok(None); };
+    let Some(getactors) = support::global_function(lua_state, "getactors") else { return Ok(None); };
+    let count = support::call_lua(lua_state, pcall, &[support::function_cell(getactors)])?;
+    let ok = count >= 1 && support::truthy(support::result_cell(lua_state, 0));
+    Ok(if ok && count >= 2 { support::result_cell(lua_state, 1) } else { None })
+}
+
+fn getactorstates(lua_state: usize) -> Result<usize, usize> {
+    let closure = support::current_closure(lua_state).ok_or(0usize)?;
+    let meta = support::upvalue(closure, 0).ok_or(0usize)?;
+    let result = support::create_table(lua_state, 0, 8).ok_or(0usize)?;
+    let result_keep = support::Keep::store(lua_state, &support::table_cell(result))
+        .ok_or(0usize)?;
+    let actors = pcall_getactors(lua_state)?;
+    let actors = actors.filter(|cell| support::cell_tag(cell) == TAG_TABLE);
+    if let Some(actors) = actors {
+        let _actors_keep = support::Keep::store(lua_state, &actors).ok_or(0usize)?;
+        let actors = support::cell_address(&actors);
+        let type_of = support::global_function(lua_state, "typeof").ok_or(0usize)?;
+        for index in 1..=MAX_ACTOR_STATES {
+            let Some((value, tag)) = support::lookup_number_field(actors, index)
+                else { break; };
+            let actor = support::cell_from(value, tag);
+            let count = support::call_lua(lua_state, type_of, &[actor])?;
+            let is_instance = count >= 1 && support::result_cell(lua_state, 0)
+                .is_some_and(|cell| support::cell_tag(&cell) == TAG_STRING
+                    && support::string_value(&cell).as_deref() == Some("Instance"));
+            if is_instance {
+                let proxy = make_proxy(lua_state, &meta, true, &actor)?;
+                support::set_table_value(lua_state, &support::table_cell(result),
+                    &support::number_cell(index as f64), &proxy);
+                pop_cells(lua_state, 1);
+            }
+        }
+    }
+    let result = result_keep.get().ok_or(0usize)?;
+    Ok(if support::push_cell(lua_state, &result) { 1 } else { 0 })
+}
+
+fn load_error_message(reason: Option<&str>) -> String {
+    format!("Execute: load error: {}", reason.unwrap_or("nil"))
+}
+
+fn raise_cell(lua_state: usize, value: &Cell) -> usize {
+    if support::cell_tag(value) == TAG_STRING {
+        if let Some(text) = support::string_value(value) {
+            let _ = support::push_text(lua_state, &text);
+            return 0;
+        }
+    }
+    let _ = support::push_cell(lua_state, value);
+    0
+}
+
+fn proxy_execute(lua_state: usize) -> Result<usize, usize> {
+    let closure = support::current_closure(lua_state).ok_or(0usize)?;
+    let actor = support::upvalue(closure, 0).ok_or(0usize)?;
+    let target = support::argument_cell(lua_state, 1).unwrap_or_else(support::nil_cell);
+    let source = support::argument_cell(lua_state, 2).unwrap_or_else(support::nil_cell);
+    if support::cell_tag(&source) != TAG_STRING {
+        let _ = support::push_text(lua_state, "Execute expects source code");
+        return Err(0);
+    }
+    let count = support::argument_count(lua_state).ok_or(0usize)?;
+    let mut arguments = Vec::new();
+    for index in 3..=count {
+        if let Some(cell) = support::argument_cell(lua_state, index) { arguments.push(cell); }
+    }
+    let is_actor = support::cell_tag(&target) == TAG_TABLE && {
+        let table = support::cell_address(&target);
+        support::lookup_string_field(table, "IsActorState")
+            .map(|(value, tag)| support::cell_from(value, tag))
+            .is_some_and(|cell| support::truthy(Some(cell)))
+    };
+    if is_actor && support::cell_tag(&actor) != TAG_NIL {
+        let pcall = support::global_function(lua_state, "pcall").ok_or(0usize)?;
+        let runonactor = support::global_function(lua_state, "runonactor").ok_or(0usize)?;
+        let count = support::call_lua(lua_state, pcall,
+            &[support::function_cell(runonactor), actor, source])?;
+        if count >= 1 && support::truthy(support::result_cell(lua_state, 0)) {
+            return Ok(support::push_nil(lua_state) as usize);
+        }
+        let reason = if count >= 2 {
+            support::result_cell(lua_state, 1).unwrap_or_else(support::nil_cell)
+        } else { support::nil_cell() };
+        return Err(raise_cell(lua_state, &reason));
+    }
+    let loadstring = support::global_function(lua_state, "loadstring").ok_or(0usize)?;
+    let name = support::push_text(lua_state, "=LuaStateProxy").ok_or(0usize)?;
+    let count = support::call_lua(lua_state, loadstring, &[source, name])?;
+    let compiled = (count >= 1).then(|| support::result_cell(lua_state, 0)).flatten()
+        .filter(|cell| support::cell_tag(cell) == TAG_FUNCTION);
+    let Some(compiled) = compiled else {
+        let reason = if count >= 2 { support::result_cell(lua_state, 1) } else { None };
+        let text = reason.as_ref().and_then(support::string_value);
+        let message = load_error_message(text.as_deref());
+        let _ = support::push_text(lua_state, &message);
+        return Err(0);
+    };
+    support::call_lua(lua_state, support::cell_address(&compiled), &arguments)?;
+    Ok(support::push_nil(lua_state) as usize)
+}
+
+fn install_luastate_proxy(lua_state: usize) -> Result<usize, usize> {
+    let meta = support::create_table(lua_state, 0, 1).ok_or(0usize)?;
+    let type_name = support::push_text(lua_state, "LuaStateProxy").ok_or(0usize)?;
+    let typed = support::set_field_value(lua_state, meta, "__type", &type_name);
+    pop_cells(lua_state, 1);
+    if !typed { return Err(0); }
+    let api = support::create_table(lua_state, 0, 1).ok_or(0usize)?;
+    let new = support::push_closure(lua_state, proxy_thunk(&PROXY_NEW_THUNK).ok_or(0usize)?,
+        c"new", &[support::table_cell(meta)]).ok_or(0usize)?;
+    let stored = support::set_field_value(lua_state, api, "new", &support::function_cell(new));
+    pop_cells(lua_state, 1);
+    if !stored || !support::publish_value(lua_state, "LuaStateProxy",
+        &support::table_cell(api)) {
+        return Err(0);
+    }
+    for (name, slot, cname) in [
+        ("getluastate", &GETLUASTATE_THUNK, c"getluastate"),
+        ("getgamestate", &GETGAMESTATE_THUNK, c"getgamestate"),
+        ("getactorstates", &GETACTORSTATES_THUNK, c"getactorstates"),
+    ] {
+        let closure = support::push_closure(lua_state, proxy_thunk(slot).ok_or(0usize)?,
+            cname, &[support::table_cell(meta)]).ok_or(0usize)?;
+        if !support::publish_function(lua_state, name, closure) { return Err(0); }
+        pop_cells(lua_state, 1);
+    }
+    let current = support::global_function(lua_state, "__synx_getcurrentactor_raw")
+        .ok_or(0usize)?;
+    if !support::publish_function(lua_state, "getcurrentactor", current)
+        || !support::publish_function(lua_state, "get_current_actor", current) {
+        return Err(0);
+    }
+    Ok(0)
+}
+
+unsafe extern "sysv64" fn proxy_new_native(lua_state: usize) -> i32 {
+    support::finish(proxy_new(lua_state))
+}
+unsafe extern "sysv64" fn getluastate_native(lua_state: usize) -> i32 {
+    support::finish(getluastate(lua_state))
+}
+unsafe extern "sysv64" fn getgamestate_native(lua_state: usize) -> i32 {
+    support::finish(getgamestate(lua_state))
+}
+unsafe extern "sysv64" fn getactorstates_native(lua_state: usize) -> i32 {
+    support::finish(getactorstates(lua_state))
+}
+unsafe extern "sysv64" fn proxy_getactors_native(lua_state: usize) -> i32 {
+    match support::create_table(lua_state, 0, 0) { Some(_) => 1, None => 0 }
+}
+unsafe extern "sysv64" fn proxy_execute_native(lua_state: usize) -> i32 {
+    support::finish(proxy_execute(lua_state))
+}
+unsafe extern "sysv64" fn install_luastate_proxy_native(lua_state: usize) -> i32 {
+    support::finish(install_luastate_proxy(lua_state))
+}
+
 unsafe extern "sysv64" fn script_from_thread_raw(caller: usize) -> i32 {
     let _fs = FsRestore::new();
     thread_owner_entry(caller, false)
@@ -1009,8 +1283,8 @@ fn invoke(caller: usize) -> Result<(), String> {
         .ok_or("runonactor source must be a string up to 256 KiB")?;
     let source = std::str::from_utf8(&source)
         .map_err(|_| "runonactor source is not valid UTF-8")?;
-    let prefix = crate::runtime_wrapper_source("actor.SOURCE_PREFIX");
-    let suffix = crate::runtime_wrapper_source("actor.SOURCE_SUFFIX");
+    let prefix = SOURCE_PREFIX;
+    let suffix = SOURCE_SUFFIX;
     let wrapped = format!("{prefix}\n{source}\n{suffix}");
     let bytecode = crate::scripts::luau::compile_user(&wrapped)?;
     let actor_state = select_actor_state(&game, image, &actor, global)?;
@@ -1075,6 +1349,21 @@ pub fn register() -> Result<(), String> {
         .ok_or("actor callback thunk is unavailable")?;
     callbacks.publish(snapshot.lua_state, "__synx_getcurrentactor_raw", getcurrentactor_native)
         .ok_or("getcurrentactor could not be installed")?;
+    for (slot, inner) in [
+        (&PROXY_NEW_THUNK, proxy_new_native as unsafe extern "sysv64" fn(usize) -> i32),
+        (&GETLUASTATE_THUNK, getluastate_native),
+        (&GETGAMESTATE_THUNK, getgamestate_native),
+        (&GETACTORSTATES_THUNK, getactorstates_native),
+        (&PROXY_GETACTORS_THUNK, proxy_getactors_native),
+        (&PROXY_EXECUTE_THUNK, proxy_execute_native),
+    ] {
+        let thunk = callbacks.thunk(inner)
+            .ok_or("LuaStateProxy thunk is unavailable")?;
+        slot.store(thunk, Ordering::Release);
+    }
+    callbacks.publish(snapshot.lua_state, "__synx_install_luastate_proxy_raw",
+        install_luastate_proxy_native)
+        .ok_or("LuaStateProxy installer could not be installed")?;
     Ok(())
 }
 
@@ -1130,8 +1419,16 @@ pub fn has_prepared_environments() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::current_actor_result;
+    use super::{current_actor_result, load_error_message, next_proxy_id, proxy_kind};
     use crate::native::support;
+
+    #[test]
+    fn proxy_kind_only_accepts_actor_instances() {
+        assert!(proxy_kind(true, "Actor"));
+        assert!(!proxy_kind(true, "Part"));
+        assert!(!proxy_kind(false, "Actor"));
+        assert!(!proxy_kind(false, ""));
+    }
 
     #[test]
     fn a_failed_pcall_never_returns_an_actor() {
@@ -1139,6 +1436,21 @@ mod tests {
         assert_eq!(current_actor_result(true, Some(actor)), Some(actor));
         assert_eq!(current_actor_result(false, Some(actor)), None);
         assert_eq!(current_actor_result(true, None), None);
+    }
+
+    #[test]
+    fn proxy_ids_are_exact_positive_doubles() {
+        let first = next_proxy_id();
+        let second = next_proxy_id();
+        assert!(first > 0.0 && first.fract() == 0.0 && first < 2f64.powi(53));
+        assert_eq!(second, first + 1.0);
+    }
+
+    #[test]
+    fn load_errors_keep_the_original_prefix_and_nil_text() {
+        assert_eq!(load_error_message(Some("syntax error")),
+            "Execute: load error: syntax error");
+        assert_eq!(load_error_message(None), "Execute: load error: nil");
     }
 }
 
@@ -1267,3 +1579,429 @@ mod tests {
          
      
  
+
+/// Former `-- @wrapper actor.WRAPPER` block, now owned by this module.
+pub(crate) const WRAPPER_SOURCE: &str = r##"local native_runonactor = runonactor
+local native_getactorfromthread = getactorfromthread
+local create_channel = createcommchannel
+local active = {}
+local retained_actors = setmetatable({}, { __mode = "k" })
+
+local function close_job(job)
+    if job.closed then return end
+    job.closed = true
+    active[job.thread] = nil
+    if job.done_connection then pcall(function() job.done_connection:Disconnect() end) end
+    if job.destroy_connection then pcall(function() job.destroy_connection:Disconnect() end) end
+    if coroutine.status(job.thread) == "suspended" then coroutine.resume(job.thread) end
+    pcall(function() job.channel:Destroy() end)
+end
+
+local function encode_runonactor_arguments(...)
+    local args = table.pack(...)
+    local instances = {}
+    local instance_ids = {}
+    local seen = {}
+    local next_id = 1
+    local encode_value
+    local function instance_index(value)
+        local id = instance_ids[value]
+        if id == nil then
+            id = #instances + 1
+            instances[id] = value
+            instance_ids[value] = id
+        end
+        return id
+    end
+    encode_value = function(value)
+        local kind = type(value)
+        if value == nil then return "z;" end
+        if kind == "boolean" then return value and "b1;" or "b0;" end
+        if kind == "number" then return "n" .. tostring(value) .. ";" end
+        if kind == "string" then return "s" .. tostring(#value) .. ":" .. value end
+        if kind == "table" then
+            local id = seen[value]
+            if id ~= nil then return "r" .. tostring(id) .. ";" end
+            id = next_id
+            next_id += 1
+            seen[value] = id
+            local entries = {}
+            for key, item in pairs(value) do
+                entries[#entries + 1] = key
+                entries[#entries + 1] = item
+            end
+            local count = math.floor(#entries / 2)
+            local parts = { "t", tostring(id), ",", tostring(count), "," }
+            for index = 1, count do
+                parts[#parts + 1] = encode_value(entries[index * 2 - 1])
+                parts[#parts + 1] = encode_value(entries[index * 2])
+            end
+            return table.concat(parts)
+        end
+        if typeof(value) == "Instance" then
+            return "i" .. tostring(instance_index(value)) .. ";"
+        end
+        error("runonactor cannot marshal argument of type " .. typeof(value))
+    end
+    local parts = { tostring(args.n), ";" }
+    for index = 1, args.n do
+        parts[#parts + 1] = encode_value(args[index])
+    end
+    return table.concat(parts), instances
+end
+
+local ARGUMENT_DECODER = [=[
+local __synx_bridge_packed_arguments = table.pack(...)
+local function __synx_bridge_decode_arguments(encoded, packed)
+    local position = 1
+    local tables = {}
+    local function read_until(marker)
+        local start = position
+        local found = string.find(encoded, marker, position, true)
+        if not found then error("invalid runonactor argument encoding") end
+        position = found + #marker
+        return string.sub(encoded, start, found - 1)
+    end
+    local function read_number()
+        return tonumber(read_until(";"))
+    end
+    local decode_value
+    decode_value = function()
+        local tag = string.sub(encoded, position, position)
+        position += 1
+        if tag == "z" then
+            position += 1
+            return nil
+        elseif tag == "b" then
+            local value = string.sub(encoded, position, position) == "1"
+            position += 2
+            return value
+        elseif tag == "n" then
+            return read_number()
+        elseif tag == "s" then
+            local colon = string.find(encoded, ":", position, true)
+            if not colon then error("invalid runonactor string encoding") end
+            local count = tonumber(string.sub(encoded, position, colon - 1))
+            if type(count) ~= "number" or count < 0 then error("invalid runonactor string length") end
+            position = colon + 1
+            local value = string.sub(encoded, position, position + count - 1)
+            position += count
+            return value
+        elseif tag == "i" then
+            local index = read_number()
+            return packed[1 + index]
+        elseif tag == "r" then
+            local id = read_number()
+            local value = tables[id]
+            if value == nil then error("invalid runonactor table reference") end
+            return value
+        elseif tag == "t" then
+            local id = tonumber(read_until(","))
+            local count = tonumber(read_until(","))
+            if type(id) ~= "number" or type(count) ~= "number" then
+                error("invalid runonactor table encoding")
+            end
+            local value = {}
+            tables[id] = value
+            for _ = 1, count do
+                local key = decode_value()
+                local item = decode_value()
+                value[key] = item
+            end
+            return value
+        else
+            error("invalid runonactor argument tag: " .. tostring(tag))
+        end
+    end
+    local count = tonumber(read_until(";"))
+    if type(count) ~= "number" then error("invalid runonactor argument count") end
+    local values = {}
+    for index = 1, count do values[index] = decode_value() end
+    return values, count
+end
+]=]
+
+local function run_bridge(actor, source, ...)
+    if typeof(actor) ~= "Instance" or type(source) ~= "string" then
+        return native_runonactor(actor, source, ...)
+    end
+    local actor_ok, actor_is = pcall(function() return actor:IsA("Actor") end)
+    if not actor_ok or not actor_is then
+        return native_runonactor(actor, source, ...)
+    end
+    if #source > 256 * 1024 then
+        return nil, "runonactor source must be a string up to 256 KiB"
+    end
+    retained_actors[actor] = true
+
+    -- Encode before allocating the channel/job so unsupported arguments
+    -- cannot leak a BindableEvent, two connections, and an active job entry.
+    local encoded_arguments, instances = encode_runonactor_arguments(...)
+    if #instances > 62 then
+        error("runonactor supports at most 62 distinct Instance arguments", 2)
+    end
+
+    local created, id, channel = pcall(create_channel)
+    local channel_ok, channel_is = pcall(function()
+        return typeof(channel) == "Instance" and channel:IsA("BindableEvent")
+    end)
+    if not created or type(id) ~= "number" or id % 1 ~= 0 or id < 1 or
+        not channel_ok or not channel_is then
+        error("runonactor could not create a communication channel: " .. tostring(id), 2)
+    end
+
+    local job = {actor = actor, channel = channel, closed = false}
+    job.thread = coroutine.create(function()
+        while not job.closed do coroutine.yield() end
+    end)
+    local started = coroutine.resume(job.thread)
+    if not started then
+        pcall(function() channel:Destroy() end)
+        error("runonactor could not start its completion watcher", 2)
+    end
+    local connected, done_connection = pcall(function()
+        return channel.Event:Connect(function() close_job(job) end)
+    end)
+    if not connected then
+        close_job(job)
+        error("runonactor could not connect its completion channel: " .. tostring(done_connection), 2)
+    end
+    job.done_connection = done_connection
+    local watching, destroy_connection = pcall(function()
+        return actor.Destroying:Connect(function() close_job(job) end)
+    end)
+    if not watching then
+        close_job(job)
+        error("runonactor could not watch the actor lifetime: " .. tostring(destroy_connection), 2)
+    end
+    job.destroy_connection = destroy_connection
+    if not job.closed then active[job.thread] = job end
+    local wrapped = ARGUMENT_DECODER ..
+        "local __synx_bridge_decoded_arguments, __synx_bridge_decoded_count = " ..
+        "__synx_bridge_decode_arguments(__synx_bridge_packed_arguments[1], __synx_bridge_packed_arguments)\n" ..
+        "local __synx_bridge_channel = __synx_bridge_packed_arguments[__synx_bridge_packed_arguments.n]\n" ..
+        "local __synx_bridge_actor_env = getgenv and getgenv() or getfenv(1)\n" ..
+        "if type(__synx_bridge_actor_env) == 'table' then\n" ..
+        "  local function __synx_actor_find_comm(id)\n" ..
+        "    if type(id) ~= 'number' or id ~= id or id % 1 ~= 0 or id < 1 then return nil end\n" ..
+        "    local storage = game:GetService('ReplicatedStorage')\n" ..
+        "    local folder = storage:FindFirstChild('__SynapseXCommChannels_2_0')\n" ..
+        "    if folder == nil then return nil end\n" ..
+        "    local channel = folder:FindFirstChild(tostring(id))\n" ..
+        "    if channel ~= nil and channel:IsA('BindableEvent') then return channel end\n" ..
+        "    return nil\n" ..
+        "  end\n" ..
+        "  local function __synx_actor_create_comm()\n" ..
+        "    local storage = game:GetService('ReplicatedStorage')\n" ..
+        "    local folder = storage:FindFirstChild('__SynapseXCommChannels_2_0')\n" ..
+        "    if folder == nil then\n" ..
+        "      folder = Instance.new('Folder')\n" ..
+        "      folder.Name = '__SynapseXCommChannels_2_0'\n" ..
+        "      folder.Parent = storage\n" ..
+        "    end\n" ..
+        "    local id\n" ..
+        "    repeat id = math.random(1, 2147483647) until folder:FindFirstChild(tostring(id)) == nil\n" ..
+        "    local channel = Instance.new('BindableEvent')\n" ..
+        "    channel.Name = tostring(id)\n" ..
+        "    channel.Parent = folder\n" ..
+        "    return id, channel\n" ..
+        "  end\n" ..
+        "  rawset(__synx_bridge_actor_env, 'get_comm_channel', __synx_actor_find_comm)\n" ..
+        "  rawset(__synx_bridge_actor_env, 'getcommchannel', __synx_actor_find_comm)\n" ..
+        "  rawset(__synx_bridge_actor_env, 'create_comm_channel', __synx_actor_create_comm)\n" ..
+        "  rawset(__synx_bridge_actor_env, 'createcommchannel', __synx_actor_create_comm)\n" ..
+        "end\n" ..
+        "local __synx_bridge_warn = warn\n" ..
+        "local __synx_bridge_synchronize = task.synchronize\n" ..
+        "local __synx_bridge_ok, __synx_bridge_error = pcall(function(...)\n" ..
+        source ..
+        "\nend, table.unpack(__synx_bridge_decoded_arguments, 1, __synx_bridge_decoded_count))\n" ..
+        "if __synx_bridge_synchronize then pcall(__synx_bridge_synchronize) end\n" ..
+        "if __synx_bridge_channel then pcall(function() __synx_bridge_channel:Fire() end) end\n" ..
+        "if not __synx_bridge_ok then pcall(__synx_bridge_warn, __synx_bridge_error) end\n"
+    local native_arguments = { encoded_arguments }
+    for index = 1, #instances do native_arguments[index + 1] = instances[index] end
+    native_arguments[#native_arguments + 1] = channel
+    local result = table.pack(pcall(native_runonactor, actor, wrapped,
+        table.unpack(native_arguments, 1, #native_arguments)))
+    if not result[1] then
+        close_job(job)
+        error(result[2], 0)
+    end
+    if result[2] ~= true then
+        close_job(job)
+        local reason = result[3]
+        error(type(reason) == "string" and reason or "runonactor failed", 0)
+    end
+    return true
+end
+
+runonactor = run_bridge
+run_on_actor = run_bridge
+
+function getactorthreads()
+    local threads = {}
+    for thread in pairs(active) do
+        threads[#threads + 1] = thread
+    end
+    return threads
+end
+
+function getactorfromthread(...)
+    if select("#", ...) == 1 then
+        local thread = ...
+        local job = active[thread]
+        if job then return job.actor end
+    end
+    return native_getactorfromthread(...)
+end"##;
+
+/// Former `-- @wrapper actor.SOURCE_PREFIX` block: the bridge prologue
+/// wrapped around user source handed to `runonactor`.
+pub(crate) const SOURCE_PREFIX: &str = r#"local function __synx_comm_folder(create)
+    local storage = game:GetService("ReplicatedStorage")
+    local folder = storage:FindFirstChild("__SynapseXCommChannels_2_0")
+    if folder ~= nil then
+        assert(folder:IsA("Folder"), "communication channel folder is invalid")
+        return folder
+    end
+    if not create then return nil end
+    folder = Instance.new("Folder")
+    folder.Name = "__SynapseXCommChannels_2_0"
+    folder.Parent = storage
+    return folder
+end
+if type(createcommchannel) ~= "function" then
+    createcommchannel = function()
+        local folder = __synx_comm_folder(true)
+        local id
+        repeat
+            id = math.random(1, 2147483647)
+        until folder:FindFirstChild(tostring(id)) == nil
+        local channel = Instance.new("BindableEvent")
+        channel.Name = tostring(id)
+        channel.Parent = folder
+        return id, channel
+    end
+end
+if type(getcommchannel) ~= "function" then
+    getcommchannel = function(id)
+        if type(id) ~= "number" or id % 1 ~= 0 or id < 1 then return nil end
+        local folder = __synx_comm_folder(false)
+        if folder == nil then return nil end
+        local channel = folder:FindFirstChild(tostring(id))
+        return channel and channel:IsA("BindableEvent") and channel or nil
+    end
+end
+if type(create_comm_channel) ~= "function" then create_comm_channel = createcommchannel end
+if type(get_comm_channel) ~= "function" then get_comm_channel = getcommchannel end
+do
+    local actor_env = getgenv()
+    if type(actor_env) == "table" then
+        local real_task = actor_env.__synx_actor_real_task
+        if type(real_task) ~= "table" then
+            real_task = task
+            actor_env.__synx_actor_real_task = real_task
+        end
+        if not actor_env.__synx_actor_vm_keepalive then
+            actor_env.__synx_actor_vm_keepalive = true
+            local spawn = type(real_task) == "table" and real_task.spawn or nil
+            if type(spawn) == "function" then
+                pcall(spawn, function()
+                    while true do
+                        if type(real_task.wait) == "function" then
+                            real_task.wait(60)
+                        else
+                            task.wait(60)
+                        end
+                    end
+                end)
+            end
+        end
+    end
+end
+task.defer(function(...)
+local function __synx_actor_error_handler(reason)
+    local message = "unknown error"
+    local message_ok, text = pcall(tostring, reason)
+    if message_ok and type(text) == "string" and #text > 0 then message = text end
+    local trace = message
+    if type(debug) == "table" and type(debug.traceback) == "function" then
+        local trace_ok, traced = pcall(debug.traceback, message, 2)
+        if trace_ok and type(traced) == "string" and #traced > 0 then
+            local kept = {}
+            local first = true
+            for line in string.gmatch(traced, "[^\r\n]+") do
+                if first then
+                    kept[#kept + 1] = line
+                    first = false
+                elseif string.sub(line, 1, 5) ~= "synx_"
+                    and string.sub(line, 1, 9) ~= "__synx_"
+                    and string.sub(line, 1, 7) ~= "elixir_"
+                    and not string.find(line, "function __synx_", 1, true)
+                    and not string.find(line, "function synx_", 1, true) then
+                    kept[#kept + 1] = line
+                end
+            end
+            trace = table.concat(kept, "\n")
+        end
+    end
+    local report = rawget(getgenv(), "__synx_report_error_raw")
+    if type(report) == "function" then
+        pcall(report, "runtime", "Synapse X User Script", message, trace)
+    else
+        local native = rawget(getgenv(), "__synx_report_script_error_raw")
+        local reported = false
+        if type(native) == "function" then
+            reported = pcall(native, "runtime", "Synapse X User Script", message, trace)
+        end
+        local console_on = true
+        local enabled = rawget(getgenv(), "__synx_console_enabled_raw")
+        if type(enabled) == "function" then
+            local ok_on, on = pcall(enabled)
+            if ok_on and on == false then console_on = false end
+        end
+        if not reported or not console_on then
+            pcall(warn, "[Synapse X] Runtime Error\n" .. trace)
+        end
+    end
+    return trace
+end
+xpcall(function(...)"#;
+
+/// Former `-- @wrapper actor.SOURCE_SUFFIX` block: closes the bridge envelope.
+pub(crate) const SOURCE_SUFFIX: &str = r#"end, __synx_actor_error_handler, ...)
+end, ...)
+return "queued""#;
+
+#[cfg(test)]
+mod wrapper_tests {
+    use super::{SOURCE_PREFIX, SOURCE_SUFFIX, WRAPPER_SOURCE};
+
+    #[test]
+    fn bridge_envelope_wraps_user_source_in_order() {
+        assert!(SOURCE_PREFIX.contains("task.defer(function(...)"));
+        assert!(SOURCE_PREFIX.trim_end().ends_with("xpcall(function(...)"));
+        assert!(SOURCE_SUFFIX.contains("end, __synx_actor_error_handler, ...)"));
+        assert!(SOURCE_SUFFIX.trim_end().ends_with("return \"queued\""));
+        let wrapped = format!("{SOURCE_PREFIX}\nreturn 1\n{SOURCE_SUFFIX}");
+        crate::scripts::luau::compile_user(&wrapped).expect("actor bridge envelope compiles");
+    }
+
+    #[test]
+    fn wrapper_source_keeps_the_actor_bookkeeping() {
+        for needle in [
+            "local active = {}",
+            "local retained_actors = setmetatable({}, { __mode = \"k\" })",
+            "local function close_job(job)",
+            "local ARGUMENT_DECODER",
+            "runonactor = run_bridge",
+            "run_on_actor = run_bridge",
+            "function getactorthreads()",
+            "function getactorfromthread(...)",
+            "runonactor supports at most 62 distinct Instance arguments",
+        ] {
+            assert!(WRAPPER_SOURCE.contains(needle), "actor wrapper lost {needle:?}");
+        }
+    }
+}

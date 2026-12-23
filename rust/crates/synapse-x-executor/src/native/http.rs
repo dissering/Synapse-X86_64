@@ -740,6 +740,17 @@ pub fn stop() {
     jobs().lock().unwrap_or_else(|poison| poison.into_inner()).begin_shutdown();
 }
 
+/// request and its http_request alias.
+///
+/// Startup stage `http_api`; the shared prelude state is in scope.
+pub(crate) const PRELUDE_API_SOURCE: &str = r#"publish("request", function(options)
+    return synx.native("request", options)
+end)
+
+publish("http_request", function(options)
+    return request(options)
+end)"#;
+
 #[cfg(test)]
 mod tests {
     use super::{check_body_length, content_type_name, is_http_url};
@@ -1022,3 +1033,118 @@ mod tests {
                                                       
      
  
+
+/// Former `-- @wrapper http.WRAPPER` block, now owned by this module.
+pub(crate) const WRAPPER_SOURCE: &str = r#"local start_request = __synx_http_start
+local poll_request = __synx_http_poll
+local cancel_request = __synx_http_cancel
+local hardware_id, data_model = gethwid, game
+local function token(value)
+    return type(value) == "string" and #value > 0 and not string.find(value, "[^!#$%%&'*+%.%^_`|~%w%-]")
+end
+function request(options)
+    if type(options) == "string" then options = { Url = options } end
+    assert(type(options) == "table", "request expects an options table")
+    assert(type(options.Url) == "string", "request.Url must be a string")
+    assert(options.Headers == nil or type(options.Headers) == "table", "request.Headers must be a table")
+    assert(options.Cookies == nil or type(options.Cookies) == "table", "request.Cookies must be a table")
+    assert(options.Body == nil or type(options.Body) == "string", "request.Body must be a string")
+    local method = options.Method or "GET"
+    assert(token(method), "request.Method must be an HTTP token")
+    local headers = {}
+    local header_names = {}
+    local cookie_header
+    for key, value in pairs(options.Headers or {}) do
+        assert(token(key) and type(value) == "string" and not string.find(value, "[\r\n%z]"), "invalid request header")
+        header_names[string.lower(key)] = true
+        if string.lower(key) == "cookie" then cookie_header = value
+        else headers[#headers + 1] = key .. ": " .. value end
+    end
+    if not header_names["syn-fingerprint"] and
+        not header_names["synapsex-fingerprint"] and type(hardware_id) == "function" then
+        local ok, fingerprint = pcall(hardware_id)
+        if ok and type(fingerprint) == "string" and #fingerprint > 0 and
+            not string.find(fingerprint, "[\r\n%z]") then
+            headers[#headers + 1] = "Syn-Fingerprint: " .. fingerprint
+        end
+    end
+    if not header_names["synapsex-user-identifier"] and data_model ~= nil then
+        local ok, identifier = pcall(function()
+            local player = data_model:GetService("Players").LocalPlayer
+            return player and player.UserId
+        end)
+        if ok and type(identifier) == "number" and identifier > 0 and
+            identifier < math.huge and identifier % 1 == 0 then
+            headers[#headers + 1] = "SynapseX-User-Identifier: " .. string.format("%.0f", identifier)
+        end
+    end
+    if data_model ~= nil and
+        (not header_names["roblox-game-id"] or not header_names["roblox-session-id"]) then
+        local ok, job_id = pcall(function() return data_model.JobId end)
+        if ok and type(job_id) == "string" and #job_id > 0 and
+            not string.find(job_id, "[\r\n%z]") then
+            if not header_names["roblox-game-id"] then
+                headers[#headers + 1] = "Roblox-Game-Id: " .. job_id
+            end
+            if not header_names["roblox-session-id"] then
+                local session = { GameId = job_id }
+                local place_ok, place_id = pcall(function() return data_model.PlaceId end)
+                if place_ok and type(place_id) == "number" and place_id > 0 and
+                    place_id < math.huge and place_id % 1 == 0 then
+                    session.PlaceId = string.format("%.0f", place_id)
+                end
+                local encoded_ok, encoded = pcall(function()
+                    return data_model:GetService("HttpService"):JSONEncode(session)
+                end)
+                if encoded_ok and type(encoded) == "string" and #encoded > 0 and
+                    not string.find(encoded, "[\r\n%z]") then
+                    headers[#headers + 1] = "Roblox-Session-Id: " .. encoded
+                end
+            end
+        end
+    end
+    local cookies = {}
+    if cookie_header then cookies[#cookies + 1] = cookie_header end
+    for key, value in pairs(options.Cookies or {}) do
+        assert(token(key) and type(value) == "string" and not string.find(value, "[\r\n%z;]"), "invalid request cookie")
+        cookies[#cookies + 1] = key .. "=" .. value
+    end
+    if #cookies > 0 then headers[#headers + 1] = "Cookie: " .. table.concat(cookies, "; ") end
+    assert(coroutine.isyieldable(), "request requires a yieldable thread; call it from task.spawn or task.defer")
+    local handle, reason = start_request(
+        options.Url, string.upper(method), options.Body or "", table.concat(headers, "\r\n"))
+    assert(handle, reason)
+    local code, body, rawheaders, success, status_message
+    local completed, wait_error = pcall(function()
+        local pending_polls = 0
+        while true do
+            local ready
+            ready, code, body, rawheaders, success, status_message = poll_request(handle)
+            if ready then break end
+            pending_polls = pending_polls + 1
+            local delay = 0.01 * 2 ^ math.min(pending_polls - 1, 4)
+            if delay > 0.1 then delay = 0.1 end
+            task.wait(delay)
+        end
+    end)
+    if not completed then
+        pcall(cancel_request, handle)
+        error(wait_error, 0)
+    end
+    assert(code, body)
+    local parsed, response_cookies, names = {}, {}, {}
+    for key, value in string.gmatch(rawheaders, "([^\r\n:]+):[ \t]*([^\r\n]*)") do
+        local lower = string.lower(key)
+        local name = names[lower] or key
+        names[lower] = name
+        parsed[name] = parsed[name] and parsed[name] .. ", " .. value or value
+        if lower == "set-cookie" then
+            local cookie_name, cookie_value = string.match(value, "^([^=; ]+)=([^;]*)")
+            if cookie_name then response_cookies[cookie_name] = cookie_value end
+        end
+    end
+    return { StatusCode = code, StatusMessage = status_message, Body = body, Headers = parsed,
+        Cookies = response_cookies, Success = success }
+end
+http = http or {}
+http.request = request"#;

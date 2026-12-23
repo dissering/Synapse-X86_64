@@ -24,8 +24,10 @@ use guest::exec as guest_exec;
 
 use crate::communication::{console_log, error};
 use crate::logging::trace;
+use crate::MAX_SCRIPT_BYTES;
 
-const MAX_SOURCE: usize = 10 * 1024 * 1024;
+// Diagnostic text (identity, prepare messages, error reports) stays small; a
+// script's own return value is a payload and may use the full script cap.
 const MAX_DIAGNOSTIC: usize = 16 * 1024;
 const MAX_ERROR_BATCH: usize = 32;
 const PROTOCOL_VERSION: u8 = b'3';
@@ -207,10 +209,21 @@ fn push_bounded_blob(buffer: &mut Vec<u8>, text: &str, limit: usize) {
 }
 
 fn write_blob(pipe: Handle, text: &str) {
-    let bytes = utf8_prefix(text, MAX_DIAGNOSTIC).as_bytes();
+    write_blob_with_limit(pipe, text, MAX_DIAGNOSTIC)
+}
+
+fn write_blob_with_limit(pipe: Handle, text: &str, limit: usize) {
+    let bytes = utf8_prefix(text, limit).as_bytes();
     if write_exact(pipe, &(bytes.len() as u32).to_le_bytes()) && !bytes.is_empty() {
         let _ = write_exact(pipe, bytes);
     }
+}
+
+/// Wire length acceptance for a source frame: zero is a protocol error, the
+/// cap itself is accepted, and one byte over is refused before any allocation.
+fn accepted_source_length(size: u32) -> Option<usize> {
+    let size = size as usize;
+    (size != 0 && size <= MAX_SCRIPT_BYTES).then_some(size)
 }
 
 fn read_source(pipe: Handle) -> Option<String> {
@@ -218,10 +231,7 @@ fn read_source(pipe: Handle) -> Option<String> {
     if !read_exact(pipe, &mut size_bytes) {
         return None;
     }
-    let size = u32::from_le_bytes(size_bytes) as usize;
-    if size == 0 || size > MAX_SOURCE {
-        return None;
-    }
+    let size = accepted_source_length(u32::from_le_bytes(size_bytes))?;
     let mut source = vec![0u8; size];
     if !read_exact(pipe, &mut source) {
         return None;
@@ -237,10 +247,14 @@ fn utf8_prefix(text: &str, limit: usize) -> &str {
     &text[..end]
 }
 
-fn truncate(mut text: String) -> String {
-    let end = utf8_prefix(&text, MAX_DIAGNOSTIC).len();
+fn truncate_to(mut text: String, limit: usize) -> String {
+    let end = utf8_prefix(&text, limit).len();
     text.truncate(end);
     text
+}
+
+fn truncate(text: String) -> String {
+    truncate_to(text, MAX_DIAGNOSTIC)
 }
 
 fn identity8_user_probe(source: &str) -> bool {
@@ -351,7 +365,7 @@ fn execute_on_vm_inner(source: &str, precompiled: Option<&[u8]>, persistent: boo
     trace::notes("guest", &outcome.notes);
     if outcome.ok {
         trace::info("guest execution reported success");
-        (true, truncate(outcome.returned))
+        (true, truncate_to(outcome.returned, MAX_SCRIPT_BYTES))
     } else {
         let report = error::format_guest_failure(chunk, outcome.faulted, &outcome.diagnostic);
         trace::error(&format!("guest execution failed: {}", outcome.diagnostic.replace('\n', " | ")));
@@ -690,7 +704,9 @@ fn serve(pipe: Handle) {
             let status = if ok { b'1' } else { b'0' };
             let _ = write_exact(pipe, &[status]);
             if detailed {
-                write_blob(pipe, &diagnostic);
+                // Failure text was already truncated to MAX_DIAGNOSTIC; only a
+                // successful script return can use the full script cap.
+                write_blob_with_limit(pipe, &diagnostic, MAX_SCRIPT_BYTES);
             }
         }
         b'C' => {
@@ -814,6 +830,124 @@ mod tests {
         assert!(wrapped.contains("[Synapse X] Runtime Error"));
         let bytecode = crate::scripts::luau::compile(&wrapped);
         assert!(bytecode.is_ok(), "deferred wrapper failed to compile: {:?}", bytecode.err());
+    }
+
+    #[test]
+    fn source_length_accepts_the_cap_and_refuses_one_more() {
+        assert_eq!(MAX_SCRIPT_BYTES, 256 * 1024 * 1024);
+        assert_eq!(accepted_source_length(0), None);
+        assert_eq!(accepted_source_length(1), Some(1));
+        assert_eq!(accepted_source_length(MAX_SCRIPT_BYTES as u32), Some(MAX_SCRIPT_BYTES));
+        assert_eq!(accepted_source_length(MAX_SCRIPT_BYTES as u32 + 1), None);
+        assert_eq!(accepted_source_length(u32::MAX), None);
+    }
+
+    #[test]
+    fn output_truncation_uses_the_script_cap_for_payloads() {
+        let exact = "x".repeat(1024);
+        assert_eq!(truncate_to(exact.clone(), MAX_SCRIPT_BYTES), exact);
+        assert_eq!(truncate_to("abcdef".into(), 3), "abc");
+        // Multi-byte text is cut on a character boundary.
+        assert_eq!(truncate_to("éé".into(), 3), "é");
+        assert_eq!(truncate("y".repeat(MAX_DIAGNOSTIC + 1)).len(), MAX_DIAGNOSTIC);
+    }
+
+    fn unique_pipe_name(label: &str) -> Vec<u16> {
+        use std::sync::atomic::AtomicU32;
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        string_to_wide(&format!(
+            "\\\\.\\pipe\\synx_{label}_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ))
+    }
+
+    fn open_test_client(name: &[u16]) -> Handle {
+        let client = unsafe {
+            k32::CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                core::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        assert!(!client.is_null() && client != INVALID_HANDLE_VALUE);
+        client
+    }
+
+    fn spawn_server(
+        name: Vec<u16>,
+        handler: impl FnOnce(Handle) + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let pipe = unsafe {
+                k32::CreateNamedPipeW(
+                    name.as_ptr(),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    1,
+                    65536,
+                    65536,
+                    0,
+                    core::ptr::null_mut(),
+                )
+            };
+            assert!(!pipe.is_null() && pipe != INVALID_HANDLE_VALUE);
+            let _ = ready_tx.send(());
+            let connected = unsafe { k32::ConnectNamedPipe(pipe, core::ptr::null_mut()) } != 0
+                || k32::last_error() == ERROR_PIPE_CONNECTED;
+            assert!(connected);
+            handler(pipe);
+            unsafe {
+                k32::DisconnectNamedPipe(pipe);
+                k32::CloseHandle(pipe);
+            }
+        });
+        ready_rx.recv().expect("server ready");
+        server
+    }
+
+    #[test]
+    fn declared_source_over_the_cap_is_refused_with_the_protocol_error() {
+        let name = unique_pipe_name("source_over_cap");
+        let server = spawn_server(name.clone(), serve);
+        let client = open_test_client(&name);
+        let mut request = [0u8; 5];
+        request[0] = b'X';
+        request[1..].copy_from_slice(&(MAX_SCRIPT_BYTES as u32 + 1).to_le_bytes());
+        assert!(write_exact(client, &request));
+        let mut status = [0u8; 1];
+        assert!(read_exact(client, &mut status));
+        assert_eq!(status[0], b'0');
+        assert_eq!(
+            read_blob(client),
+            "invalid source length, UTF-8 or incomplete request"
+        );
+        unsafe { k32::CloseHandle(client) };
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn short_declared_source_is_refused() {
+        let name = unique_pipe_name("source_short");
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let server = spawn_server(name.clone(), move |pipe| {
+            let _ = result_tx.send(read_source(pipe));
+        });
+        let client = open_test_client(&name);
+        // Declare eight bytes but deliver only three, then close: the bounded
+        // read must fail closed instead of accepting a partial payload.
+        let mut request = [0u8; 7];
+        request[..4].copy_from_slice(&8u32.to_le_bytes());
+        request[4..].copy_from_slice(b"abc");
+        assert!(write_exact(client, &request));
+        unsafe { k32::CloseHandle(client) };
+        assert_eq!(result_rx.recv().expect("server result"), None);
+        server.join().expect("server thread");
     }
 
     #[test]

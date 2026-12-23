@@ -319,3 +319,18 @@ pub fn register() -> Result<(), String> {
                                                                   
      
  
+
+/// Former `-- @wrapper function_hash.WRAPPER` block, now owned by this module.
+pub(crate) const WRAPPER_SOURCE: &str = r#"local provider = __synx_getfunctionhash_raw
+local bytecode_provider = __synx_getfunctionbytecode_raw
+local natives = rawget(getgenv(), "__synx_natives")
+assert(type(provider) == "function" and type(bytecode_provider) == "function"
+    and type(natives) == "table", "function hash provider registration failed")
+rawset(natives, "getfunctionhash", provider)
+rawset(natives, "getfunctionbytecode", bytecode_provider)
+function getfunctionhash(fn)
+    return assert(provider(fn))
+end
+function getfunctionbytecode(fn)
+    return assert(bytecode_provider(fn))
+end"#;

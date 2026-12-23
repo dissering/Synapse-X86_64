@@ -5,10 +5,11 @@ title: "API Reference"
 # API Reference
 
 The executor surface, grouped the way this site's sidebar is grouped. Every name
-here is registered by this build: the declarations in `rust/env/api.d.lua`, the
-bindings `rust/env/init.lua` publishes, and the native namespaces under
-`rust/crates/synapse-x-executor/src/native/`. If a name is not in those files it
-is not in this reference.
+here is registered by this build: the declarations in the Rust-owned type
+definitions (`rust/crates/synapse-x-type-definitions/src/lib.rs`, materialized
+under `.build/generated-definitions/`) and the native namespaces under
+`rust/crates/synapse-x-executor/src/native/`. If a
+name is not in those files it is not in this reference.
 
 ## How to read an entry
 

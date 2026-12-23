@@ -219,3 +219,29 @@ pub fn register() -> Result<(), String> {
                                              
      
  
+
+/// InsertService asset loading.
+///
+/// Startup stage `getobjects_api`; the shared prelude state is in scope.
+pub(crate) const PRELUDE_API_SOURCE: &str = r#"function getobjects(asset)
+    assert(type(asset) == "string", "getobjects expects an asset string")
+    local service = game:GetService("InsertService")
+    local ok, container = pcall(function() return service:LoadLocalAsset(asset) end)
+    if not ok or typeof(container) ~= "Instance" then
+        local id = tonumber(string.match(asset, "%d+"))
+        assert(id, "getobjects expects an asset id")
+        container = service:LoadAsset(id)
+    end
+    if container.ClassName == "Tool" then
+        container.Parent = nil
+        return { container }
+    end
+    local result = {}
+    for _, child in ipairs(container:GetChildren()) do
+        child.Parent = nil
+        result[#result + 1] = child
+    end
+    container:Destroy()
+    return result
+end
+get_objects = getobjects"#;

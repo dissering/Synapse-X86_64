@@ -17,6 +17,13 @@ trampoline as the substantial ones.
 The V3 compatibility namespace. `syn.crypt` and `syn.crypto` are the same table
 as `__synx_v3_crypt`.
 
+### Native lookup
+
+| Function | Signature | Description | Status |
+| --- | --- | --- | --- |
+| `syn.native` | `syn.native(name: string, ...: any): ...any` | Calls a native by name; raises `not supported by this executor: <name>` when unavailable. `synx.native` is the deprecated alias. | existing |
+| `syn.has` | `syn.has(name: string): boolean` | True when a native name resolves. `synx.has` is the deprecated alias. | existing |
+
 ### Cache, identity and clipboard
 
 | Function | Signature | Description | Status |

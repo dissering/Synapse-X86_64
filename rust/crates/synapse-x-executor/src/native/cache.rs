@@ -50,3 +50,11 @@ pub fn register() -> Result<(), String> {
     });
     Ok(())
 }
+
+/// The public `cache` table forwards.
+///
+/// Startup stage `cache_api`; the shared prelude state is in scope.
+pub(crate) const PRELUDE_API_SOURCE: &str = r#"cache = {}
+cache.invalidate = mark_forwarder(function(instance) return synx.native("__synx_cache_invalidate", instance) end)
+cache.iscached = mark_forwarder(function(instance) return synx.native("__synx_cache_iscached", instance) end)
+cache.replace = mark_forwarder(function(instance, replacement) return synx.native("__synx_cache_replace", instance, replacement) end)"#;

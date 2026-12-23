@@ -834,6 +834,66 @@ pub fn register() -> Result<(), String> {
     Ok(())
 }
 
+/// Clipboard forwards and the fps estimate.
+///
+/// Startup stage `window_api`; the shared prelude state is in scope.
+pub(crate) const PRELUDE_API_SOURCE: &str = r#"publish("setclipboard", function(text)
+    return synx.native("setclipboard", text)
+end)
+
+publish("toclipboard", function(text)
+    return setclipboard(text)
+end)
+
+publish("getclipboard", function()
+    return synx.native("getclipboard")
+end)
+
+publish("getfps", function()
+    if synx.has("getfps") then
+        return synx.native("getfps")
+    end
+    return math.floor(1 / math.max(task.wait(), 1 / 240))
+end)"#;
+
+/// BindableEvent communication channels.
+///
+/// Startup stage `comm_channels`; the shared prelude state is in scope.
+pub(crate) const PRELUDE_COMM_SOURCE: &str = r#"local comm_channel_folder_name = "__SynapseXCommChannels_2_0"
+local function comm_channel_folder(create)
+    local storage = game:GetService("ReplicatedStorage")
+    local folder = storage:FindFirstChild(comm_channel_folder_name)
+    if folder ~= nil then
+        assert(folder:IsA("Folder"), "communication channel folder is invalid")
+        return folder
+    end
+    if not create then return nil end
+    folder = Instance.new("Folder")
+    folder.Name = comm_channel_folder_name
+    folder.Parent = storage
+    return folder
+end
+
+publish("createcommchannel", function()
+    local folder = comm_channel_folder(true)
+    local id
+    repeat
+        id = math.random(1, 2147483647)
+    until folder:FindFirstChild(tostring(id)) == nil
+    local channel = Instance.new("BindableEvent")
+    channel.Name = tostring(id)
+    channel.Parent = folder
+    return id, channel
+end)
+
+publish("getcommchannel", function(id)
+    if type(id) ~= "number" or id % 1 ~= 0 or id < 1 then return nil end
+    local folder = comm_channel_folder(false)
+    if folder == nil then return nil end
+    local channel = folder:FindFirstChild(tostring(id))
+    return channel and channel:IsA("BindableEvent") and channel or nil
+end)"#;
+
 #[cfg(test)]
 mod tests {
     use super::{accept_thread, class_matches, exposed_environment_name, BASE64_ALIASES,
@@ -903,3 +963,146 @@ mod tests {
                                                                                                     
      
  
+
+/// Former `-- @wrapper misc.WRAPPER` block, now owned by this module.
+pub(crate) const WRAPPER_SOURCE: &str = r#"local clipboard_set = __synx_clipboard_set
+local clipboard_get = __synx_clipboard_get
+local message_box_start = __synx_message_box_start
+local message_box_poll = __synx_message_box_poll
+local mouse_input = __synx_mouse_input
+
+local function checked(callback, ...)
+    local result, reason = callback(...)
+    assert(result ~= nil and result ~= false, reason or "Windows operation failed")
+    return result
+end
+function setclipboard(text) checked(clipboard_set, text) end
+function getclipboard() return checked(clipboard_get) end
+function messagebox(text, title, flags)
+    local id = checked(message_box_start, tostring(text), tostring(title or "Synapse X"), flags or 0)
+    while true do
+        local result, reason = message_box_poll(id)
+        assert(reason == nil, reason)
+        if result ~= nil then return result end
+        task.wait()
+    end
+end
+local virtual_input_manager_service
+local user_input_service_instance
+local keycode_by_name
+local DIGIT_KEY_NAMES = {
+    [0x30] = "Zero", [0x31] = "One", [0x32] = "Two", [0x33] = "Three", [0x34] = "Four",
+    [0x35] = "Five", [0x36] = "Six", [0x37] = "Seven", [0x38] = "Eight", [0x39] = "Nine",
+}
+local NAMED_KEY_CODES = {
+    [0x08] = "Backspace", [0x09] = "Tab", [0x0D] = "Return", [0x13] = "Pause",
+    [0x14] = "CapsLock", [0x1B] = "Escape", [0x20] = "Space", [0x21] = "PageUp",
+    [0x22] = "PageDown", [0x23] = "End", [0x24] = "Home", [0x25] = "Left",
+    [0x26] = "Up", [0x27] = "Right", [0x28] = "Down", [0x2C] = "PrintScreen",
+    [0x2D] = "Insert", [0x2E] = "Delete", [0x5B] = "LeftMeta", [0x5C] = "RightMeta",
+    [0x90] = "NumLock", [0x91] = "ScrollLock", [0xA0] = "LeftShift", [0xA1] = "RightShift",
+    [0xA2] = "LeftControl", [0xA3] = "RightControl", [0xA4] = "LeftAlt", [0xA5] = "RightAlt",
+}
+local function virtual_input_manager()
+    if virtual_input_manager_service == nil then
+        virtual_input_manager_service = game:GetService("VirtualInputManager")
+    end
+    return virtual_input_manager_service
+end
+local function user_input_service()
+    if user_input_service_instance == nil then
+        user_input_service_instance = game:GetService("UserInputService")
+    end
+    return user_input_service_instance
+end
+local function mouse_event_position(x, y)
+    if type(x) == "number" and type(y) == "number" then return x, y end
+    local position = user_input_service():GetMouseLocation()
+    return position.X, position.Y
+end
+local function send_mouse_button(button, down, x, y)
+    local px, py = mouse_event_position(x, y)
+    virtual_input_manager():SendMouseButtonEvent(px, py, button, down, game, 1)
+end
+function mouse1click() send_mouse_button(0, true); send_mouse_button(0, false) end
+function mouse1press(x, y) send_mouse_button(0, true, x, y) end
+function mouse1release(x, y) send_mouse_button(0, false, x, y) end
+function mouse2click() send_mouse_button(1, true); send_mouse_button(1, false) end
+function mouse2press(x, y) send_mouse_button(1, true, x, y) end
+function mouse2release(x, y) send_mouse_button(1, false, x, y) end
+function mousemoveabs(x, y) virtual_input_manager():SendMouseMoveEvent(x, y, game) end
+function mousemoverel(x, y)
+    local position = user_input_service():GetMouseLocation()
+    virtual_input_manager():SendMouseMoveEvent(position.X + x, position.Y + y, game)
+end
+function mousescroll(delta, x, y)
+    local forward, notches
+    if type(delta) == "boolean" then
+        forward, notches = delta, 1
+    else
+        assert(type(delta) == "number" and delta == delta and delta ~= 0,
+            "mousescroll expects a non-zero delta")
+        forward = delta > 0
+        notches = math.max(1, math.floor(math.abs(delta) / 120))
+    end
+    local px, py = mouse_event_position(x, y)
+    local manager = virtual_input_manager()
+    for _ = 1, notches do
+        manager:SendMouseWheelEvent(px, py, forward, game)
+    end
+end
+local function windows_keycode(code)
+    assert(type(code) == "number" and code >= 0 and code <= 0xFF and code % 1 == 0,
+        "key code must be a Windows virtual-key code")
+    if keycode_by_name == nil then
+        keycode_by_name = {}
+        for _, item in ipairs(Enum.KeyCode:GetEnumItems()) do
+            keycode_by_name[item.Name] = item
+        end
+    end
+    local name
+    if code >= 0x41 and code <= 0x5A then
+        name = string.char(code)
+    elseif code >= 0x30 and code <= 0x39 then
+        name = DIGIT_KEY_NAMES[code]
+    elseif code >= 0x70 and code <= 0x87 then
+        name = "F" .. tostring(code - 0x70 + 1)
+    else
+        name = NAMED_KEY_CODES[code]
+    end
+    local item = name and keycode_by_name[name]
+    assert(item ~= nil, "unsupported Windows key code: " .. tostring(code))
+    return item
+end
+function keypress(code)
+    virtual_input_manager():SendKeyEvent(true, windows_keycode(code), false, game)
+end
+function keyrelease(code)
+    virtual_input_manager():SendKeyEvent(false, windows_keycode(code), false, game)
+end
+function keyclick(code)
+    local key = windows_keycode(code)
+    local manager = virtual_input_manager()
+    manager:SendKeyEvent(true, key, false, game)
+    manager:SendKeyEvent(false, key, false, game)
+end
+key_press, key_release, key_click = keypress, keyrelease, keyclick
+keytap, key_tap = keyclick, keyclick"#;
+
+#[cfg(test)]
+mod wrapper_tests {
+    use super::WRAPPER_SOURCE;
+
+    #[test]
+    fn wrapper_source_keeps_the_input_aliases() {
+        for needle in [
+            "key_press, key_release, key_click = keypress, keyrelease, keyclick",
+            "keytap, key_tap = keyclick, keyclick",
+            "mousescroll expects a non-zero delta",
+            "key code must be a Windows virtual-key code",
+        ] {
+            assert!(WRAPPER_SOURCE.contains(needle), "misc wrapper lost {needle:?}");
+        }
+        crate::scripts::luau::compile(WRAPPER_SOURCE).expect("misc wrapper source compiles");
+    }
+}

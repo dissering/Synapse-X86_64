@@ -1358,6 +1358,7 @@ dependencies = [
  "elixir-win",
  "image",
  "regex",
+ "roblox-bridge",
  "ruzstd",
  "sha1",
  "sha2",
@@ -1370,6 +1371,13 @@ dependencies = [
 [[package]]
 name = "synapse-x-native-core"
 version = "1.0.0"
+
+[[package]]
+name = "synapse-x-type-definitions"
+version = "1.0.0"
+dependencies = [
+ "sha2",
+]
 
 [[package]]
 name = "thiserror"

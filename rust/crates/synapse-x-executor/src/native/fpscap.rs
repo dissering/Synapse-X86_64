@@ -12,6 +12,8 @@ use guest::{
     memory::{plausible_ptr, read_i32, read_ptr, read_raw, read_u32, write_i32, write_ptr, write_raw},
 };
 
+use crate::native::support;
+
 const NAME_RVA: usize = 0x2C18DE;
 const DESCRIPTOR_RVA: usize = 0x73612E8;
 const TARGET_RVA: usize = 0x7423E30;
@@ -109,5 +111,70 @@ pub fn register() -> Result<(), String> {
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());
         }
     });
+    support::install(snapshot.image_base, snapshot.lua_state)?;
+    let mut callbacks = support::Callbacks::new().ok_or("fpscap thunk is unavailable")?;
+    callbacks.publish(snapshot.lua_state, "setfpscap", setfpscap_native)
+        .ok_or("setfpscap could not be installed")?;
+    callbacks.publish(snapshot.lua_state, "getfpscap", getfpscap_native)
+        .ok_or("getfpscap could not be installed")?;
     Ok(())
+}
+
+/// The wrapper accepted any number from 0 to 2^31-1 and floored it; NaN fails
+/// the self-comparison and infinities fail the range test.
+fn valid_rate(value: f64) -> Option<i32> {
+    if value.is_nan() || !(0.0..=2147483647.0).contains(&value) { return None; }
+    Some(value.floor() as i32)
+}
+
+/// The wrapper reports an unset cap as 60 and never above 240.
+fn reported_cap(stored: i32) -> i32 {
+    if stored == 0 { 60 } else { stored.min(240) }
+}
+
+unsafe extern "sysv64" fn setfpscap_native(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let rate = support::argument_cell(lua_state, 1)
+        .filter(|cell| support::cell_tag(cell) == TAG_NUMBER)
+        .and_then(|cell| valid_rate(f64::from_bits(support::cell_address(&cell) as u64)));
+    let Some(rate) = rate else {
+        return support::fail(lua_state, "FPS cap is outside the supported range");
+    };
+    let image = IMAGE_BASE.load(Ordering::Relaxed);
+    let stored = target(image)
+        .is_some_and(|location| write_i32(location, rate) && read_i32(location) == Some(rate));
+    if stored { 0 } else { support::fail(lua_state, "FPS cap storage is unavailable") }
+}
+
+unsafe extern "sysv64" fn getfpscap_native(lua_state: usize) -> i32 {
+    let _fs = FsRestore::new();
+    let image = IMAGE_BASE.load(Ordering::Relaxed);
+    let Some(stored) = target(image).and_then(read_i32) else {
+        return support::fail(lua_state, "FPS cap storage is unavailable");
+    };
+    push(lua_state, (reported_cap(stored) as f64).to_bits(), TAG_NUMBER)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{reported_cap, valid_rate};
+
+    #[test]
+    fn rate_validation_matches_the_wrapper() {
+        assert_eq!(valid_rate(60.0), Some(60));
+        assert_eq!(valid_rate(59.9), Some(59));
+        assert_eq!(valid_rate(0.0), Some(0));
+        assert_eq!(valid_rate(2147483647.0), Some(2147483647));
+        assert_eq!(valid_rate(-1.0), None);
+        assert_eq!(valid_rate(f64::NAN), None);
+        assert_eq!(valid_rate(f64::INFINITY), None);
+    }
+
+    #[test]
+    fn reported_cap_matches_the_wrapper() {
+        assert_eq!(reported_cap(0), 60);
+        assert_eq!(reported_cap(30), 30);
+        assert_eq!(reported_cap(240), 240);
+        assert_eq!(reported_cap(1000), 240);
+    }
 }

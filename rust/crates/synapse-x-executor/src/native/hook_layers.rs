@@ -1307,7 +1307,10 @@ pub(crate) fn register() -> Result<(), String> {
     let continuation = crate::native::newcclosure::yieldable_continuation();
     if continuation == 0 { return Err("yieldable continuation is unavailable for hook layers".into()); }
     let mut api = [0usize; 6];
-    guest::exec::with_guest_fs(|| unsafe {
+    let top_before = read_ptr(snapshot.lua_state + LS_TOP)
+        .filter(|&p| plausible_ptr(p))
+        .ok_or("hook keepalive stack is unavailable")?;
+    let installed = guest::exec::with_guest_fs(|| unsafe {
         let push: PushClosure = std::mem::transmute(snapshot.image_base + PUSH_CCLOSURE_RVA);
         let set_field: SetField = std::mem::transmute(snapshot.image_base + SET_FIELD_RVA);
         let create: CreateTable = std::mem::transmute(snapshot.image_base + CREATE_TABLE_RVA);
@@ -1315,7 +1318,8 @@ pub(crate) fn register() -> Result<(), String> {
             std::mem::transmute(synapse_hook_layers_forward as *const () as usize);
 
         create(snapshot.lua_state, 0, 0);
-        set_field(snapshot.lua_state, LUA_GLOBALSINDEX, c"__synx_hook_layers_keepalive".as_ptr());
+        // Inspect the table while it is still on the stack: lua_setfield pops
+        // it, so checking afterwards reads the slot below the old top instead.
         let top = read_ptr(snapshot.lua_state + LS_TOP)
             .ok_or("hook keepalive stack is unavailable")?;
         let slot = top.checked_sub(TVALUE_STRIDE)
@@ -1325,6 +1329,7 @@ pub(crate) fn register() -> Result<(), String> {
         }
         let table = read_ptr(slot).filter(|&p| plausible_ptr(p))
             .ok_or("hook keepalive table is unreadable")?;
+        set_field(snapshot.lua_state, LUA_GLOBALSINDEX, c"__synx_hook_layers_keepalive".as_ptr());
         KEEPALIVE.store(table, Ordering::Release);
 
         for (index, (name, id)) in [
@@ -1350,7 +1355,9 @@ pub(crate) fn register() -> Result<(), String> {
             set_field(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());
         }
         Ok::<(), String>(())
-    })?;
+    });
+    let _ = write_ptr(snapshot.lua_state + LS_TOP, top_before);
+    installed?;
     if api.contains(&0) { return Err("hook API closures are unavailable".into()); }
     let original_aliases = create_weak_key_table(snapshot)
         .ok_or("hook alias table is unavailable")?;

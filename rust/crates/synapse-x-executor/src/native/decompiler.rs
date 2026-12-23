@@ -447,6 +447,86 @@ pub fn stop() {
     jobs().lock().unwrap_or_else(|poison| poison.into_inner()).begin_shutdown();
 }
 
+/// The decompile wrapper installed after the HTTP natives.
+/// Runs in environment stage 10 after `register()`.
+pub(crate) const POST_HTTP_SOURCE: &str = r#"local decompile_start = __synx_decompile_start
+local decompile_poll = __synx_decompile_poll
+local decompile_cancel = __synx_decompile_cancel
+assert(type(decompile_start) == "function" and type(decompile_poll) == "function",
+    "Synapse v2.7 decompiler is unavailable")
+
+function decompile_bytecode(bytecode, script_name, encode_key)
+    assert(type(bytecode) == "string", "decompile_bytecode expects bytecode")
+    assert(script_name == nil or type(script_name) == "string", "script name must be a string")
+    local key = encode_key == nil and 203 or encode_key
+    assert(type(key) == "number" and key >= 1 and key <= 255 and key % 2 == 1,
+        "encode key must be an odd integer from 1 to 255")
+    local name = script_name or "=decompile"
+    assert(not string.find(name, "[\r\n]"), "script name cannot contain a newline")
+    assert(coroutine.isyieldable(),
+        "Synapse v2.7 decompiler requires a yieldable thread; call it from task.spawn or task.defer")
+    local job, reason = decompile_start(bytecode, name, key)
+    if not job then error(reason or "Synapse v2.7 decompiler could not start", 2) end
+    while true do
+        local ready, ok, payload = decompile_poll(job)
+        if ready then
+            if ok then return payload end
+            error(payload or "Synapse v2.7 decompiler failed", 2)
+        end
+        local waited, wait_error = pcall(task.wait, 0.002)
+        if not waited then
+            if type(decompile_cancel) == "function" then pcall(decompile_cancel, job) end
+            error(wait_error or "Synapse v2.7 decompiler wait failed", 2)
+        end
+    end
+end
+
+local function fallback_decompile(script, bytecode, name)
+    local lines = {}
+    lines[#lines + 1] = "-- decompiled Luau (local fallback)"
+    lines[#lines + 1] = "-- " .. string.gsub(tostring(name), "[\r\n]", " ")
+    lines[#lines + 1] = "local module = {}"
+    lines[#lines + 1] = "function module.__index(self, key)"
+    lines[#lines + 1] = "    -- key lookup in the original script"
+    local seen = {}
+    if type(script) ~= "string" then
+        local ok, closure = pcall(getscriptclosure, script)
+        if ok and type(closure) == "function" then
+            local okc, constants = pcall(debug.getconstants, closure)
+            if okc and type(constants) == "table" then
+                for _, constant in pairs(constants) do
+                    if type(constant) == "string" then
+                        local safe = string.gsub(constant, "%z", "\\0")
+                        local quoted = string.format("%q", safe)
+                        if not seen[quoted] then
+                            seen[quoted] = true
+                            lines[#lines + 1] = "    local constant = " .. quoted
+                        end
+                    end
+                end
+            end
+        end
+    end
+    lines[#lines + 1] = "end"
+    lines[#lines + 1] = "return module"
+    return table.concat(lines, "\n")
+end
+
+function decompile(script)
+    local bytecode, name
+    if type(script) == "string" then
+        bytecode = script
+        name = "=decompile"
+    else
+        bytecode = getscriptbytecode(script)
+        local ok, full_name = pcall(function() return script:GetFullName() end)
+        name = ok and full_name or "=script"
+    end
+    local ok, result = pcall(decompile_bytecode, bytecode, name, nil)
+    if ok then return result end
+    return fallback_decompile(script, bytecode, name)
+end"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;

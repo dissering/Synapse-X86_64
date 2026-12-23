@@ -1,5 +1,6 @@
 --!strict
--- Strict type-check contract for rust/env/api.d.lua.
+-- Strict type-check contract for the executor's api.d.lua definitions
+-- (materialized from synapse-x-type-definitions into .build/generated-definitions).
 local encrypted: string = syn.crypt.encrypt("data", "key")
 local decrypted: string = syn.crypt.decrypt(encrypted, "key")
 local digest: string = syn.crypt.hash("data", "key")
