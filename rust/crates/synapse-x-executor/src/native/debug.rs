@@ -1298,6 +1298,32 @@ unsafe extern "sysv64" fn debug_index_native(lua_state: usize) -> i32 {
     if support::push_cell(lua_state, &index.unwrap()) { 1 } else { 0 }
 }
 
+unsafe extern "sysv64" fn disassemble_native(lua_state: usize) -> i32 {
+    support::finish((|| -> Result<usize, usize> {
+        let Some(callback) = support::argument_cell(lua_state, 1)
+            .filter(|cell| support::cell_tag(cell) == TAG_FUNCTION) else {
+            return Err(support::fail(lua_state, "disassemble expects a function") as usize);
+        };
+        let mode = support::argument_cell(lua_state, 2);
+        let raw_mode = mode.as_ref().and_then(support::string_value).as_deref() == Some("raw");
+        let Some(raw) = support::global_function(lua_state, "__synx_disassemble_raw") else {
+            return Ok(0);
+        };
+        let count = support::call_lua(lua_state, raw,
+            &[callback, support::boolean_cell(raw_mode)])?;
+        let payload = if count >= 1 { support::result_cell(lua_state, 0) } else { None };
+        let Some(payload) = payload.filter(|cell| support::cell_tag(cell) != TAG_NIL) else {
+            let reason = if count >= 2 { support::result_cell(lua_state, 1)
+                .and_then(|cell| support::string_value(&cell)) } else { None };
+            return Err(support::fail(lua_state,
+                reason.as_deref().unwrap_or("disassemble failed")) as usize);
+        };
+        let Some(parse) = support::global_function(lua_state, "__synx_disassemble_parse_raw")
+            else { return Ok(0); };
+        support::call_lua(lua_state, parse, &[payload, support::boolean_cell(raw_mode)])
+    })())
+}
+
 unsafe extern "sysv64" fn helpers_init_native(lua_state: usize) -> i32 {
     let slots = [&PROTO_PROXIES, &ORIGINAL_ALIASES, &MARKED_NEW_CCLOSURES, &FUNCTION_NAMES,
         &FUNCTION_SOURCES, &FUNCTION_LINES, &HIDDEN_FUNCTIONS];
@@ -1369,6 +1395,7 @@ pub fn register() -> Result<(), String> {
         ("__synx_debug_isstackhidden_raw", isstackhidden_native),
         ("__synx_debug_index_raw", debug_index_native),
         ("__synx_debug_helpers_init_raw", helpers_init_native),
+        ("disassemble", disassemble_native),
     ] {
         callbacks.publish(snapshot.lua_state, name, callback)
             .ok_or_else(|| format!("debug helper {name} could not be installed"))?;

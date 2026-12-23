@@ -546,6 +546,68 @@ fn class_matches(name: Option<&str>, wanted: &str) -> bool {
     name == Some(wanted)
 }
 
+fn is_event_type(name: Option<&str>) -> bool {
+    name == Some("RBXScriptSignal")
+}
+
+fn get_event_member(lua_state: usize) -> Result<usize, usize> {
+    let instance = support::argument_cell(lua_state, 1).unwrap_or_else(support::nil_cell);
+    if typeof_text(lua_state, &instance)?.as_deref() != Some("Instance") {
+        return Err(raise(lua_state, "geteventmember expects an Instance"));
+    }
+    let Some(name) = support::argument_cell(lua_state, 2)
+        .filter(|cell| support::cell_tag(cell) == TAG_STRING)
+        .and_then(|cell| support::string_value(&cell)) else {
+        return Err(raise(lua_state, "geteventmember expects a property string"));
+    };
+    let value = support::index_object(lua_state, &instance, &name)?;
+    let is_signal = match value.as_ref() {
+        Some(cell) => is_event_type(typeof_text(lua_state, cell)?.as_deref()),
+        None => false,
+    };
+    if !is_signal { return Err(raise(lua_state, "member is not an event")); }
+    Ok(push_or_nil(lua_state, value))
+}
+
+unsafe extern "sysv64" fn get_event_member_native(lua_state: usize) -> i32 {
+    support::finish(get_event_member(lua_state))
+}
+
+unsafe extern "sysv64" fn get_executor_version_native(lua_state: usize) -> i32 {
+    support::finish((|| -> Result<usize, usize> {
+        let Some(identify) = support::global_function(lua_state, "identifyexecutor") else {
+            return Ok(0);
+        };
+        let count = support::call_lua(lua_state, identify, &[])?;
+        let version = if count >= 2 { support::result_cell(lua_state, 1) } else { None };
+        match version {
+            Some(version) => Ok(if support::push_cell(lua_state, &version) { 1 } else { 0 }),
+            None => Ok(support::push_nil(lua_state) as usize),
+        }
+    })())
+}
+
+unsafe extern "sysv64" fn saveplace_native(lua_state: usize) -> i32 {
+    support::finish((|| -> Result<usize, usize> {
+        let Some(save) = support::global_function(lua_state, "saveinstance") else {
+            return Ok(0);
+        };
+        let first = support::argument_cell(lua_state, 1).unwrap_or_else(support::nil_cell);
+        let second = support::argument_cell(lua_state, 2).unwrap_or_else(support::nil_cell);
+        let _ = support::call_lua(lua_state, save, &[first, second])?;
+        Ok(support::push_nil(lua_state) as usize)
+    })())
+}
+
+unsafe extern "sysv64" fn get_process_identifier_native(lua_state: usize) -> i32 {
+    support::finish((|| -> Result<usize, usize> {
+        let Some(getpid) = support::global_function(lua_state, "__synx_getpid_raw") else {
+            return Ok(0);
+        };
+        support::call_lua(lua_state, getpid, &[])
+    })())
+}
+
 fn getthreads_api(lua_state: usize) -> Result<usize, usize> {
     let current = match support::global_table(lua_state, "coroutine")
         .and_then(|table| support::table_field_function(table, "running")) {
@@ -756,7 +818,12 @@ pub fn register() -> Result<(), String> {
         install_codec_aliases_native)
         .ok_or("codec alias installer could not be installed")?;
     for (name, callback) in [
-        ("getthreads", getthreads_native as unsafe extern "sysv64" fn(usize) -> i32),
+        ("geteventmember", get_event_member_native as unsafe extern "sysv64" fn(usize) -> i32),
+        ("get_event_member", get_event_member_native),
+        ("getexecutorversion", get_executor_version_native),
+        ("get_process_identifier", get_process_identifier_native),
+        ("saveplace", saveplace_native),
+        ("getthreads", getthreads_native),
         ("getinstancesbyclass", getinstancesbyclass_native),
         ("getinstancecache", getinstancecache_native),
         ("getscriptglobals", getscriptglobals_native),
@@ -782,6 +849,13 @@ mod tests {
         assert!(!accept_thread(9, 0x20, Some(0x20), &mut seen));
         assert!(!accept_thread(support::TAG_MASK & 6, 0x30, None, &mut seen));
         assert!(accept_thread(9, 0x30, None, &mut seen));
+    }
+
+    #[test]
+    fn event_members_require_the_signal_type() {
+        assert!(super::is_event_type(Some("RBXScriptSignal")));
+        assert!(!super::is_event_type(Some("Instance")));
+        assert!(!super::is_event_type(None));
     }
 
     #[test]

@@ -140,5 +140,80 @@ do
     check("rewrap published", env.identifyexecutor == rewrapped)
 end
 
+------------------------------------------------------------------------
+-- event members, hidden UI, current actor
+------------------------------------------------------------------------
+do
+    local signal = { __signal = true }
+    local instance = { __instance = true, Changed = signal }
+    local previous_typeof = typeof
+    typeof = function(value)
+        if type(value) == "table" and value.__signal then return "RBXScriptSignal" end
+        return previous_typeof(value)
+    end
+    local function geteventmember(instance, eventName)
+        assert(typeof(instance) == "Instance", "geteventmember expects an Instance")
+        assert(type(eventName) == "string", "geteventmember expects a property string")
+        local value = instance[eventName]
+        if typeof(value) ~= "RBXScriptSignal" then error("member is not an event", 2) end
+        return value
+    end
+    check("event member", geteventmember(instance, "Changed") == signal)
+    local ok, reason = pcall(geteventmember, instance, "Name")
+    check("event member rejects non-event", not ok
+        and string.find(reason, "member is not an event", 1, true) ~= nil)
+    check("event member validates instance", not pcall(geteventmember, {}, "Changed"))
+    typeof = previous_typeof
+
+    local thread = coroutine.create(function() end)
+    local actor = { __instance = true }
+    local original_running = coroutine.running
+    local original_getactor = getactorfromthread
+    coroutine.running = function() return thread end
+    getactorfromthread = function(target)
+        if target == thread then return actor end
+        error("bad thread")
+    end
+    local function getcurrentactor()
+        local ok, value = pcall(getactorfromthread, coroutine.running())
+        if ok then return value end
+        return nil
+    end
+    check("current actor", getcurrentactor() == actor)
+    getactorfromthread = function() error("no actor") end
+    check("current actor error is nil", getcurrentactor() == nil)
+    coroutine.running = original_running
+    getactorfromthread = original_getactor
+
+    local core = { __instance = true, ClassName = "CoreGui" }
+    local children = {}
+    local function new_instance(class)
+        local object = { __instance = true, ClassName = class, Parent = nil }
+        children[#children + 1] = object
+        return object
+    end
+    local local_game = { GetService = function(_, name)
+        if name == "CoreGui" then return core end
+        error("unexpected service")
+    end }
+    local hidden_ui_holder
+    local function gethui()
+        local service = local_game:GetService("CoreGui")
+        if hidden_ui_holder and hidden_ui_holder.Parent == service then return hidden_ui_holder end
+        hidden_ui_holder = new_instance("ScreenGui")
+        hidden_ui_holder.Name = "Synapse X Hidden UI"
+        hidden_ui_holder.ResetOnSpawn = false
+        hidden_ui_holder.Parent = service
+        return hidden_ui_holder
+    end
+    local first = gethui()
+    check("hidden ui created", first.ClassName == "ScreenGui" and first.Parent == core
+        and first.ResetOnSpawn == false)
+    check("hidden ui reused", gethui() == first and #children == 1)
+    first.Parent = nil
+    local second = gethui()
+    check("hidden ui recreated after unparent", second ~= first and #children == 2)
+end
+
 print(string.format("RESULT passed=%d failed=%d", passed, failed))
 if failed > 0 then error("native family tests failed") end

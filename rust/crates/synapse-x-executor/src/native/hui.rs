@@ -13,6 +13,8 @@ use guest::layout::{CHILD_SLOT_STRIDE, HOLDER_BEGIN, HOLDER_END, INSTANCE_CHILDR
     LS_BASE, LS_STACK_LAST, LS_TOP, TAG_BOOLEAN, TVALUE_STRIDE};
 use guest::memory::{plausible_ptr, read_ptr, read_u8, read_u32, write_ptr, write_raw};
 
+use crate::native::support;
+
 const PUSH_CCLOSURE_RVA: usize = 0x236_554f;
 const SET_FIELD_RVA: usize = 0x236_4694;
 const PUSH_INSTANCE_RVA: usize = 0x236_c332;
@@ -23,6 +25,7 @@ const UDATA_LENGTH: usize = 4;
 const UDATA_INSTANCE: usize = 0x10;
 const MAX_CHILD_SLOTS: usize = 4096;
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+static HIDDEN_HOLDER: AtomicUsize = AtomicUsize::new(0);
 
 struct FsRestore(usize);
 impl FsRestore {
@@ -157,6 +160,64 @@ unsafe extern "sysv64" fn gethui(lua_state: usize) -> i32 {
     1
 }
 
+fn set_text_field(lua_state: usize, object: &[u8; TVALUE_STRIDE], name: &str, text: &str)
+    -> Result<(), usize> {
+    let Some(top) = read_ptr(lua_state + LS_TOP) else { return Err(0); };
+    let Some(value) = support::push_text(lua_state, text) else { return Err(0); };
+    let outcome = support::newindex_object(lua_state, object, name, &value);
+    let _ = write_ptr(lua_state + LS_TOP, top);
+    outcome
+}
+
+fn holder_matches(parent: Option<usize>, core: usize) -> bool {
+    parent == Some(core)
+}
+
+/// The Lua `gethui`: a hidden ScreenGui under CoreGui, reused while parented.
+fn holder_gui(lua_state: usize) -> Result<usize, usize> {
+    let Some(game) = support::global_value(lua_state, "game") else {
+        return Ok(support::push_nil(lua_state) as usize);
+    };
+    let Some(service_name) = support::push_text(lua_state, "CoreGui") else { return Ok(0); };
+    let count = support::call_object(lua_state, &game, "GetService", &[service_name])?;
+    if count < 1 { return Ok(support::push_nil(lua_state) as usize); }
+    let Some(core) = support::result_cell(lua_state, 0) else {
+        return Ok(support::push_nil(lua_state) as usize);
+    };
+    let Some(_core_keep) = support::Keep::store(lua_state, &core) else { return Ok(0); };
+    let existing = HIDDEN_HOLDER.load(Ordering::Acquire);
+    if existing != 0 {
+        let existing_cell = support::cell_from(existing, TAG_USERDATA);
+        if let Ok(Some(parent)) = support::index_object(lua_state, &existing_cell, "Parent") {
+            if holder_matches(Some(support::cell_address(&parent)), support::cell_address(&core)) {
+                return Ok(if support::push_cell(lua_state, &existing_cell) { 1 } else { 0 });
+            }
+        }
+    }
+    let Some(instance_table) = support::global_table(lua_state, "Instance") else {
+        return Ok(support::push_nil(lua_state) as usize);
+    };
+    let Some(new_instance) = support::table_field_function(instance_table, "new") else {
+        return Ok(support::push_nil(lua_state) as usize);
+    };
+    let Some(class_name) = support::push_text(lua_state, "ScreenGui") else { return Ok(0); };
+    let count = support::call_lua(lua_state, new_instance, &[class_name])?;
+    if count < 1 { return Ok(support::push_nil(lua_state) as usize); }
+    let Some(holder) = support::result_cell(lua_state, 0) else {
+        return Ok(support::push_nil(lua_state) as usize);
+    };
+    let holder_address = support::cell_address(&holder);
+    set_text_field(lua_state, &holder, "Name", "Synapse X Hidden UI")?;
+    support::newindex_object(lua_state, &holder, "ResetOnSpawn", &support::boolean_cell(false))?;
+    support::newindex_object(lua_state, &holder, "Parent", &core)?;
+    HIDDEN_HOLDER.store(holder_address, Ordering::Release);
+    Ok(if support::push_cell(lua_state, &holder) { 1 } else { 0 })
+}
+
+unsafe extern "sysv64" fn holder_gui_native(lua_state: usize) -> i32 {
+    support::finish(holder_gui(lua_state))
+}
+
 pub fn register() -> Result<(), String> {
     let snapshot = guest::exec::ready_snapshot()?;
     IMAGE_BASE.store(snapshot.image_base, Ordering::Relaxed);
@@ -180,5 +241,22 @@ pub fn register() -> Result<(), String> {
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name);
         }
     });
+    support::install(snapshot.image_base, snapshot.lua_state)?;
+    let mut callbacks = support::Callbacks::new()
+        .ok_or("hui callback thunk is unavailable")?;
+    callbacks.publish(snapshot.lua_state, "__synx_gethui_holder_raw", holder_gui_native)
+        .ok_or("gethui holder could not be installed")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::holder_matches;
+
+    #[test]
+    fn the_hidden_holder_is_reused_only_under_core_gui() {
+        assert!(holder_matches(Some(0x1000), 0x1000));
+        assert!(!holder_matches(Some(0x2000), 0x1000));
+        assert!(!holder_matches(None, 0x1000));
+    }
 }

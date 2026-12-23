@@ -135,6 +135,17 @@ function __synx_debug_isstackhidden_raw(target)
     return hidden_functions[target] == true
 end
 
+local hidden_ui_holder
+function __synx_gethui_holder_raw()
+    local core = game:GetService("CoreGui")
+    if hidden_ui_holder and hidden_ui_holder.Parent == core then return hidden_ui_holder end
+    hidden_ui_holder = Instance.new("ScreenGui")
+    hidden_ui_holder.Name = "Synapse X Hidden UI"
+    hidden_ui_holder.ResetOnSpawn = false
+    hidden_ui_holder.Parent = core
+    return hidden_ui_holder
+end
+
 function __synx_debug_index_raw(index, maximum, operation)
     assert(type(index) == "number" and index >= 1 and index <= 2147483647 and index % 1 == 0,
         operation .. ": index must be a positive integer")

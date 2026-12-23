@@ -4,6 +4,7 @@
                           
 use std::{arch::asm, collections::HashMap, ffi::c_char, sync::{Mutex, atomic::{AtomicUsize, Ordering}}};
 
+use crate::native::support;
 use guest::{Guest, layout::{LS_BASE, LS_EXTRA_SPACE, LS_GLOBAL, LS_GLOBALS,
     LS_STACK, LS_STACK_LAST, LS_TOP, TAG_BOOLEAN, TAG_NIL, TAG_NUMBER,
     TAG_STRING, TAG_TABLE, TAG_THREAD, TAG_FUNCTION, CLOSURE_PROTO,
@@ -942,6 +943,40 @@ unsafe extern "sysv64" fn actor_from_thread_raw(caller: usize) -> i32 {
     thread_owner_entry(caller, true)
 }
 
+fn get_current_actor(lua_state: usize) -> Result<usize, usize> {
+    let thread = match support::global_table(lua_state, "coroutine")
+        .and_then(|table| support::table_field_function(table, "running")) {
+        Some(running) => {
+            let count = support::call_lua(lua_state, running, &[])?;
+            if count >= 1 { support::result_cell(lua_state, 0) } else { None }
+        }
+        None => None,
+    };
+    let Some(getactor) = support::global_function(lua_state, "getactorfromthread") else {
+        return Ok(support::push_nil(lua_state) as usize);
+    };
+    let Some(pcall) = support::global_function(lua_state, "pcall") else {
+        return Ok(support::push_nil(lua_state) as usize);
+    };
+    let thread = thread.unwrap_or_else(support::nil_cell);
+    let count = support::call_lua(lua_state, pcall, &[support::function_cell(getactor), thread])?;
+    let ok = count >= 1 && support::result_boolean(lua_state, 0);
+    let actor = if count >= 2 { support::result_cell(lua_state, 1) } else { None };
+    match current_actor_result(ok, actor) {
+        Some(actor) => if support::push_cell(lua_state, &actor) { Ok(1) } else { Ok(0) },
+        None => Ok(support::push_nil(lua_state) as usize),
+    }
+}
+
+fn current_actor_result(ok: bool, actor: Option<[u8; TVALUE_STRIDE]>)
+    -> Option<[u8; TVALUE_STRIDE]> {
+    if ok { actor } else { None }
+}
+
+unsafe extern "sysv64" fn getcurrentactor_native(lua_state: usize) -> i32 {
+    support::finish(get_current_actor(lua_state))
+}
+
 unsafe extern "sysv64" fn script_from_thread_raw(caller: usize) -> i32 {
     let _fs = FsRestore::new();
     thread_owner_entry(caller, false)
@@ -1034,7 +1069,13 @@ pub fn register() -> Result<(), String> {
     register_callback(snapshot.lua_state, snapshot.image_base,
         c"getactorfromthread", actor_from_thread_raw)?;
     register_callback(snapshot.lua_state, snapshot.image_base,
-        c"__synx_getscriptfromthread_raw", script_from_thread_raw)
+        c"__synx_getscriptfromthread_raw", script_from_thread_raw)?;
+    support::install(snapshot.image_base, snapshot.lua_state)?;
+    let mut callbacks = support::Callbacks::new()
+        .ok_or("actor callback thunk is unavailable")?;
+    callbacks.publish(snapshot.lua_state, "__synx_getcurrentactor_raw", getcurrentactor_native)
+        .ok_or("getcurrentactor could not be installed")?;
+    Ok(())
 }
 
                                                                             
@@ -1085,6 +1126,20 @@ pub fn retire_active_session() -> Result<(), String> {
 
 pub fn has_prepared_environments() -> bool {
     !ACTOR_ENVIRONMENTS.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::current_actor_result;
+    use crate::native::support;
+
+    #[test]
+    fn a_failed_pcall_never_returns_an_actor() {
+        let actor = support::function_cell(7);
+        assert_eq!(current_actor_result(true, Some(actor)), Some(actor));
+        assert_eq!(current_actor_result(false, Some(actor)), None);
+        assert_eq!(current_actor_result(true, None), None);
+    }
 }
 
             

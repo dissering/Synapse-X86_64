@@ -8507,16 +8507,7 @@ function getgc(include_tables)
 end
 get_gc = getgc
 
-local hidden_ui_holder
-function gethui()
-    local core = game:GetService("CoreGui")
-    if hidden_ui_holder and hidden_ui_holder.Parent == core then return hidden_ui_holder end
-    hidden_ui_holder = Instance.new("ScreenGui")
-    hidden_ui_holder.Name = "Synapse X Hidden UI"
-    hidden_ui_holder.ResetOnSpawn = false
-    hidden_ui_holder.Parent = core
-    return hidden_ui_holder
-end
+gethui = __synx_gethui_holder_raw
 get_hidden_ui = gethui
 get_hidden_gui = gethui
 gethiddengui = gethui
@@ -10781,10 +10772,6 @@ do
         return previous_getobjects(asset)
     end
 end
-getexecutorversion = function()
-    local _, version = identifyexecutor()
-    return version
-end
 gethiddenprop = gethiddenproperty
 get_hidden_prop = gethiddenproperty
 get_hidden_property = gethiddenproperty
@@ -10802,9 +10789,6 @@ set_stack_hidden = setstackhidden
 is_stack_hidden = isstackhidden
 iscustomcclosure = isnewcclosure
 isexecutorfunction = isexecutorclosure
-get_process_identifier = function()
-    return extension_require("__synx_getpid_raw")()
-end
 getfriends = getconnections
 get_signal_cons = getconnections
 
@@ -10814,18 +10798,37 @@ __synx_install_closure_helpers_raw()
 -- callbacks and event members
 ------------------------------------------------------------------------
 local extension_previous_getcallbackvalue = getcallbackvalue
-local extension_callback_tracked = setmetatable({}, { __mode = "k" })
-local extension_callback_ref = rawget(extension_raw_getenv, "__synx_getcallback_ref")
-function setcallbackvalue(instance, property, callback)
-    assert(typeof(instance) == "Instance", "setcallbackvalue expects an Instance")
-    assert(type(property) == "string", "setcallbackvalue expects a property string")
-    assert(type(callback) == "function", "setcallbackvalue expects a function")
+-- Share the callback wrapper's weak table: extension entries live under a
+-- private key so the published instance->entries shape stays untouched.
+local extension_callback_tracked = rawget(extension_raw_getenv, "__synapse_callback_tracked")
+if type(extension_callback_tracked) ~= "table" then
+    extension_callback_tracked = setmetatable({}, { __mode = "k" })
+end
+local extension_callback_namespace = {}
+local function extension_callback_entries(instance)
     local entries = extension_callback_tracked[instance]
     if entries == nil then
         entries = {}
         extension_callback_tracked[instance] = entries
     end
-    entries[property] = { value = callback, thread = coroutine.running() }
+    local tracked = entries[extension_callback_namespace]
+    if tracked == nil then
+        tracked = {}
+        entries[extension_callback_namespace] = tracked
+    end
+    return tracked
+end
+local function extension_callback_lookup(instance)
+    local entries = extension_callback_tracked[instance]
+    local tracked = type(entries) == "table" and entries[extension_callback_namespace] or nil
+    return type(tracked) == "table" and tracked or nil
+end
+local extension_callback_ref = rawget(extension_raw_getenv, "__synx_getcallback_ref")
+function setcallbackvalue(instance, property, callback)
+    assert(typeof(instance) == "Instance", "setcallbackvalue expects an Instance")
+    assert(type(property) == "string", "setcallbackvalue expects a property string")
+    assert(type(callback) == "function", "setcallbackvalue expects a function")
+    extension_callback_entries(instance)[property] = { value = callback, thread = coroutine.running() }
 end
 setcallbackmember = setcallbackvalue
 set_callback_value = setcallbackvalue
@@ -10833,7 +10836,7 @@ set_callback_member = setcallbackvalue
 function getcallbackvalue(instance, property, return_raw)
     assert(typeof(instance) == "Instance", "getcallbackvalue expects an Instance")
     assert(type(property) == "string", "getcallbackvalue expects a property string")
-    local entries = extension_callback_tracked[instance]
+    local entries = extension_callback_lookup(instance)
     if entries and entries[property] then
         local entry = entries[property]
         if return_raw or type(entry.value) == "function" then return entry.value end
@@ -10862,34 +10865,22 @@ get_callback_member = getcallbackvalue
 function getcallbackthread(instance, property)
     assert(typeof(instance) == "Instance", "getcallbackthread expects an Instance")
     assert(type(property) == "string", "getcallbackthread expects a property string")
-    local entries = extension_callback_tracked[instance]
+    local entries = extension_callback_lookup(instance)
     if entries and entries[property] then return entries[property].thread end
     return nil
 end
 get_callback_thread = getcallbackthread
-function geteventmember(instance, eventName)
-    assert(typeof(instance) == "Instance", "geteventmember expects an Instance")
-    assert(type(eventName) == "string", "geteventmember expects a property string")
-    local value = instance[eventName]
-    if typeof(value) ~= "RBXScriptSignal" then error("member is not an event", 2) end
-    return value
-end
-get_event_member = geteventmember
+
 
 ------------------------------------------------------------------------
 -- actors and LuaStateProxy
 ------------------------------------------------------------------------
-function getcurrentactor()
-    local ok, actor = pcall(getactorfromthread, coroutine.running())
-    if ok then return actor end
-    return nil
-end
+getcurrentactor = __synx_getcurrentactor_raw
 get_current_actor = getcurrentactor
 
 LuaStateProxy = {}
 do
     local proxy_sequence = 0
-    local proxy_markers = setmetatable({}, { __mode = "k" })
     local proxy_meta = { __type = "LuaStateProxy" }
     local function make_proxy(is_actor, actor)
         proxy_sequence = proxy_sequence + 1
@@ -10899,7 +10890,6 @@ do
             IsActorState = is_actor == true,
             Event = event,
         }
-        proxy_markers[proxy] = true
         function proxy:GetActors()
             return {}
         end
@@ -11206,34 +11196,16 @@ bit = {
     tobit = strict(__synx_bit_tobit),
 }
 
-------------------------------------------------------------------------
--- bytecode disassembler
-------------------------------------------------------------------------
-do
-    local disassemble_raw = extension_require("__synx_disassemble_raw")
-    function disassemble(callback, mode)
-        assert(type(callback) == "function", "disassemble expects a function")
-        local raw_mode = mode == "raw"
-        local payload, reason = disassemble_raw(callback, raw_mode)
-        if payload == nil then error(reason or "disassemble failed", 2) end
-        return __synx_disassemble_parse_raw(payload, raw_mode)
-    end
-end
 
 ------------------------------------------------------------------------
 -- saveplace
 ------------------------------------------------------------------------
-function saveplace(options, more_options)
-    saveinstance(options, more_options)
-    return nil
-end
 
 ------------------------------------------------------------------------
 -- DrawingImmediate
 ------------------------------------------------------------------------
 DrawingImmediate = {}
 do
-    local NUL = nil
     local paint_in_progress = false
     local paint_callbacks = {}
     local paint_loop_running = false
@@ -11508,6 +11480,5 @@ do
         UI = 3,
         Code = 4,
     }
-    local _ = NUL
 end
 
