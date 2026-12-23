@@ -126,3 +126,42 @@ impl EmissionMap {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formatter::SourcePosition;
+
+    #[test]
+    fn bounds_and_unicode_truncation_are_explicit() {
+        let start = SourcePosition { byte_offset: 0, line_one_based: 1, column_one_based: 1 };
+        let span = SourceSpan { start, end: start };
+        let mut map = EmissionMap::default();
+        map.annotation(&"界".repeat(2000), span);
+        assert!(map.annotations[0].truncated);
+        assert_eq!(map.annotations[0].text.len(), 4095);
+        for id in 0..OCCURRENCE_LIMIT { map.binding(id as u64, "read", span); }
+        assert_eq!(map.bindings.len() + map.annotations.len(), OCCURRENCE_LIMIT);
+        assert_eq!(map.omitted_occurrences, 1);
+    }
+
+    #[test]
+    fn exhausted_region_limit_skips_binding_collection() {
+        let position = SourcePosition { byte_offset: 0, line_one_based: 1, column_one_based: 1 };
+        let span = SourceSpan { start: position, end: position };
+        let mut map = EmissionMap::default();
+        map.regions = vec![SyntaxRegion {
+            kind: "test", bindings: vec![], span, origin: Default::default(),
+        }; REGION_LIMIT - 1];
+        let mut collections = 0;
+        for _ in 0..3 {
+            map.region("local", || {
+                collections += 1;
+                vec![42]
+            }, span, None);
+        }
+        assert_eq!(collections, 1);
+        assert_eq!(map.regions.len(), REGION_LIMIT);
+        assert_eq!(map.regions.last().unwrap().bindings, [42]);
+        assert_eq!(map.omitted_regions, 2);
+    }
+}

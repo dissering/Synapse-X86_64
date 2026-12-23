@@ -294,6 +294,17 @@ pub struct ScriptUpvalueAnalysis {
     /// Existing conditional IR lowered to statements, including explicit refusals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conditional_lowering: Option<serde_json::Value>,
+    /// Snapshots that preserve the read time of mutable inputs across optimizations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluation_order: Option<serde_json::Value>,
+    /// Explicit receivers of otherwise unnamed property-assignment calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_receivers: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub called_literals: Option<serde_json::Value>,
+    /// Evaluations retained when both successors have identical effects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition_evaluations: Option<serde_json::Value>,
     /// Private property diamonds reconstructed with explicit selected-value locals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_constructors: Option<serde_json::Value>,
@@ -647,6 +658,10 @@ pub(crate) fn reconcile_bindings(
         binding_provenance: None,
         capture_effects: None,
         conditional_lowering: None,
+        evaluation_order: None,
+        call_receivers: None,
+        called_literals: None,
+        condition_evaluations: None,
         branch_constructors: None,
         table_open_list_snapshots: None,
         materialize_vectors: None,
@@ -1625,3 +1640,492 @@ pub(crate) fn decode_source_lines(function: &Function) -> Vec<Option<u32>> {
         .collect()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deserializer::function::DebugLocal;
+
+    #[test]
+    fn streaming_source_lines_match_prefix_arrays_with_wrapping_and_missing_metadata() {
+        fn reference(function: &Function) -> Vec<Option<u32>> {
+            let Some(gap) = function.line_gap_log2 else { return Vec::new(); };
+            let (Some(deltas), Some(absolute)) = (&function.line_info_delta, &function.abs_line_info_delta)
+                else { return Vec::new(); };
+            let mut last = 0u8;
+            let offsets: Vec<_> = deltas.iter().map(|&delta| {
+                last = last.wrapping_add(delta);
+                last
+            }).collect();
+            let mut last = 0i32;
+            let absolute: Vec<_> = absolute.iter().map(|&delta| {
+                last = last.wrapping_add(delta as i32);
+                last
+            }).collect();
+            (0..function.instructions.len()).map(|pc| {
+                let line = absolute.get(pc >> gap)?.checked_add(i32::from(*offsets.get(pc)?))?;
+                u32::try_from(line).ok()
+            }).collect()
+        }
+        for seed in 0..64usize {
+            for gap in [0, 1, 2, 3, 6, (usize::BITS - 1) as u8] {
+                let count = seed;
+                let instructions = vec![Instruction::BC { op_code: OpCode::LOP_NOP,
+                    a: 0, b: 0, c: 0, aux: 0 }; count];
+                let mut proto = function(0, 1, instructions);
+                proto.line_gap_log2 = Some(gap);
+                proto.line_info_delta = Some((0..(seed * 17) % 71)
+                    .map(|index| (index * 113 + seed * 97) as u8).collect());
+                proto.abs_line_info_delta = Some((0..seed % 13).map(|index|
+                    [0, 1, i32::MAX as u32, 1, u32::MAX, 0x8000_0000, 100][(index + seed) % 7]
+                ).collect());
+                for missing in 0..4 {
+                    let gap = proto.line_gap_log2;
+                    let deltas = proto.line_info_delta.take();
+                    let absolute = proto.abs_line_info_delta.take();
+                    if missing != 1 { proto.line_info_delta = deltas.clone(); }
+                    if missing != 2 { proto.abs_line_info_delta = absolute.clone(); }
+                    if missing == 3 { proto.line_gap_log2 = None; }
+                    assert_eq!(decode_source_lines(&proto), reference(&proto), "seed={seed}, gap={gap:?}, missing={missing}");
+                    proto.line_gap_log2 = gap;
+                    proto.line_info_delta = deltas;
+                    proto.abs_line_info_delta = absolute;
+                }
+            }
+        }
+    }
+
+    fn function(num_upvalues: u8, max_stack_size: u8, instructions: Vec<Instruction>) -> Function {
+        Function {
+            max_stack_size,
+            num_parameters: 0,
+            num_upvalues,
+            is_vararg: false,
+            flags: 0,
+            instructions,
+            constants: Vec::new(),
+            functions: Vec::new(),
+            line_defined: 0,
+            function_name: 0,
+            line_gap_log2: None,
+            line_info_delta: None,
+            abs_line_info_delta: None,
+            has_debug_info: false,
+            debug_locals: Vec::<DebugLocal>::new(),
+            debug_upvalue_name_indices: Vec::new(),
+            type_info: None,
+        }
+    }
+
+    #[test]
+    fn records_ordered_capture_kinds_and_child_accesses() {
+        let mut root = function(
+            1,
+            4,
+            vec![
+                Instruction::AD {
+                    op_code: OpCode::LOP_NEWCLOSURE,
+                    a: 0,
+                    d: 0,
+                    aux: 0,
+                },
+                Instruction::BC {
+                    op_code: OpCode::LOP_CAPTURE,
+                    a: 0,
+                    b: 2,
+                    c: 0,
+                    aux: 0,
+                },
+                Instruction::BC {
+                    op_code: OpCode::LOP_CAPTURE,
+                    a: 2,
+                    b: 0,
+                    c: 0,
+                    aux: 0,
+                },
+            ],
+        );
+        root.functions.push(1);
+        let child = function(
+            2,
+            1,
+            vec![
+                Instruction::BC {
+                    op_code: OpCode::LOP_GETUPVAL,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    aux: 0,
+                },
+                Instruction::BC {
+                    op_code: OpCode::LOP_SETUPVAL,
+                    a: 0,
+                    b: 1,
+                    c: 0,
+                    aux: 0,
+                },
+            ],
+        );
+        let chunk = Chunk {
+            version: 9,
+            string_table: Vec::new(),
+            functions: vec![root, child],
+            main: 0,
+            userdata_type_names: Vec::new(),
+        };
+
+        let analysis = RawUpvalueAnalysis::build(&chunk);
+        assert_eq!(analysis.status, AnalysisStatus::Complete);
+        let site = &analysis.prototypes[0].closure_sites[0];
+        assert_eq!(site.child_proto_id, Some(1));
+        assert_eq!(site.captures.len(), 2);
+        assert_eq!(site.captures[0].kind, CaptureKind::Value);
+        assert_eq!(site.captures[0].source_index_zero_based, 2);
+        assert_eq!(site.captures[1].kind, CaptureKind::ParentUpvalue);
+        assert_eq!(site.captures[1].source_index_zero_based, 0);
+        assert_eq!(analysis.prototypes[1].accesses.len(), 2);
+        assert_eq!(
+            analysis.prototypes[1].accesses[0].kind,
+            UpvalueAccessKind::Read
+        );
+        assert_eq!(
+            analysis.prototypes[1].accesses[1].kind,
+            UpvalueAccessKind::Write
+        );
+        assert_eq!(analysis.functions.len(), 2);
+        assert_eq!(
+            analysis.functions[1].parent_function_id.as_deref(),
+            Some("root:p0")
+        );
+    }
+
+    #[test]
+    fn invalid_capture_chain_is_partial_not_a_panic() {
+        let mut root = function(
+            0,
+            1,
+            vec![Instruction::AD {
+                op_code: OpCode::LOP_NEWCLOSURE,
+                a: 0,
+                d: 0,
+                aux: 0,
+            }],
+        );
+        root.functions.push(1);
+        let child = function(1, 1, Vec::new());
+        let chunk = Chunk {
+            version: 9,
+            string_table: Vec::new(),
+            functions: vec![root, child],
+            main: 0,
+            userdata_type_names: Vec::new(),
+        };
+
+        let analysis = RawUpvalueAnalysis::build(&chunk);
+        assert_eq!(analysis.status, AnalysisStatus::Partial);
+        assert_eq!(
+            analysis.prototypes[0].closure_sites[0].status,
+            AnalysisStatus::Partial
+        );
+        assert_eq!(
+            analysis.prototypes[0].closure_sites[0].diagnostics[0].code,
+            "missing_capture"
+        );
+
+        let reconciled = reconcile_bindings(analysis, &BTreeMap::new(), "", &[]);
+        let root = &reconciled.functions[0];
+        assert_eq!(root.status, AnalysisStatus::Partial);
+        assert!(root
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "missing_capture"));
+    }
+
+    #[test]
+    fn dupclosure_ref_capture_is_partial() {
+        let mut root = function(
+            0,
+            1,
+            vec![
+                Instruction::AD {
+                    op_code: OpCode::LOP_DUPCLOSURE,
+                    a: 0,
+                    d: 0,
+                    aux: 0,
+                },
+                Instruction::BC {
+                    op_code: OpCode::LOP_CAPTURE,
+                    a: 1,
+                    b: 0,
+                    c: 0,
+                    aux: 0,
+                },
+            ],
+        );
+        root.constants.push(Constant::Closure(1));
+        let child = function(
+            1,
+            1,
+            vec![Instruction::BC {
+                op_code: OpCode::LOP_RETURN,
+                a: 0,
+                b: 1,
+                c: 0,
+                aux: 0,
+            }],
+        );
+        let chunk = Chunk {
+            version: 9,
+            string_table: Vec::new(),
+            functions: vec![root, child],
+            main: 0,
+            userdata_type_names: Vec::new(),
+        };
+
+        let raw = RawUpvalueAnalysis::build(&chunk);
+        let site = &raw.prototypes[0].closure_sites[0];
+        assert_eq!(site.status, AnalysisStatus::Partial);
+        assert_eq!(site.diagnostics[0].code, "invalid_dupclosure_ref_capture");
+
+        let reconciled = reconcile_bindings(raw, &BTreeMap::new(), "", &[]);
+        let slot = &reconciled.functions[1].upvalues[0];
+        assert_eq!(slot.status, AnalysisStatus::Partial);
+        assert!(slot
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "invalid_dupclosure_ref_capture"));
+    }
+
+    #[test]
+    fn reconciles_multiple_emitted_occurrences_with_distinct_bindings() {
+        let mut root = function(
+            0,
+            1,
+            vec![
+                Instruction::AD {
+                    op_code: OpCode::LOP_NEWCLOSURE,
+                    a: 0,
+                    d: 0,
+                    aux: 0,
+                },
+                Instruction::BC {
+                    op_code: OpCode::LOP_CAPTURE,
+                    a: 1,
+                    b: 0,
+                    c: 0,
+                    aux: 0,
+                },
+            ],
+        );
+        root.functions.push(1);
+        let child = function(1, 1, Vec::new());
+        let chunk = Chunk {
+            version: 9,
+            string_table: Vec::new(),
+            functions: vec![root, child],
+            main: 0,
+            userdata_type_names: Vec::new(),
+        };
+        let raw = RawUpvalueAnalysis::build(&chunk);
+        let function_id = raw.functions[1].function_id.clone();
+        let first = ast::RcLocal::new(ast::Local::new(Some("first_name".to_string())));
+        let second = ast::RcLocal::new(ast::Local::new(Some("second_name".to_string())));
+        let position = |byte_offset, line_one_based| ast::formatter::SourcePosition {
+            byte_offset,
+            line_one_based,
+            column_one_based: 1,
+        };
+        let occurrences = vec![
+            ast::formatter::ClosureSourceOccurrence {
+                function_id: function_id.clone(),
+                syntax_kind: ast::formatter::ClosureSyntaxKind::Anonymous,
+                display_name: None,
+                upvalue_bindings: vec![first],
+                span: ast::formatter::SourceSpan {
+                    start: position(0, 1),
+                    end: position(14, 1),
+                },
+            },
+            ast::formatter::ClosureSourceOccurrence {
+                function_id,
+                syntax_kind: ast::formatter::ClosureSyntaxKind::Anonymous,
+                display_name: None,
+                upvalue_bindings: vec![second],
+                span: ast::formatter::SourceSpan {
+                    start: position(15, 2),
+                    end: position(29, 2),
+                },
+            },
+        ];
+
+        let reconciled = reconcile_bindings(
+            raw,
+            &BTreeMap::new(),
+            "function() end\nfunction() end",
+            &occurrences,
+        );
+        let child = &reconciled.functions[1];
+        assert_eq!(child.occurrences.len(), 2);
+        assert_eq!(child.upvalues[0].emitted_bindings.len(), 2);
+        assert!(child.upvalues[0].name_varies_by_occurrence);
+        let names = child.upvalues[0]
+            .emitted_bindings
+            .iter()
+            .filter_map(|binding| binding.binding.display_name.as_deref())
+            .collect::<HashSet<_>>();
+        assert_eq!(names, HashSet::from(["first_name", "second_name"]));
+    }
+
+    #[test]
+    fn overflowing_source_line_metadata_is_ignored() {
+        let mut proto = function(
+            0,
+            1,
+            vec![Instruction::BC {
+                op_code: OpCode::LOP_RETURN,
+                a: 0,
+                b: 1,
+                c: 0,
+                aux: 0,
+            }],
+        );
+        proto.line_gap_log2 = Some(0);
+        proto.line_info_delta = Some(vec![u8::MAX]);
+        proto.abs_line_info_delta = Some(vec![i32::MAX as u32]);
+
+        assert_eq!(decode_source_lines(&proto), vec![None]);
+    }
+
+    #[test]
+    fn extra_capture_marks_site_partial() {
+        let mut root = function(
+            0,
+            1,
+            vec![
+                Instruction::AD {
+                    op_code: OpCode::LOP_NEWCLOSURE,
+                    a: 0,
+                    d: 0,
+                    aux: 0,
+                },
+                Instruction::BC {
+                    op_code: OpCode::LOP_CAPTURE,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    aux: 0,
+                },
+                Instruction::BC {
+                    op_code: OpCode::LOP_CAPTURE,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    aux: 0,
+                },
+            ],
+        );
+        root.functions.push(1);
+        let child = function(
+            1,
+            1,
+            vec![Instruction::BC {
+                op_code: OpCode::LOP_RETURN,
+                a: 0,
+                b: 1,
+                c: 0,
+                aux: 0,
+            }],
+        );
+        let chunk = Chunk {
+            version: 9,
+            string_table: Vec::new(),
+            functions: vec![root, child],
+            main: 0,
+            userdata_type_names: Vec::new(),
+        };
+
+        let analysis = RawUpvalueAnalysis::build(&chunk);
+        let site = &analysis.prototypes[0].closure_sites[0];
+        assert_eq!(site.status, AnalysisStatus::Partial);
+        assert!(site.diagnostics.iter().any(|d| d.code == "extra_capture"));
+        assert!(!analysis.prototypes[0]
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "orphan_capture"));
+    }
+
+    #[test]
+    fn invalid_debug_metadata_is_partial() {
+        let mut proto = function(
+            1,
+            1,
+            vec![Instruction::BC {
+                op_code: OpCode::LOP_RETURN,
+                a: 0,
+                b: 1,
+                c: 0,
+                aux: 0,
+            }],
+        );
+        proto.has_debug_info = true;
+        proto.debug_upvalue_name_indices = Vec::new();
+        proto.debug_locals.push(DebugLocal {
+            name_index: 2,
+            start_pc: 1,
+            end_pc: 1,
+            register: 1,
+        });
+        let chunk = Chunk {
+            version: 9,
+            string_table: vec![b"only_name"],
+            functions: vec![proto],
+            main: 0,
+            userdata_type_names: Vec::new(),
+        };
+
+        let prototype = &RawUpvalueAnalysis::build(&chunk).prototypes[0];
+        assert_eq!(prototype.status, AnalysisStatus::Partial);
+        let codes = prototype
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code.as_ref())
+            .collect::<HashSet<_>>();
+        assert!(codes.contains("debug_upvalue_count_mismatch"));
+        assert!(codes.contains("invalid_debug_local_name"));
+        assert!(codes.contains("invalid_debug_local_register"));
+        assert!(codes.contains("invalid_debug_local_lifetime"));
+    }
+
+    #[test]
+    fn zero_length_debug_local_inside_code_is_valid() {
+        let mut proto = function(
+            0,
+            1,
+            vec![Instruction::BC {
+                op_code: OpCode::LOP_RETURN,
+                a: 0,
+                b: 1,
+                c: 0,
+                aux: 0,
+            }],
+        );
+        proto.has_debug_info = true;
+        proto.debug_locals.push(DebugLocal {
+            name_index: 1,
+            start_pc: 0,
+            end_pc: 0,
+            register: 0,
+        });
+        let chunk = Chunk {
+            version: 9,
+            string_table: vec![b"temporary"],
+            functions: vec![proto],
+            main: 0,
+            userdata_type_names: Vec::new(),
+        };
+
+        assert_eq!(
+            RawUpvalueAnalysis::build(&chunk).prototypes[0].status,
+            AnalysisStatus::Complete
+        );
+    }
+}

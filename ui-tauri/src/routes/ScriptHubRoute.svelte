@@ -251,6 +251,14 @@
 		top: 73px;
 		width: 133px;
 		height: 270px;
+		display: flex;
+		overflow: hidden;
+	}
+	.hub-list :global(.list) {
+		flex: 1;
+		width: 100%;
+		height: 100%;
+		min-height: 0;
 	}
 	.pager {
 		position: absolute;
@@ -292,7 +300,9 @@
 		width: 301px;
 		height: 113px;
 		overflow-y: auto;
+		overflow-x: hidden;
 		white-space: pre-wrap;
+		word-break: break-word;
 		background: var(--rich-bg);
 		color: var(--rich-fg);
 		font-family: 'Segoe UI', sans-serif;

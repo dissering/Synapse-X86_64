@@ -97,6 +97,9 @@ pub struct FunctionTrace {
     pub values: Vec<ValueOrigin>,
     pub inlines: Vec<InlineEvent>,
     pub selects: Vec<SelectResult>,
+    /// Temporary bindings evaluating otherwise redundant conditions.
+    /// Only surviving identities of the selected function are published.
+    pub condition_evaluations: Vec<u64>,
     pub pre_destruct_bindings: Vec<u64>,
     pub post_destruct_bindings: Vec<u64>,
     pub dropped_records: usize,
@@ -116,6 +119,7 @@ impl FunctionTrace {
             values: Vec::new(),
             inlines: Vec::new(),
             selects: Vec::new(),
+            condition_evaluations: Vec::new(),
             pre_destruct_bindings: Vec::new(),
             post_destruct_bindings: Vec::new(),
             dropped_records: 0,
@@ -130,6 +134,7 @@ impl FunctionTrace {
             + self.values.len()
             + self.inlines.len()
             + self.selects.len()
+            + self.condition_evaluations.len()
             >= RECORD_LIMIT
         {
             self.dropped_records += 1;
@@ -228,14 +233,30 @@ impl FunctionTrace {
         if self.room() { self.inlines.push(event); }
     }
 
+    pub fn select_result(&mut self, result: SelectResult) {
+        if self.room() { self.selects.push(result); }
+    }
+
+    pub fn condition_evaluation(&mut self, local: &RcLocal) {
+        if self.room() { self.condition_evaluations.push(local.stable_id()); }
+    }
+
+    /// Give a value an occurrence ID only after reserving a trace slot.
+    /// Both the checked emitter and the general lifter share this limit.
+    pub fn record_value(&mut self, block: usize, statement: usize, path: &[usize],
+                        kind: &'static str, binding: Option<u64>) -> Option<usize> {
+        if !self.room() { return None; }
+        let id = self.values.len();
+        self.values.push(ValueOrigin { id, block, statement, path: path.to_vec(),
+            kind, binding, children: Vec::new() });
+        Some(id)
+    }
+
     fn value(&mut self, value: &mut ast::RValue, block: usize, statement: usize,
              path: Vec<usize>, depth: usize, function: &std::sync::Arc<str>) -> Option<usize> {
         if depth >= 256 { self.dropped_records += 1; return None; }
-        if !self.room() { return None; }
-        let id = self.values.len();
-        self.values.push(ValueOrigin { id, block, statement, path: path.clone(),
-            kind: ast::emission_map::value_kind(value),
-            binding: value.as_local().map(RcLocal::stable_id), children: Vec::new() });
+        let id = self.record_value(block, statement, &path, ast::emission_map::value_kind(value),
+                                   value.as_local().map(RcLocal::stable_id))?;
         if let Some(origin) = ast::node_origins::value_mut(value) {
             origin.set_input(ast::node_origins::Input {
                 function: function.clone(), block, statement, value: Some(id),
@@ -336,7 +357,7 @@ pub fn record_selects(function: &mut Function, phase: &'static str) {
     let trace = function.provenance.as_mut().unwrap();
     trace.dropped_records += dropped_results;
     for result in results {
-        if trace.room() { trace.selects.push(result); }
+        trace.select_result(result);
     }
 }
 
@@ -435,3 +456,355 @@ pub fn select_results(function: &Function, phase: &'static str) -> (Vec<SelectRe
     (results, dropped_results)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::{BlockEdge, BranchType};
+    use ast::{Assign, Block, If, Literal, RValue, Return};
+
+    fn local(name: &str) -> RcLocal {
+        RcLocal::new(ast::Local::new(Some(name.into())))
+    }
+    fn edge(
+        function: &mut Function,
+        from: NodeIndex,
+        to: NodeIndex,
+        branch: BranchType,
+        parameter: Option<&RcLocal>,
+        value: Option<RValue>,
+    ) {
+        let mut edge = BlockEdge::new(branch);
+        if let (Some(parameter), Some(value)) = (parameter, value) {
+            edge.arguments.push((parameter.clone(), value));
+        }
+        function.graph_mut().add_edge(from, to, edge);
+    }
+
+    fn diamond(triangle: bool) -> (Function, RcLocal, RcLocal, RcLocal, RcLocal, [NodeIndex; 4]) {
+        let mut function = Function::new(0);
+        function.provenance = Some(Box::new(FunctionTrace::new(0, "root:p0".into())));
+        let nodes = std::array::from_fn(|_| function.new_block());
+        let [branch, yes, no, join] = nodes;
+        function.set_entry(branch);
+        let condition = local("condition");
+        let primary = local("primary");
+        let fallback = local("fallback");
+        let selected = local("selected");
+        function
+            .block_mut(branch)
+            .unwrap()
+            .push(If::new(condition.clone().into(), Block::default(), Block::default()).into());
+        edge(
+            &mut function,
+            branch,
+            if triangle { join } else { yes },
+            BranchType::Then,
+            triangle.then_some(&selected),
+            triangle.then_some(primary.clone().into()),
+        );
+        if !triangle {
+            edge(
+                &mut function,
+                yes,
+                join,
+                BranchType::Unconditional,
+                Some(&selected),
+                Some(primary.clone().into()),
+            );
+        }
+        edge(&mut function, branch, no, BranchType::Else, None, None);
+        edge(
+            &mut function,
+            no,
+            join,
+            BranchType::Unconditional,
+            Some(&selected),
+            Some(fallback.clone().into()),
+        );
+        function
+            .block_mut(join)
+            .unwrap()
+            .push(Return::new(vec![selected.clone().into()]).into());
+        (function, condition, primary, fallback, selected, nodes)
+    }
+
+    #[test]
+    fn diamond_and_triangle_keep_polarity_without_mutation() {
+        for triangle in [false, true] {
+            let (mut function, condition, primary, fallback, selected, _) = diamond(triangle);
+            let before = binding_ids(&function);
+            record_selects(&mut function, "test");
+            assert_eq!(binding_ids(&function), before);
+            let records = &function.provenance.as_ref().unwrap().selects;
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].condition_bindings, vec![condition.stable_id()]);
+            assert_eq!(records[0].binding, selected.stable_id());
+            assert_eq!(records[0].then_value, primary.stable_id());
+            assert_eq!(records[0].else_value, fallback.stable_id());
+        }
+    }
+
+    #[test]
+    fn shared_arm_extra_predecessor_and_loop_phi_refuse() {
+        for shape in 0..3 {
+            let (mut function, _, _, _, selected, [branch, yes, _, join]) = diamond(false);
+            if shape == 0 {
+                let extra = function.new_block();
+                edge(
+                    &mut function,
+                    extra,
+                    yes,
+                    BranchType::Unconditional,
+                    None,
+                    None,
+                );
+            } else if shape == 1 {
+                let extra = function.new_block();
+                edge(
+                    &mut function,
+                    extra,
+                    join,
+                    BranchType::Unconditional,
+                    None,
+                    None,
+                );
+            } else {
+                let target = function.graph().find_edge(yes, join).unwrap();
+                function
+                    .graph_mut()
+                    .edge_weight_mut(target)
+                    .unwrap()
+                    .arguments[0]
+                    .1 = selected.into();
+                edge(
+                    &mut function,
+                    join,
+                    branch,
+                    BranchType::Unconditional,
+                    None,
+                    None,
+                );
+            }
+            record_selects(&mut function, "test");
+            assert!(function.provenance.as_ref().unwrap().selects.is_empty());
+        }
+    }
+
+    #[test]
+    fn equal_or_nonlocal_phi_inputs_do_not_claim_a_select() {
+        for nonlocal in [false, true] {
+            let (mut function, _, primary, _, _, [_, _, no, join]) = diamond(false);
+            let target = function.graph().find_edge(no, join).unwrap();
+            function
+                .graph_mut()
+                .edge_weight_mut(target)
+                .unwrap()
+                .arguments[0]
+                .1 = if nonlocal {
+                Literal::Boolean(false).into()
+            } else {
+                primary.into()
+            };
+            record_selects(&mut function, "test");
+            assert!(function.provenance.as_ref().unwrap().selects.is_empty());
+        }
+    }
+
+    #[test]
+    fn trace_does_not_promote_source_evidence() {
+        let mut trace = FunctionTrace::new(0, "root:p0".into());
+        let register = local("p");
+        let version = local("v");
+        trace.register(&register, 0, "parameter");
+        trace.definition(
+            &version,
+            &register,
+            NodeIndex::new(0),
+            Some((0, 0)),
+            vec![register.stable_id()],
+        );
+        assert!(!register.has_source_binding());
+        assert!(!version.has_source_binding());
+        assert!(register.source_bindings_compatible(&version));
+    }
+
+    #[test]
+    fn register_reuse_keeps_separate_definition_and_source_interval_records() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        function.set_entry(entry);
+        function.provenance = Some(Box::new(FunctionTrace::new(0, "root:p0".into())));
+        let register = local("r");
+        function
+            .provenance
+            .as_mut()
+            .unwrap()
+            .register(&register, 3, "register");
+        for index in 0..2 {
+            function.block_mut(entry).unwrap().push(
+                Assign::new(
+                    vec![register.clone().into()],
+                    vec![Literal::Number(index as f64).into()],
+                )
+                .into(),
+            );
+            function.local_source_bindings.insert(
+                (entry, index, 0),
+                vec![SourceBinding {
+                    name: if index == 0 { "first" } else { "second" }.into(),
+                    origin: ast::BindingOrigin::DebugLocal {
+                        prototype: 0,
+                        register: 3,
+                        start_pc: index * 2,
+                        end_pc: index * 2 + 2,
+                    },
+                }],
+            );
+        }
+        function
+            .block_mut(entry)
+            .unwrap()
+            .push(Return::new(vec![register.clone().into()]).into());
+        crate::ssa::construct(&mut function, &Vec::new());
+        let definitions = function
+            .provenance
+            .as_ref()
+            .unwrap()
+            .definitions
+            .values()
+            .filter(|d| d.statement.is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(definitions.len(), 2);
+        assert_ne!(definitions[0].id, definitions[1].id);
+        assert_eq!(definitions[0].register, register.stable_id());
+        assert_eq!(definitions[1].register, register.stable_id());
+        assert_ne!(
+            definitions[0].source_bindings,
+            definitions[1].source_bindings
+        );
+    }
+
+    #[test]
+    fn lineage_union_is_bounded_order_independent_and_never_a_source_binding() {
+        let a = local("a");
+        let b = local("b");
+        a.0.lock().3 = Some(Box::default());
+        b.0.lock().3 = Some(Box::default());
+        for id in 0..300 {
+            a.0.lock().3.as_mut().unwrap().add(id);
+        }
+        for id in (0..300).rev() {
+            b.0.lock().3.as_mut().unwrap().add(id);
+        }
+        assert_eq!(a.0.lock().3, b.0.lock().3);
+        assert!(a.0.lock().3.as_ref().unwrap().incomplete);
+        assert_eq!(
+            a.0.lock().3.as_ref().unwrap().definitions.len(),
+            ast::BindingLineage::LIMIT
+        );
+        assert!(!a.has_source_binding());
+        let c = local("c");
+        c.inherit_source_bindings(&a);
+        assert_eq!(a.0.lock().3, c.0.lock().3);
+        assert!(!c.has_source_binding());
+    }
+
+    #[test]
+    fn exhausted_trace_marks_missing_lineage_incomplete() {
+        let mut trace = FunctionTrace::new(0, "root:p0".into());
+        trace.maps.resize(
+            RECORD_LIMIT,
+            MapEvent {
+                phase: "test",
+                from: 0,
+                to: 1,
+            },
+        );
+        let register = local("p");
+        let version = local("v");
+        trace.definition(&version, &register, NodeIndex::new(0), Some((0, 0)), vec![]);
+        assert_eq!(trace.dropped_records, 1);
+        assert!(trace.definitions.is_empty());
+        assert_eq!(trace.record_value(0, 0, &[1, 0], "table", None), None);
+        assert_eq!(trace.dropped_records, 2);
+        assert!(trace.values.is_empty());
+        assert!(version.0.lock().3.as_ref().unwrap().incomplete);
+        assert!(!version.has_source_binding());
+    }
+
+    #[test]
+    fn result_preservation_needs_multiple_observations_and_refuses_captured_cells() {
+        for captured in [false, true] {
+            let (mut function, _, primary, fallback, selected, [_, _, _, join]) = diamond(false);
+            function.parameters = vec![primary.clone(), fallback];
+            primary.0.lock().4.parameter = true;
+            crate::source_bindings::preserve_conditional_results(&function, &Default::default());
+            assert!(!selected.preserve_binding());
+            function.block_mut(join).unwrap().insert(0,
+                If::new(selected.clone().into(), Block::default(), Block::default()).into());
+            let protected = if captured { [selected.clone()].into_iter().collect() } else { Default::default() };
+            crate::source_bindings::preserve_conditional_results(&function, &protected);
+            assert_eq!(selected.preserve_binding(), !captured);
+            assert_eq!(selected.source_bindings_compatible(&primary), captured);
+            assert!(!selected.has_source_binding());
+            let transport = RcLocal::default();
+            transport.inherit_source_bindings(&selected);
+            assert_eq!(transport.preserve_binding(), !captured);
+            assert_eq!(transport.source_bindings_compatible(&primary), captured);
+        }
+    }
+
+    #[test]
+    fn optional_parameter_normalization_does_not_force_a_new_binding() {
+        let (mut function, _, primary, _, selected, [_, _, _, join]) = diamond(true);
+        function.parameters = vec![primary.clone()];
+        primary.0.lock().4.parameter = true;
+        function.block_mut(join).unwrap().insert(0,
+            If::new(selected.clone().into(), Block::default(), Block::default()).into());
+        crate::source_bindings::preserve_conditional_results(&function, &Default::default());
+        assert!(selected.0.lock().4.conditional_result);
+        assert!(!selected.0.lock().4.separate_from_parameter);
+        assert!(selected.source_bindings_compatible(&primary));
+    }
+
+    #[test]
+    fn nested_value_graph_covers_assignment_keys_and_keeps_paths_after_rewrite() {
+        let mut function = Function::new(0);
+        function.provenance = Some(Box::new(FunctionTrace::new(0, "root:p0".into())));
+        let node = function.new_block();
+        function.set_entry(node);
+        let object = local("object");
+        let key = local("key");
+        let value = local("value");
+        function.block_mut(node).unwrap().push(ast::Assign::new(
+            vec![ast::Index::new(object.into(), key.into()).into()],
+            vec![ast::Index::new(value.into(), ast::Literal::String(b"Value".to_vec()).into()).into()]).into());
+        record_values(&mut function);
+        let values = &function.provenance.as_ref().unwrap().values;
+        assert_eq!(values.len(), 5);
+        assert_eq!(values[0].path, vec![0, 0, 0]);
+        assert_eq!(values[1].path, vec![0, 0, 1]);
+        assert_eq!(values[2].kind, "index");
+        assert_eq!(values[2].children, vec![3, 4]);
+        function.block_mut(node).unwrap().clear();
+        assert_eq!(function.provenance.as_ref().unwrap().values.len(), 5);
+    }
+    #[test]
+    fn compiler_temporary_requires_a_loop_protocol_definition_not_missing_debug_data() {
+        let register = local("register");
+        let definition = local("definition");
+        let node = NodeIndex::new(0);
+        let mut trace = FunctionTrace::new(0, "root:p0".into());
+        trace.statement(LiftedStatement { block: 0, index: 0, pcs: vec![1], lines: vec![],
+            kind: "assignment", read_registers: vec![], written_registers: vec![register.stable_id()] });
+        trace.definition(&definition, &register, node, Some((0, 0)), vec![]);
+        assert_eq!(trace.definitions[&definition.stable_id()].kind, "unclassified_ssa_definition");
+        trace.lifted.get_mut(&(0, 0)).unwrap().kind = "generic_for_prep";
+        trace.definition(&definition, &register, node, Some((0, 0)), vec![]);
+        assert_eq!(trace.definitions[&definition.stable_id()].kind, "compiler_loop_control_definition");
+        definition.0.lock().add_source_binding(ast::SourceBinding { name: "iterator".into(),
+            origin: ast::BindingOrigin::DebugLocal { prototype: 0, register: 0, start_pc: 1, end_pc: 8 } });
+        trace.definition(&definition, &register, node, Some((0, 0)), vec![]);
+        assert_eq!(trace.definitions[&definition.stable_id()].kind, "recorded_source_definition");
+    }
+}

@@ -36,7 +36,44 @@ use crate::{
 /// the closure itself, and only writes after the creating statement can need
 /// a snapshot: no AST shape could tell the two meanings of that statement apart.
 pub fn materialize_value_captures(block: &mut Block) {
-    materialize_in_block(block, &FxHashSet::default(), &[]);
+    if crate::functions::any_creating(block, |body, _| may_rewrite(body)) {
+        // A shared function is told by its owners.
+        crate::functions::unowned(block, |block| {
+            materialize_in_block(block, &FxHashSet::default(), &[]);
+        });
+    }
+}
+
+/// Whether a closure of this function captures by value a local the function
+/// writes other than by declaring it before, which every rewrite needs.
+/// `copied`: the locals captured so far; `stored`: those written.
+fn may_rewrite(body: &Block) -> bool {
+    fn scan(block: &Block, in_loop: bool, copied: &mut FxHashSet<u64>, stored: &mut FxHashSet<u64>) -> bool {
+        block.0.iter().any(|statement| {
+            let mut found = false;
+            crate::functions::closures(statement, &mut |closure| {
+                for upvalue in &closure.upvalues {
+                    if let Upvalue::Copy(local) = upvalue {
+                        found |= stored.contains(&local.stable_id());
+                        copied.insert(local.stable_id());
+                    }
+                }
+            });
+            let is_loop = matches!(statement, Statement::NumericFor(_) | Statement::GenericFor(_));
+            // `loop_mutated_set` takes the variables of a loop in a loop for stored.
+            let declares = is_loop && !in_loop || matches!(statement, Statement::Assign(assign) if assign.prefix);
+            found = found || !statement.visit_local_writes(&mut |local| {
+                if !declares {
+                    stored.insert(local.stable_id());
+                }
+                !copied.contains(&local.stable_id())
+            });
+            let in_loop = in_loop || is_loop || matches!(statement, Statement::While(_) | Statement::Repeat(_));
+            crate::functions::child_blocks(statement, &mut |child| found = found || scan(child, in_loop, copied, stored));
+            found
+        })
+    }
+    scan(body, false, &mut FxHashSet::default(), &mut FxHashSet::default())
 }
 
 /// `loop_mutated`: the locals the enclosing loops write, which a closure made
@@ -138,7 +175,12 @@ fn materialize_in_block(
         }
         // Snapshot mutated value-captures, declared right before the
         // statement that creates the closure.
-        let snapshots = if snapshots_needed {
+        // A self capture assigned to an existing binding must also get
+        // its own declaration. The fresh-binding case above has already
+        // converted the self capture to a reference.
+        let may_capture_self = captures_by_value && matches!(&block.0[index],
+            Statement::Assign(assign) if matches!(assign.right.as_slice(), [RValue::Closure(_)]));
+        let snapshots = if snapshots_needed || may_capture_self {
             snapshot_value_captures(&mut block.0[index], &mutated)
         } else {
             Vec::new()
@@ -204,7 +246,7 @@ fn collect_written_outside_closures(block: &Block, set: &mut FxHashSet<RcLocal>)
 /// `local snap = L` declarations to insert.
 fn snapshot_value_captures(statement: &mut Statement, mutated: &dyn Fn(&RcLocal) -> bool) -> Vec<Statement> {
     let mut snapshots = Vec::new();
-    if let Some(mut definition) = define_self_capture(statement, mutated) {
+    if let Some(mut definition) = define_self_capture(statement) {
         snapshots = snapshot_value_captures(&mut definition[1], mutated);
         snapshots.extend(definition);
         return snapshots;
@@ -300,13 +342,11 @@ fn count_writes(statements: &[Statement], local: &RcLocal, declares: &dyn Fn(&St
 /// nothing else assigns, `local own; own = function() ... own ... end`, and
 /// the statement assigns that (`L = own`). Returns the two statements to put
 /// before it.
-fn define_self_capture(statement: &mut Statement, mutated: &dyn Fn(&RcLocal) -> bool) -> Option<[Statement; 2]> {
+fn define_self_capture(statement: &mut Statement) -> Option<[Statement; 2]> {
     let Statement::Assign(assign) = statement else { return None };
     let [crate::LValue::Local(target)] = assign.left.as_slice() else { return None };
     let [RValue::Closure(closure)] = assign.right.as_mut_slice() else { return None };
-    if !mutated(target)
-        || !closure.upvalues.iter().any(|upvalue| matches!(upvalue, Upvalue::Copy(local) if local == target))
-    {
+    if !closure.upvalues.iter().any(|upvalue| matches!(upvalue, Upvalue::Copy(local) if local == target)) {
         return None;
     }
     let target = target.clone();
@@ -350,6 +390,7 @@ pub(crate) fn clone_function_tree(
         retain_for_reconstruction,
         named_store_fold,
         inlined_by_compiler,
+        keeps_snapshots,
         orphans,
         native,
         name,
@@ -369,6 +410,7 @@ pub(crate) fn clone_function_tree(
             source.retain_for_reconstruction,
             source.named_store_fold,
             source.inlined_by_compiler,
+            source.keeps_snapshots,
             source.orphans.clone(),
             source.native,
             source.name.clone(),
@@ -389,15 +431,19 @@ pub(crate) fn clone_function_tree(
         retain_for_reconstruction,
         named_store_fold,
         inlined_by_compiler,
+        keeps_snapshots,
         orphans,
         native,
         name,
+        unnamed: false,
         parameters,
         parameter_annotations,
         return_annotation,
         source_lines,
         parameter_name_hints,
         is_variadic,
+        // A copy made after lowering: nothing asks whether it may change.
+        lowered: false,
         body,
     };
     clone
@@ -427,3 +473,303 @@ fn remint_nested_closures(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::materialize_value_captures;
+    use crate::{
+        Assign, Block, Closure, Function, Literal, LValue, Local, NumericFor, RValue, RcLocal,
+        Return, Statement, Upvalue,
+    };
+    use by_address::ByAddress;
+    use parking_lot::Mutex;
+    use triomphe::Arc;
+
+    fn local(name: &str) -> RcLocal {
+        RcLocal::new(Local::new(Some(name.to_owned())))
+    }
+
+    fn number(value: f64) -> RValue {
+        Literal::Number(value).into()
+    }
+
+    #[test]
+    fn recursive_value_assigned_into_an_outer_slot_keeps_its_own_identity() {
+        let slot = local("fallback");
+        let closure = Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(Function {
+                body: Block(vec![Return::new(vec![RValue::Local(slot.clone())]).into()]),
+                ..Function::default()
+            }))),
+            upvalues: vec![Upvalue::Copy(slot.clone())],
+        };
+        let mut block = Block(vec![
+            Assign::new(vec![LValue::Local(slot.clone())], vec![closure.into()]).into(),
+        ]);
+        materialize_value_captures(&mut block);
+        assert_eq!(block.0.len(), 3);
+        let own = block.0[0].as_assign().unwrap().left[0].as_local().unwrap();
+        assert_ne!(own, &slot);
+        let definition = block.0[1].as_assign().unwrap();
+        let RValue::Closure(saved) = &definition.right[0] else { unreachable!() };
+        assert!(matches!(&saved.upvalues[0], Upvalue::Ref(local) if local == own));
+        let copy = block.0[2].as_assign().unwrap();
+        assert_eq!(copy.left[0].as_local(), Some(&slot));
+        assert!(matches!(&copy.right[0], RValue::Local(local) if local == own));
+    }
+
+    /// `local x; for i = 1, 3 do x = i; for j = 1, 3 do slot = function()
+    /// return x end end end`: `x` outlives the outer loop, which writes it, so
+    /// the inner closure snapshots it. A `for` variable itself is new on every
+    /// trip and is copied as it is ([`a_for_variable_needs_no_snapshot`]).
+    #[test]
+    fn nested_loop_preserves_enclosing_mutated_capture_snapshot() {
+        let outer_counter = local("i");
+        let carried = local("x");
+        let inner_counter = local("j");
+        let destination = local("slot");
+        let function = Arc::new(Mutex::new(Function {
+            body: Block(vec![Return::new(vec![RValue::Local(carried.clone())]).into()]),
+            ..Function::default()
+        }));
+        let closure = RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(function),
+            upvalues: vec![Upvalue::Copy(carried.clone())],
+        });
+        let inner = NumericFor::new(
+            number(1.0),
+            number(3.0),
+            number(1.0),
+            inner_counter,
+            Block(vec![
+                Assign::new(vec![LValue::Local(destination)], vec![closure]).into(),
+            ]),
+        );
+        let outer = NumericFor::new(
+            number(1.0),
+            number(3.0),
+            number(1.0),
+            outer_counter.clone(),
+            Block(vec![
+                Assign::new(vec![LValue::Local(carried.clone())], vec![RValue::Local(outer_counter)]).into(),
+                Statement::NumericFor(Box::new(inner)).into(),
+            ]),
+        );
+        let mut block = Block(vec![Statement::NumericFor(Box::new(outer)).into()]);
+
+        materialize_value_captures(&mut block);
+
+        let outer = block[0].as_numeric_for().unwrap();
+        let outer_body = outer.block.lock();
+        let inner = outer_body[1].as_numeric_for().unwrap();
+        let inner_body = inner.block.lock();
+        let Statement::Assign(snapshot) = &inner_body[0] else {
+            panic!("expected a snapshot declaration before the closure assignment");
+        };
+        let LValue::Local(snapshot_local) = &snapshot.left[0] else {
+            panic!("expected the snapshot to declare a local");
+        };
+        assert!(snapshot.prefix);
+        assert_eq!(snapshot.right, vec![RValue::Local(carried)]);
+        let Statement::Assign(assignment) = &inner_body[1] else {
+            panic!("expected the closure assignment after the snapshot");
+        };
+        let RValue::Closure(closure) = &assignment.right[0] else {
+            panic!("expected closure assignment");
+        };
+        assert_eq!(closure.upvalues, vec![Upvalue::Copy(snapshot_local.clone())]);
+        assert!(matches!(
+            closure.function.lock().body[0],
+            Statement::Return(ref ret) if ret.values == vec![RValue::Local(snapshot_local.clone())]
+        ));
+    }
+
+    /// `for i = 1, 3 do slot = function() return i end end`: Luau gives every
+    /// trip its own `i` (the closures return 1, 2, 3), so the copy needs no
+    /// snapshot.
+    #[test]
+    fn a_for_variable_needs_no_snapshot() {
+        let counter = local("i");
+        let destination = local("slot");
+        let function = Arc::new(Mutex::new(Function {
+            body: Block(vec![Return::new(vec![RValue::Local(counter.clone())]).into()]),
+            ..Function::default()
+        }));
+        let closure = RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(function),
+            upvalues: vec![Upvalue::Copy(counter.clone())],
+        });
+        let looped = NumericFor::new(number(1.0), number(3.0), number(1.0), counter,
+            Block(vec![Assign::new(vec![LValue::Local(destination)], vec![closure]).into()]));
+        let mut block = Block(vec![Statement::NumericFor(Box::new(looped)).into()]);
+        materialize_value_captures(&mut block);
+        assert_eq!(block[0].as_numeric_for().unwrap().block.lock().len(), 1);
+    }
+
+    /// `for i = 1, 3 do local function h() end; slot = function() return h
+    /// end end`: the `local` statement binds `h` anew on every trip, so the
+    /// closure keeps its trip's `h` without a snapshot (one would make Luau
+    /// stop sharing the literal, as `h`'s own literal lets it). Assigned again
+    /// in the body, `h` is a write of the loop, and gets its snapshot.
+    #[test]
+    fn a_local_the_loop_body_declares_needs_no_snapshot() {
+        let run = |assigned_again: bool| -> Block {
+            let counter = local("i");
+            let bound = local("h");
+            let destination = local("slot");
+            let literal = |body: Block, upvalues: Vec<Upvalue>| {
+                RValue::Closure(Closure {
+                    node_origin: Default::default(),
+                    function: ByAddress(Arc::new(Mutex::new(Function { body, ..Function::default() }))),
+                    upvalues,
+                })
+            };
+            let mut declaration = Assign::new(vec![LValue::Local(bound.clone())], vec![literal(Block(vec![]), vec![])]);
+            declaration.prefix = true;
+            let reads_bound = Block(vec![Return::new(vec![RValue::Local(bound.clone())]).into()]);
+            let mut body = vec![
+                declaration.into(),
+                Assign::new(vec![LValue::Local(destination)], vec![literal(reads_bound, vec![Upvalue::Copy(bound.clone())])])
+                    .into(),
+            ];
+            if assigned_again {
+                body.push(Assign::new(vec![LValue::Local(bound)], vec![number(1.0)]).into());
+            }
+            let r#for = NumericFor::new(number(1.0), number(3.0), number(1.0), counter, Block(body));
+            let mut block = Block(vec![Statement::NumericFor(Box::new(r#for)).into()]);
+            materialize_value_captures(&mut block);
+            let body = block[0].as_numeric_for().unwrap().block.lock().clone();
+            body
+        };
+        assert_eq!(run(false).len(), 2, "no snapshot of a local the body declares");
+        assert_eq!(run(true).len(), 4, "a snapshot of one the body assigns again");
+    }
+
+    /// A body only its closure holds is renamed where it is: a copy would
+    /// share the parameters with the dropped original, and an unused one would
+    /// no longer read as `_`.
+    #[test]
+    fn an_unshared_body_is_renamed_in_place() {
+        let counter = local("i");
+        let carried = local("x");
+        let unused = local("unused");
+        let slot = local("slot");
+        let function = Arc::new(Mutex::new(Function {
+            parameters: vec![unused.clone()],
+            body: Block(vec![Return::new(vec![RValue::Local(carried.clone())]).into()]),
+            ..Function::default()
+        }));
+        let identity = Arc::as_ptr(&function) as usize;
+        let closure = RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(function),
+            upvalues: vec![Upvalue::Copy(carried.clone())],
+        });
+        let body = Block(vec![
+            Assign::new(vec![LValue::Local(carried)], vec![RValue::Local(counter.clone())]).into(),
+            Assign::new(vec![LValue::Local(slot)], vec![closure]).into(),
+        ]);
+        let loop_statement = NumericFor::new(number(1.0), number(2.0), number(1.0), counter, body);
+        let mut block = Block(vec![Statement::NumericFor(Box::new(loop_statement)).into()]);
+
+        materialize_value_captures(&mut block);
+
+        let outer = block[0].as_numeric_for().unwrap();
+        let body = outer.block.lock();
+        let RValue::Closure(closure) = &body[2].as_assign().unwrap().right[0] else {
+            panic!("expected the closure after its snapshot");
+        };
+        assert_eq!(Arc::as_ptr(&closure.function.0) as usize, identity);
+        assert_eq!(Arc::count(&unused.0 .0), 2);
+    }
+
+    #[test]
+    fn shared_nested_closure_bodies_are_cloned_before_snapshot_rename() {
+        let loop_counter = local("i");
+        let counter = local("x");
+        let first_slot = local("first");
+        let second_slot = local("second");
+        let nested_function = Arc::new(Mutex::new(Function {
+            body: Block(vec![Return::new(vec![RValue::Local(counter.clone())]).into()]),
+            ..Function::default()
+        }));
+        let outer_function = Arc::new(Mutex::new(Function {
+            body: Block(vec![
+                Return::new(vec![RValue::Closure(Closure {
+                    node_origin: Default::default(),
+                    function: ByAddress(nested_function.clone()),
+                    upvalues: vec![Upvalue::Copy(counter.clone())],
+                })])
+                .into(),
+            ]),
+            ..Function::default()
+        }));
+        let make_closure = || {
+            RValue::Closure(Closure {
+                node_origin: Default::default(),
+                function: ByAddress(outer_function.clone()),
+                upvalues: vec![Upvalue::Copy(counter.clone())],
+            })
+        };
+        let loop_body = Block(vec![
+            Assign::new(vec![LValue::Local(counter.clone())], vec![RValue::Local(loop_counter.clone())]).into(),
+            Assign::new(vec![LValue::Local(first_slot)], vec![make_closure()]).into(),
+            Assign::new(vec![LValue::Local(second_slot)], vec![make_closure()]).into(),
+        ]);
+        let loop_statement = NumericFor::new(
+            number(1.0),
+            number(2.0),
+            number(1.0),
+            loop_counter,
+            loop_body,
+        );
+        let mut block = Block(vec![Statement::NumericFor(Box::new(loop_statement)).into()]);
+
+        materialize_value_captures(&mut block);
+
+        let outer = block[0].as_numeric_for().unwrap();
+        let body = outer.block.lock();
+        let first = body[2].as_assign().unwrap();
+        let second = body[4].as_assign().unwrap();
+        let RValue::Closure(first_outer) = &first.right[0] else {
+            panic!("expected first outer closure");
+        };
+        let RValue::Closure(second_outer) = &second.right[0] else {
+            panic!("expected second outer closure");
+        };
+        assert!(!Arc::ptr_eq(&first_outer.function.0, &second_outer.function.0));
+        let Upvalue::Copy(first_snapshot) = &first_outer.upvalues[0] else {
+            panic!("expected first snapshot capture");
+        };
+        let Upvalue::Copy(second_snapshot) = &second_outer.upvalues[0] else {
+            panic!("expected second snapshot capture");
+        };
+
+        let nested_function = |outer: &RValue| {
+            let RValue::Closure(outer) = outer else {
+                unreachable!()
+            };
+            let function = outer.function.lock();
+            let Statement::Return(ret) = &function.body[0] else {
+                panic!("expected nested closure return");
+            };
+            let RValue::Closure(nested) = &ret.values[0] else {
+                panic!("expected nested closure");
+            };
+            nested.function.0.clone()
+        };
+        let first_nested = nested_function(&first.right[0]);
+        let second_nested = nested_function(&second.right[0]);
+        assert!(!Arc::ptr_eq(&first_nested, &second_nested));
+        assert!(matches!(
+            first_nested.lock().body[0],
+            Statement::Return(ref ret) if ret.values[0] == RValue::Local(first_snapshot.clone())
+        ));
+        assert!(matches!(
+            second_nested.lock().body[0],
+            Statement::Return(ref ret) if ret.values[0] == RValue::Local(second_snapshot.clone())
+        ));
+    }
+}

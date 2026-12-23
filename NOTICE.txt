@@ -22,11 +22,12 @@ redistribution permission has not been established here.
 Synapse X UI is adapted from SammyC's Synapse-ZUI. Its MIT license and
 copyright notice are in ui-tauri/LICENSE-Synapse-ZUI.txt.
 
-Synapse v2.7 built-in Luau decompiler: derived from Tovek V2.7
-https://github.com/Kiet1308/Tovek/tree/v2.7 (release tag v2.7). The vendored
-source under rust/vendor/synapse-decompiler/ was modified for in-process
-embedding in the executor, renamed to Synapse v2.7, ported to stable Rust, and
-built without the standalone HTTP server/CLI. The original authors retain
-authorship. Its MIT license and copyright notice are in
+Synapse Decompiler v3 built-in Luau decompiler: derived from Tovek v3-beta
+https://github.com/Kiet1308/Tovek/releases/tag/v3-beta (release tag v3-beta,
+package versions 3.0.0-beta.1). The vendored source under
+rust/vendor/synapse-decompiler/ was modified for in-process embedding in the
+executor, renamed to Synapse Decompiler v3, ported from nightly Rust to stable
+Rust, and built without the standalone HTTP server/CLI. The original authors
+retain authorship. Its MIT license and copyright notice are in
 rust/vendor/synapse-decompiler/LICENSE.txt. The vendored petgraph fork retains
 its MIT/Apache-2.0 license files in rust/vendor/synapse-decompiler/petgraph/.

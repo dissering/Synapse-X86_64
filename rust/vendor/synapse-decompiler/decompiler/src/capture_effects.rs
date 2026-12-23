@@ -21,7 +21,8 @@ impl CaptureEffects {
     pub fn build(chunk: &Chunk) -> Self {
         match analyze(chunk) {
             Ok((readonly, written)) => Self {
-                readonly,
+                // Moving reads on these certificates is proven for version 9.
+                readonly: if chunk.version == 9 { readonly } else { Vec::new() },
                 written,
                 refusal: None,
             },
@@ -66,7 +67,8 @@ fn compute(chunk: &Chunk) -> Result<Vec<Vec<bool>>, &'static str> {
 type SlotTables = (Vec<Vec<bool>>, Vec<Vec<bool>>);
 
 fn analyze(chunk: &Chunk) -> Result<SlotTables, &'static str> {
-    if chunk.version != 9 {
+    // Every version decoded captures and assigns upvalues alike.
+    if !(4..=14).contains(&chunk.version) {
         return Err("unsupported bytecode version");
     }
     if chunk.functions.len() > 50_000 || chunk.main >= chunk.functions.len() {
@@ -214,3 +216,155 @@ fn analyze(chunk: &Chunk) -> Result<SlotTables, &'static str> {
     Ok((per_prototype(&readonly), per_prototype(&writes)))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deserializer::function::Function;
+
+    fn bc(op_code: OpCode, a: u8, b: u8) -> Instruction {
+        Instruction::BC {
+            op_code,
+            a,
+            b,
+            c: 0,
+            aux: 0,
+        }
+    }
+    fn make(op_code: OpCode, d: i16) -> Instruction {
+        Instruction::AD {
+            op_code,
+            a: 0,
+            d,
+            aux: 0,
+        }
+    }
+    fn function(upvalues: u8, instructions: Vec<Instruction>, children: Vec<usize>) -> Function {
+        Function {
+            max_stack_size: 4,
+            num_parameters: 0,
+            num_upvalues: upvalues,
+            is_vararg: false,
+            flags: 0,
+            instructions,
+            constants: Vec::new(),
+            functions: children,
+            line_defined: 0,
+            function_name: 0,
+            line_gap_log2: None,
+            line_info_delta: None,
+            abs_line_info_delta: None,
+            has_debug_info: false,
+            debug_locals: Vec::new(),
+            debug_upvalue_name_indices: Vec::new(),
+            type_info: None,
+        }
+    }
+    fn chunk(functions: Vec<Function>) -> Chunk<'static> {
+        Chunk {
+            version: 9,
+            main: 0,
+            functions,
+            string_table: Vec::new(),
+            userdata_type_names: Vec::new(),
+        }
+    }
+    fn chain(mode: u8, writes_leaf: bool) -> Chunk<'static> {
+        chunk(vec![
+            function(
+                0,
+                vec![
+                    make(OpCode::LOP_NEWCLOSURE, 0),
+                    bc(OpCode::LOP_CAPTURE, mode, 0),
+                ],
+                vec![1],
+            ),
+            function(
+                1,
+                vec![
+                    make(OpCode::LOP_NEWCLOSURE, 0),
+                    bc(OpCode::LOP_CAPTURE, 2, 0),
+                ],
+                vec![2],
+            ),
+            function(
+                1,
+                vec![bc(
+                    if writes_leaf {
+                        OpCode::LOP_SETUPVAL
+                    } else {
+                        OpCode::LOP_GETUPVAL
+                    },
+                    0,
+                    0,
+                )],
+                vec![],
+            ),
+        ])
+    }
+
+    #[test]
+    fn copied_roots_forward_but_descendant_writes_and_refs_refuse() {
+        assert_eq!(
+            compute(&chain(0, false)).unwrap(),
+            vec![vec![], vec![true], vec![true]]
+        );
+        assert_eq!(
+            compute(&chain(0, true)).unwrap(),
+            vec![vec![], vec![false], vec![false]]
+        );
+        assert_eq!(
+            compute(&chain(1, false)).unwrap(),
+            vec![vec![], vec![false], vec![false]]
+        );
+    }
+
+    #[test]
+    fn every_constructor_is_required_including_dupclosure() {
+        let mut data = chain(0, false);
+        data.functions[0].constants.push(Constant::Closure(1));
+        data.functions[0].instructions.extend([
+            make(OpCode::LOP_DUPCLOSURE, 0),
+            bc(OpCode::LOP_CAPTURE, 0, 1),
+        ]);
+        assert!(compute(&data).unwrap()[2][0]);
+        *data.functions[0].instructions.last_mut().unwrap() = bc(OpCode::LOP_CAPTURE, 1, 1);
+        assert!(!compute(&data).unwrap()[1][0]);
+        assert!(!compute(&data).unwrap()[2][0]);
+    }
+
+    #[test]
+    fn external_missing_and_self_justifying_cells_stay_unknown() {
+        let mut external = chain(0, false);
+        external.functions[0].num_upvalues = 1;
+        external.functions[0].instructions[1] = bc(OpCode::LOP_CAPTURE, 2, 0);
+        assert_eq!(
+            compute(&external).unwrap(),
+            vec![vec![false], vec![false], vec![false]]
+        );
+        let missing = chunk(vec![
+            function(0, vec![], vec![]),
+            function(1, vec![], vec![]),
+        ]);
+        assert!(!compute(&missing).unwrap()[1][0]);
+        let mut cyclic = chain(0, false);
+        cyclic.functions[1].functions[0] = 1;
+        assert!(!compute(&cyclic).unwrap()[1][0]);
+    }
+
+    #[test]
+    fn malformed_and_out_of_profile_input_never_produces_a_certificate() {
+        let mut data = chain(0, false);
+        data.version = 15;
+        assert!(CaptureEffects::build(&data).refusal.is_some());
+        data.version = 14;
+        assert!(CaptureEffects::build(&data).refusal.is_none());
+        assert!(CaptureEffects::build(&data).readonly.is_empty());
+        data.version = 9;
+        data.functions[0].instructions[1] = bc(OpCode::LOP_CAPTURE, 2, 4);
+        assert!(CaptureEffects::build(&data).readonly.is_empty());
+        data.functions[0].instructions = vec![bc(OpCode::LOP_CAPTURE, 0, 0)];
+        assert!(CaptureEffects::build(&data).refusal.is_some());
+        data.functions[0].instructions = vec![make(OpCode::LOP_NEWCLOSURE, 0)];
+        assert!(CaptureEffects::build(&data).refusal.is_some());
+    }
+}

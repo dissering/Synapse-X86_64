@@ -21,19 +21,23 @@ use crate::services::paths;
 //  24   3  accent colour (r, g, b)
 //  27   3  text colour (r, g, b)
 //  30   2  corner radius in pixels (u16)
-//  32   n  editor theme, UTF-8
-// 32+n  m  license key, UTF-8
-// 32+n+m k  background media path, UTF-8
+//  32   8  surface opacities 0-100: form, topbar, panel, button, list, tab,
+//          input, editor
+//  40   n  editor theme, UTF-8
+// 40+n  m  license key, UTF-8
+// 40+n+m k  background media path, UTF-8
 //
-// Version 1 files (15-byte header, theme then key, no appearance fields)
-// still decode; their theme fields take the defaults.
+// Version 2 files (32-byte header, no opacity sliders) and version 1 files
+// (15-byte header, theme then key) still decode. Version 2 surface opacities
+// use the old automatic shell/panel fade when a background is set.
 //
 // Fixed-width length prefixes keep every field independently skippable and
 // make a truncated or oversized file detectable before anything is trusted.
 const MAGIC: [u8; 4] = *b"SYNS";
-const FORMAT_VERSION: u16 = 2;
+const FORMAT_VERSION: u16 = 3;
 const V1_HEADER_LEN: usize = 15;
-const HEADER_LEN: usize = 32;
+const V2_HEADER_LEN: usize = 32;
+const HEADER_LEN: usize = 40;
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_THEME_BYTES: u32 = 1024;
 const MAX_KEY_BYTES: u32 = 64 * 1024;
@@ -300,6 +304,16 @@ pub fn encode(settings: &Settings) -> Result<Vec<u8>, SettingsError> {
     bytes.extend_from_slice(&accent);
     bytes.extend_from_slice(&text);
     bytes.extend_from_slice(&settings.theme.corner_radius.min(MAX_RADIUS).to_le_bytes());
+    bytes.extend_from_slice(&[
+        clamp_percent(settings.theme.form_opacity),
+        clamp_percent(settings.theme.topbar_opacity),
+        clamp_percent(settings.theme.panel_opacity),
+        clamp_percent(settings.theme.button_opacity),
+        clamp_percent(settings.theme.list_opacity),
+        clamp_percent(settings.theme.tab_opacity),
+        clamp_percent(settings.theme.input_opacity),
+        clamp_percent(settings.theme.editor_opacity),
+    ]);
     bytes.extend_from_slice(theme);
     bytes.extend_from_slice(key);
     bytes.extend_from_slice(background);
@@ -319,6 +333,7 @@ pub fn decode(bytes: &[u8]) -> Result<Settings, SettingsError> {
     match u16::from_le_bytes([bytes[4], bytes[5]]) {
         1 => decode_v1(bytes),
         2 => decode_v2(bytes),
+        3 => decode_v3(bytes),
         version => Err(SettingsError::UnsupportedVersion(version)),
     }
 }
@@ -370,7 +385,72 @@ fn decode_v1(bytes: &[u8]) -> Result<Settings, SettingsError> {
     })
 }
 
+/// Version 2 had no per-surface opacity sliders. When a background was set the
+/// old theme automatically faded the shell and panels, so reproduce that.
+fn legacy_opacities(background_path: &str) -> (u8, u8) {
+    if background_path.is_empty() { (100, 100) } else { (40, 60) }
+}
+
 fn decode_v2(bytes: &[u8]) -> Result<Settings, SettingsError> {
+    if bytes.len() < V2_HEADER_LEN {
+        return Err(SettingsError::LengthMismatch {
+            expected: V2_HEADER_LEN,
+            actual: bytes.len(),
+        });
+    }
+    let flags = bytes[6];
+    check_flags(flags)?;
+    let theme_len = u32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]);
+    let key_len = u32::from_le_bytes([bytes[11], bytes[12], bytes[13], bytes[14]]);
+    let background_len = u32::from_le_bytes([bytes[15], bytes[16], bytes[17], bytes[18]]);
+    if theme_len > MAX_THEME_BYTES {
+        return Err(SettingsError::ThemeTooLong(theme_len));
+    }
+    if key_len > MAX_KEY_BYTES {
+        return Err(SettingsError::KeyTooLong(key_len));
+    }
+    if background_len > MAX_BACKGROUND_BYTES {
+        return Err(SettingsError::BackgroundTooLong(background_len));
+    }
+    let expected = V2_HEADER_LEN
+        .checked_add(theme_len as usize)
+        .and_then(|total| total.checked_add(key_len as usize))
+        .and_then(|total| total.checked_add(background_len as usize))
+        .ok_or(SettingsError::LengthMismatch { expected: usize::MAX, actual: bytes.len() })?;
+    if bytes.len() != expected {
+        return Err(SettingsError::LengthMismatch { expected, actual: bytes.len() });
+    }
+    let theme_end = V2_HEADER_LEN + theme_len as usize;
+    let key_end = theme_end + key_len as usize;
+    let background_path = utf8(&bytes[key_end..], "background path")?;
+    let (form_opacity, panel_opacity) = legacy_opacities(&background_path);
+    Ok(Settings {
+        auto_inject: flags & FLAG_AUTO_INJECT != 0,
+        tab_closing_prompt: flags & FLAG_TAB_CLOSING != 0,
+        clear_editor_prompt: flags & FLAG_CLEAR_EDITOR != 0,
+        top_most: flags & FLAG_TOP_MOST != 0,
+        unlock_fps: flags & FLAG_UNLOCK_FPS != 0,
+        editor_theme: utf8(&bytes[V2_HEADER_LEN..theme_end], "editor theme")?,
+        current_key: utf8(&bytes[theme_end..key_end], "license key")?,
+        console_enabled: flags & FLAG_CONSOLE != 0,
+        mcp_enabled: flags & FLAG_MCP != 0,
+        theme: ThemeSettings {
+            background_path,
+            background_opacity: clamp_percent(bytes[19]),
+            dim_opacity: clamp_percent(bytes[20]),
+            dim_color: format_color([bytes[21], bytes[22], bytes[23]]),
+            accent_color: format_color([bytes[24], bytes[25], bytes[26]]),
+            text_color: format_color([bytes[27], bytes[28], bytes[29]]),
+            corner_radius: u16::from_le_bytes([bytes[30], bytes[31]]).min(MAX_RADIUS),
+            form_opacity,
+            topbar_opacity: panel_opacity,
+            panel_opacity,
+            ..ThemeSettings::default()
+        },
+    })
+}
+
+fn decode_v3(bytes: &[u8]) -> Result<Settings, SettingsError> {
     if bytes.len() < HEADER_LEN {
         return Err(SettingsError::LengthMismatch {
             expected: HEADER_LEN,
@@ -420,6 +500,14 @@ fn decode_v2(bytes: &[u8]) -> Result<Settings, SettingsError> {
             accent_color: format_color([bytes[24], bytes[25], bytes[26]]),
             text_color: format_color([bytes[27], bytes[28], bytes[29]]),
             corner_radius: u16::from_le_bytes([bytes[30], bytes[31]]).min(MAX_RADIUS),
+            form_opacity: clamp_percent(bytes[32]),
+            topbar_opacity: clamp_percent(bytes[33]),
+            panel_opacity: clamp_percent(bytes[34]),
+            button_opacity: clamp_percent(bytes[35]),
+            list_opacity: clamp_percent(bytes[36]),
+            tab_opacity: clamp_percent(bytes[37]),
+            input_opacity: clamp_percent(bytes[38]),
+            editor_opacity: clamp_percent(bytes[39]),
         },
     })
 }
@@ -741,6 +829,14 @@ mod tests {
                 accent_color: "#ff8800".to_string(),
                 text_color: "#e0e0e0".to_string(),
                 corner_radius: 6,
+                form_opacity: 70,
+                topbar_opacity: 75,
+                panel_opacity: 80,
+                button_opacity: 85,
+                list_opacity: 90,
+                tab_opacity: 95,
+                input_opacity: 65,
+                editor_opacity: 60,
             },
         }
     }
@@ -773,7 +869,7 @@ mod tests {
     }
 
     #[test]
-    fn version_2_header_layout_is_stable() {
+    fn version_3_header_layout_is_stable() {
         let bytes = encode(&Settings::default()).unwrap();
         assert_eq!(&bytes[0..4], &MAGIC);
         assert_eq!(&bytes[4..6], &FORMAT_VERSION.to_le_bytes());
@@ -788,7 +884,33 @@ mod tests {
         assert_eq!(&bytes[24..27], &[0x2c, 0x3e, 0x4e]);
         assert_eq!(&bytes[27..30], &[255, 255, 255]);
         assert_eq!(&bytes[30..32], &0u16.to_le_bytes());
+        assert_eq!(&bytes[32..40], &[100u8; 8]);
         assert_eq!(bytes.len(), HEADER_LEN + "tomorrow_night_eighties".len());
+    }
+
+    fn encode_v2(background: &str) -> Vec<u8> {
+        let mut bytes = Vec::from(MAGIC);
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&(background.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&[100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend_from_slice(background.as_bytes());
+        bytes
+    }
+
+    #[test]
+    fn version_2_files_keep_the_old_automatic_surface_fade() {
+        let plain = decode(&encode_v2("")).unwrap();
+        assert_eq!(plain.theme.form_opacity, 100);
+        assert_eq!(plain.theme.panel_opacity, 100);
+        let media = decode(&encode_v2("C:\\bg.png")).unwrap();
+        assert_eq!(media.theme.form_opacity, 40);
+        assert_eq!(media.theme.topbar_opacity, 60);
+        assert_eq!(media.theme.panel_opacity, 60);
+        assert_eq!(media.theme.button_opacity, 100);
+        assert_eq!(media.theme.editor_opacity, 100);
     }
 
     #[test]
@@ -840,7 +962,7 @@ mod tests {
         let legacy = dir.file("settings.txt");
 
         let mut future = encode(&sample()).unwrap();
-        future[4..6].copy_from_slice(&3u16.to_le_bytes());
+        future[4..6].copy_from_slice(&4u16.to_le_bytes());
         fs::write(&bin, &future).unwrap();
         assert_same(&load_from(&bin, &legacy), &Settings::default());
 
@@ -894,8 +1016,8 @@ mod tests {
             bytes.extend_from_slice(&theme_len.to_le_bytes());
             bytes.extend_from_slice(&key_len.to_le_bytes());
             bytes.extend_from_slice(&background_len.to_le_bytes());
-            // opacity, dim opacity, three colours and the radius.
-            bytes.extend_from_slice(&[0u8; 13]);
+            // opacity, dim opacity, three colours, radius and eight surface opacities.
+            bytes.extend_from_slice(&[0u8; 21]);
             bytes
         };
 

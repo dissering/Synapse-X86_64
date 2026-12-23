@@ -1853,6 +1853,7 @@ fn namecall_guard(lua_state: usize, closure: usize) -> Result<usize, usize> {
 }
 
 fn install_signal_guard(lua_state: usize) -> Result<(), usize> {
+    crate::logging::trace::info("signal guard: start");
     let Some(game) = support::global_value(lua_state, "game") else { return Ok(()); };
     let Some(service_name) = support::push_text(lua_state, "RunService") else { return Ok(()); };
     let run_service = match support::call_object(lua_state, &game, "GetService", &[service_name]) {
@@ -1860,33 +1861,41 @@ fn install_signal_guard(lua_state: usize) -> Result<(), usize> {
         _ => None,
     };
     let Some(run_service) = run_service else { return Ok(()); };
+    crate::logging::trace::info("signal guard: got RunService");
     let Ok(Some(sample)) = support::index_object(lua_state, &run_service, "Heartbeat")
         else { return Ok(()); };
-    let (Some(getrawmetatable), Some(pcall)) = (support::global_function(lua_state, "getrawmetatable"),
-        support::global_function(lua_state, "pcall")) else { return Ok(()); };
+    crate::logging::trace::info("signal guard: got Heartbeat");
+    let (Some(getrawmetatable), Some(pcall)) =
+        (support::script_global_function(lua_state, "getrawmetatable"),
+            support::global_function(lua_state, "pcall")) else { return Ok(()); };
     let count = match support::call_lua(lua_state, pcall,
         &[support::function_cell(getrawmetatable), sample]) {
         Ok(count) => count,
         Err(_) => return Ok(()),
     };
+    crate::logging::trace::info(&format!("signal guard: getrawmetatable count={count}"));
     if count < 2 || !support::result_boolean(lua_state, 0) { return Ok(()); }
     let Some(metatable) = support::result_cell(lua_state, 1).filter(|cell| support::cell_tag(cell) == 6)
         else { return Ok(()); };
     let metatable = support::cell_address(&metatable);
     if support::lookup_string_field(metatable, "__namecall")
         .is_none_or(|(_, tag)| tag & support::TAG_MASK != TAG_FUNCTION) { return Ok(()); }
-    let (Some(hook), Some(_getnamecall)) = (support::global_function(lua_state, "hookmetamethod"),
-        support::global_function(lua_state, "getnamecallmethod")) else { return Ok(()); };
+    crate::logging::trace::info("signal guard: metatable has __namecall");
+    let (Some(hook), Some(_getnamecall)) =
+        (support::script_global_function(lua_state, "hookmetamethod"),
+            support::script_global_function(lua_state, "getnamecallmethod")) else { return Ok(()); };
     let Some(state) = support::create_table(lua_state, 0, 2) else { return Ok(()); };
     if !keep_cell(lua_state, &table_cell(state)) { return Ok(()); }
     let Some(replacement) = build_closure(lua_state, c"signal namecall guard", KIND_NAMECALL_GUARD,
         &[table_cell(state)]) else { return Ok(()); };
     let Some(method_name) = support::push_text(lua_state, "__namecall") else { return Ok(()); };
+    crate::logging::trace::info(&format!("signal guard: calling hookmetamethod hook={hook:#x} replacement={replacement:#x}"));
     let count = match support::call_lua(lua_state, pcall,
         &[support::function_cell(hook), sample, method_name, support::function_cell(replacement)]) {
         Ok(count) => count,
         Err(_) => return Ok(()),
     };
+    crate::logging::trace::info(&format!("signal guard: hookmetamethod returned count={count}"));
     let hooked = count >= 1 && support::result_boolean(lua_state, 0);
     let previous = if count >= 2 { support::result_cell(lua_state, 1) } else { None };
     if hooked && previous.as_ref().is_some_and(|cell| support::cell_tag(cell) == TAG_FUNCTION) {
@@ -1895,6 +1904,7 @@ fn install_signal_guard(lua_state: usize) -> Result<(), usize> {
             "original", &previous);
         return Ok(());
     }
+    crate::logging::trace::info("signal guard: hookmetamethod fallback");
     let Some(environment) = support::global_function(lua_state, "getgenv")
         .map(|function| support::call_lua(lua_state, function, &[]))
         .transpose()?

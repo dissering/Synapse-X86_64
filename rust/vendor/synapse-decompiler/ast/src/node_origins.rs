@@ -49,6 +49,10 @@ pub struct Data {
     pub cloned: bool,
     pub synthesized: Option<&'static str>,
     pub incomplete: bool,
+    /// Where the node's parts start in the source, when not all on its first
+    /// line: (argument index, line) of a call or SETLIST, ([`crate::Table`]
+    /// entry tag, line) of a constructor.
+    pub parts: Vec<(u32, u32)>,
 }
 #[derive(Default)]
 pub struct Origin(pub Option<Box<Data>>, pub crate::source_lines::SourceLines);
@@ -59,7 +63,15 @@ impl Origin {
         Self(Some(Box::new(Data { inputs: vec![Arc::new(input)], ..Default::default() })), Default::default())
     }
     pub fn set_input(&mut self, input: Input) {
+        let parts = self.0.take().map_or_else(Vec::new, |data| data.parts);
         self.0 = Self::input(input).0;
+        if let Some(data) = &mut self.0 { data.parts = parts; }
+    }
+    pub fn parts(&self) -> &[(u32, u32)] {
+        self.0.as_ref().map_or(&[], |data| &data.parts)
+    }
+    pub fn add_part(&mut self, part: u32, line: u32) {
+        self.0.get_or_insert_default().parts.push((part, line));
     }
     pub fn synthesized(pass: &'static str) -> Self {
         Self(Some(Box::new(Data { synthesized: Some(pass), ..Default::default() })), Default::default())
@@ -67,7 +79,11 @@ impl Origin {
     pub fn merge(&mut self, other: &Self) {
         self.1.merge(other.1);
         let Some(other_data) = &other.0 else { return; };
-        let Some(data) = &mut self.0 else { self.0 = other.0.clone(); return; };
+        let Some(data) = &mut self.0 else {
+            // The parts are those of the other node.
+            self.0 = other.0.as_ref().map(|data| Box::new(Data { parts: Vec::new(), ..(**data).clone() }));
+            return;
+        };
         let other = other_data;
         data.inlined |= other.inlined;
         data.cloned |= other.cloned;
@@ -171,3 +187,91 @@ pub fn inherit(result: &mut RValue, parent: Option<&Origin>) {
     if let (Some(target), Some(source)) = (value_mut(result), parent) { target.merge(source); }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Assign, Binary, BinaryOperation, Block, Call, Global, Literal, RcLocal, Reduce, Return};
+    fn input(value: usize) -> Origin {
+        Origin::input(Input { function: "root:p0".into(), block: 2, statement: 3, value: Some(value) })
+    }
+    #[test]
+    fn metadata_does_not_change_equality_debug_or_local_ownership() {
+        let local = RcLocal::default();
+        let mut value: RValue = Call::new(local.clone().into(), vec![]).into();
+        let baseline = value.clone();
+        let owners = triomphe::Arc::strong_count(&local.0.0);
+        *value_mut(&mut value).unwrap() = input(0);
+        inlined(&mut value);
+        assert_eq!(value, baseline);
+        assert_eq!(format!("{value:?}"), format!("{baseline:?}"));
+        assert_eq!(value.to_string(), baseline.to_string());
+        assert_eq!(triomphe::Arc::strong_count(&local.0.0), owners);
+        assert!(super::value(&baseline).unwrap().0.is_none());
+    }
+    #[test]
+    fn deep_clone_and_inline_are_reported_without_marking_emission_as_a_clone() {
+        let mut call = Call::new(Global::from("effect").into(), vec![]);
+        call.node_origin = input(0);
+        let mut result: RValue = call.into();
+        inlined(&mut result);
+        let body = Block(vec![Return::new(vec![result]).into()]);
+        let copy = crate::simplify_gotos::deep_clone_block(&body);
+        let (_, _, map) = crate::formatter::format_with_emission_map_options(
+            &copy, Default::default(), true, false).unwrap();
+        let node = map.regions.iter().find(|r| r.kind == "call").unwrap().origin.0.as_ref().unwrap();
+        assert!(node.inlined && node.cloned);
+        let (_, _, original) = crate::formatter::format_with_emission_map_options(
+            &body, Default::default(), true, false).unwrap();
+        assert!(!original.regions.iter().find(|r| r.kind == "call").unwrap().origin.0.as_ref().unwrap().cloned);
+    }
+    #[test]
+    fn reduction_merges_actual_parent_and_child_ancestry_and_invalidates_detached_literals() {
+        let mut call = Call::new(Global::from("effect").into(), vec![]);
+        call.node_origin = input(1);
+        let mut binary = Binary::new(Literal::Boolean(true).into(), call.into(), BinaryOperation::And);
+        binary.node_origin = input(0);
+        let reduced = RValue::Binary(binary).reduce();
+        let data = value(&reduced).unwrap().0.as_ref().unwrap();
+        assert_eq!(data.inputs.iter().map(|r| r.value).collect::<Vec<_>>(), vec![Some(0), Some(1)]);
+        let mut binary = Binary::new(Literal::Boolean(false).into(), reduced, BinaryOperation::And);
+        binary.node_origin = input(2);
+        let reduced = RValue::Binary(binary).reduce();
+        assert!(matches!(reduced, RValue::Literal(Literal::Boolean(false))));
+        assert!(value(&reduced).is_none());
+    }
+    #[test]
+    fn bounded_union_is_deterministic_and_never_transfers_a_close_certificate() {
+        let mut left = Origin::default();
+        let mut right = Origin::default();
+        for id in 0..INPUT_LIMIT + 3 { left.merge(&input(id)); }
+        for id in (0..INPUT_LIMIT + 3).rev() { right.merge(&input(id)); }
+        assert_eq!(left.0.as_ref().unwrap().inputs, right.0.as_ref().unwrap().inputs);
+        assert!(left.0.as_ref().unwrap().incomplete && right.0.as_ref().unwrap().incomplete);
+        let fresh = RcLocal::default();
+        let mut assign = Assign::new(vec![fresh.clone().into()], vec![Literal::Nil.into()]);
+        assign.node_origin = left;
+        assert!(!fresh.has_source_binding());
+        assert!(fresh.0.lock().3.is_none());
+    }
+    #[test]
+    fn named_closures_have_one_real_region_even_without_a_child_identity() {
+        let mut closure = crate::Closure {
+            node_origin: input(0),
+            function: by_address::ByAddress(triomphe::Arc::new(parking_lot::Mutex::new(crate::Function::default()))),
+            upvalues: vec![],
+        };
+        let captured = RcLocal::new(crate::Local::new(Some("cell".into())));
+        closure.upvalues.push(crate::Upvalue::Ref(captured.clone()));
+        let name = RcLocal::new(crate::Local::new(Some("helper".into())));
+        let mut assignment = Assign::new(vec![name.into()], vec![closure.into()]);
+        assignment.prefix = true;
+        let (source, _, map) = crate::formatter::format_with_emission_map_options(
+            &Block(vec![assignment.into()]), Default::default(), true, false).unwrap();
+        let regions = map.regions.iter().filter(|r| r.kind == "closure").collect::<Vec<_>>();
+        assert_eq!(regions.len(), 1);
+        let region = regions[0];
+        assert!(source[region.span.start.byte_offset..region.span.end.byte_offset].contains("function helper"));
+        assert_eq!(region.bindings, vec![captured.stable_id()]);
+        assert!(!region.origin.0.as_ref().unwrap().cloned);
+    }
+}

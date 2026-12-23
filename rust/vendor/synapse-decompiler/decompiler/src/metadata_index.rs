@@ -79,3 +79,31 @@ impl Register {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interval_queries_match_linear_metadata_with_overlap_and_invalid_lifetimes() {
+        let mut ranges = vec![(0, 0, 1000), (0, 3, 3), (0, 9, 2), (2, 1, 7)];
+        ranges.extend((0..250).map(|i| ((i % 4) as u8, i * 2, i * 2 + 3)));
+        ranges.reverse(); // Compiler order need not be sorted by start.
+        let index = RegisterRanges::new(ranges.iter().copied());
+        for register in 0..5 {
+            for pc in 0..505 {
+                let mut found = Vec::new();
+                index.covering(register, pc, &mut found);
+                found.sort_unstable();
+                let expected: Vec<_> = ranges.iter().enumerate().filter_map(|(i, &(r, start, end))|
+                    (r == register && start <= pc && pc < end).then_some(i)).collect();
+                assert_eq!(found, expected);
+                found.clear();
+                index.starting_after_through(register, pc, pc + 5, &mut found);
+                found.sort_unstable();
+                let expected: Vec<_> = ranges.iter().enumerate().filter_map(|(i, &(r, start, _))|
+                    (r == register && pc < start && start <= pc + 5).then_some(i)).collect();
+                assert_eq!(found, expected);
+            }
+        }
+    }
+}

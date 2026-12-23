@@ -47,7 +47,7 @@ pub fn synthesize_terminal_helpers(body: &mut Block) -> usize {
     crate::factor_common_tails::unshare_blocks(body);
     // Most chunks have no scope with two candidate sites; then nothing below
     // can change, and the whole-chunk census is not worth building.
-    if !scope_with_sites(&body.0) {
+    if !crate::functions::any(body, |body| count_potential_sites(&body.0, 2) >= 2 && repeats_region(&body.0)) {
         return 0;
     }
     // A helper is a new closure with the globals its creating function has
@@ -60,34 +60,13 @@ pub fn synthesize_terminal_helpers(body: &mut Block) -> usize {
     synthesize_in_existing_closures(&mut body.0, &safety) + synthesize_scope(&mut body.0, &safety)
 }
 
-/// Whether the chunk or any function in it has the two candidate sites
-/// [`synthesize_scope`] needs before it tries anything: the scopes it visits,
-/// in the same walk as [`synthesize_in_existing_closures`].
-fn scope_with_sites(stmts: &[Statement]) -> bool {
-    count_potential_sites(stmts, 2) >= 2 || closures_with_sites(stmts)
-}
-
-fn closures_with_sites(stmts: &[Statement]) -> bool {
-    stmts.iter().any(|statement| {
-        let nested = match statement {
-            Statement::If(node) => {
-                closures_with_sites(&node.then_block.lock().0) || closures_with_sites(&node.else_block.lock().0)
-            }
-            Statement::While(node) => closures_with_sites(&node.block.lock().0),
-            Statement::Repeat(node) => closures_with_sites(&node.block.lock().0),
-            Statement::NumericFor(node) => closures_with_sites(&node.block.lock().0),
-            Statement::GenericFor(node) => closures_with_sites(&node.block.lock().0),
-            _ => false,
-        };
-        nested || !crate::deinline::visit_stmt_rvalues(statement, &mut |value| !value_with_sites(value))
-    })
-}
-
-fn value_with_sites(value: &RValue) -> bool {
-    if let RValue::Closure(closure) = value {
-        return scope_with_sites(&closure.function.0.lock().body.0);
-    }
-    !value.visit_rvalues(&mut |child| !value_with_sites(child))
+/// Whether [`choose_candidate`] has a group to choose in this scope.
+fn repeats_region(stmts: &[Statement]) -> bool {
+    let mut scope_declared = FxHashSet::default();
+    collect_declared_locals(stmts, &mut scope_declared);
+    let mut captured = FxHashSet::default();
+    collect_captured_locals(stmts, &mut captured);
+    collect_groups(stmts, &scope_declared, &captured).iter().any(|group| group.occurrences >= minimum_occurrences(group.nodes))
 }
 
 fn synthesize_in_existing_closures(stmts: &mut [Statement], safety: &CaptureSafety) -> usize {
@@ -196,6 +175,7 @@ fn synthesize_scope(stmts: &mut Vec<Statement>, safety: &CaptureSafety) -> usize
                 }),
             );
         }
+        crate::deinline::evidence::record_made_function();
         let closure = Closure {
             node_origin: Default::default(),
             function: ByAddress(Arc::new(Mutex::new(Function {
@@ -205,15 +185,18 @@ fn synthesize_scope(stmts: &mut Vec<Statement>, safety: &CaptureSafety) -> usize
                 retain_for_reconstruction: false,
                 named_store_fold: false,
                 inlined_by_compiler: false,
+                keeps_snapshots: false,
                 orphans: Vec::new(),
                 native: false,
                 name: function_name,
+                unnamed: false,
                 parameters: Vec::new(),
                 parameter_annotations: Vec::new(),
                 return_annotation: None,
                 source_lines: Default::default(),
                 parameter_name_hints: Vec::new(),
                 is_variadic: false,
+                lowered: false,
                 body: Block(helper_body),
             }))),
             // Ref is the conservative capture mode: reads observe the value at
@@ -992,3 +975,313 @@ fn statement_tag(statement: &Statement) -> u8 {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{GenericFor, If, Index, MethodCall};
+
+    fn local(name: &str) -> RcLocal {
+        RcLocal::new(Local::new(Some(name.to_string())))
+    }
+
+    fn terminal_search(frames: &RcLocal, item: RcLocal, result: &RcLocal) -> Vec<Statement> {
+        vec![
+            Statement::GenericFor(GenericFor::new(
+                vec![item.clone()],
+                vec![RValue::Local(frames.clone())],
+                Block(vec![
+                    Statement::Assign(Assign {
+                        node_origin: Default::default(),
+                        left: vec![LValue::Local(result.clone())],
+                        right: vec![RValue::MethodCall(MethodCall::new(
+                            RValue::Local(item),
+                            "FindFirstChild".to_string(),
+                            vec![RValue::Literal(Literal::from("Template"))],
+                        ))],
+                        prefix: false,
+                        parallel: false, compound: false,
+                    }),
+                    Statement::If(If::new(
+                        RValue::Local(result.clone()),
+                        Block(vec![Statement::Return(Return::new(vec![RValue::Local(
+                            result.clone(),
+                        )]))]),
+                        Block::default(),
+                    )),
+                ]),
+            )),
+            Statement::Return(Return::new(vec![RValue::Literal(Literal::Nil)])),
+        ]
+    }
+
+    #[test]
+    fn synthesizes_large_strict_terminal_duplicates() {
+        let origins = crate::call_origins::enter(true);
+        let frames = local("frames");
+        let result = local("result");
+        let mut arms = Vec::new();
+        for index in 0..4 {
+            arms.push(Statement::If(If::new(
+                RValue::Literal(Literal::Boolean(index % 2 == 0)),
+                Block(terminal_search(&frames, local("item"), &result)),
+                Block::default(),
+            )));
+        }
+        let mut body = Block(vec![
+            Statement::Assign(Assign {
+                node_origin: Default::default(),
+                left: vec![LValue::Local(frames)],
+                right: vec![RValue::Table(crate::Table::default())],
+                prefix: true,
+                parallel: false, compound: false,
+            }),
+            Statement::Assign(Assign {
+                node_origin: Default::default(),
+                left: vec![LValue::Local(result.clone())],
+                right: Vec::new(),
+                prefix: true,
+                parallel: false, compound: false,
+            }),
+        ]);
+        body.0.extend(arms);
+
+        assert_eq!(synthesize_terminal_helpers(&mut body), 1);
+        assert!(body.0.iter().any(|statement| matches!(statement,
+            Statement::Assign(assign) if matches!(assign.right.as_slice(), [RValue::Closure(_)])
+        )));
+        let closure = body
+            .0
+            .iter()
+            .find_map(|statement| match statement {
+                Statement::Assign(assign) => match assign.right.as_slice() {
+                    [RValue::Closure(closure)] => Some(closure),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("synthesized helper declaration");
+        let helper = closure.function.0.lock();
+        let Statement::Assign(local_declaration) = &helper.body.0[0] else {
+            panic!("localized helper result must be declared")
+        };
+        let [LValue::Local(helper_result)] = local_declaration.left.as_slice() else {
+            panic!("expected one localized result")
+        };
+        assert_ne!(helper_result, &result);
+        drop(helper);
+        let (_, _, emitted) = crate::formatter::format_with_emission_map(&body, Default::default(), true).unwrap();
+        let report = origins.take_report();
+        assert_eq!(report.events.len(), 4);
+        assert_eq!(emitted.reconstructed_calls.len(), 4);
+        for event in &report.events {
+            assert_eq!(event.producer, crate::call_origins::Kind::TerminalSynthesis);
+            assert!(event.callee_prototype.is_none());
+            assert_eq!(emitted.reconstructed_calls.iter().filter(|call| call.event_id == event.event_id).count(), 1);
+        }
+    }
+
+    #[test]
+    fn refuses_different_live_free_local_identity() {
+        let mut body = Block::default();
+        for index in 0..4 {
+            let different_frames = local(&format!("frames{index}"));
+            let different_result = local(&format!("result{index}"));
+            body.0.push(Statement::If(If::new(
+                RValue::Literal(Literal::Boolean(true)),
+                Block(terminal_search(
+                    &different_frames,
+                    local("item"),
+                    &different_result,
+                )),
+                Block::default(),
+            )));
+        }
+        assert_eq!(synthesize_terminal_helpers(&mut body), 0);
+    }
+
+    #[test]
+    fn candidate_mapped_destination_must_be_safe_too() {
+        let frames = local("frames");
+        let template_result = local("templateResult");
+        let captured_result = local("capturedResult");
+        let template = terminal_search(&frames, local("itemA"), &template_result);
+        let candidate = terminal_search(&frames, local("itemB"), &captured_result);
+        let scope_declared =
+            FxHashSet::from_iter([frames, template_result.clone(), captured_result.clone()]);
+        let captured = FxHashSet::from_iter([captured_result]);
+        let template_localizable = FxHashSet::from_iter([template_result]);
+
+        assert!(!candidate_matches(
+            &template,
+            &candidate,
+            &template_localizable,
+            &scope_declared,
+            &captured,
+        ));
+    }
+
+    #[test]
+    fn indexed_lhs_closure_is_seen_by_capture_and_mobility_checks() {
+        let captured_local = local("captured");
+        let closure = RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(Function::default()))),
+            upvalues: vec![Upvalue::Ref(captured_local.clone())],
+        });
+        let statement = Statement::Assign(Assign {
+            node_origin: Default::default(),
+            left: vec![LValue::Index(Index::new(global("table"), closure))],
+            right: vec![RValue::Literal(Literal::Boolean(true))],
+            prefix: false,
+            parallel: false, compound: false,
+        });
+        let mut captured = FxHashSet::default();
+        collect_captured_locals(std::slice::from_ref(&statement), &mut captured);
+
+        assert!(captured.contains(&captured_local));
+        assert!(!statement_movable(&statement));
+    }
+
+    #[test]
+    fn counting_and_replacement_share_child_only_domain() {
+        let frames = local("frames");
+        let result = local("result");
+        let template = terminal_search(&frames, local("item"), &result);
+        let scope_declared = FxHashSet::from_iter([frames, result]);
+        let captured = FxHashSet::default();
+        let localizable = FxHashSet::default();
+
+        assert_eq!(
+            count_suffixes(
+                &template,
+                &template,
+                &localizable,
+                &scope_declared,
+                &captured,
+            ),
+            0,
+            "the scope root is not a replacement target"
+        );
+        assert_eq!(
+            count_suffix_vec(
+                &template,
+                &template,
+                &localizable,
+                &scope_declared,
+                &captured,
+            ),
+            1,
+            "an explicitly owned child block is a replacement target"
+        );
+    }
+
+    fn global(name: &str) -> RValue {
+        RValue::Global(crate::Global::from(name))
+    }
+
+    /// `local frames = {}; local result` and four copies of `if c then
+    /// <terminal search> end`, with `extra` before them.
+    fn duplicated_search_scope(frames: &RcLocal, extra: Vec<Statement>, tail: impl Fn() -> Vec<Statement>) -> Block {
+        let result = local("result");
+        let mut body = Block(vec![
+            Statement::Assign(Assign {
+                node_origin: Default::default(),
+                left: vec![LValue::Local(frames.clone())],
+                right: vec![RValue::Table(crate::Table::default())],
+                prefix: true,
+                parallel: false, compound: false,
+            }),
+            Statement::Assign(Assign {
+                node_origin: Default::default(),
+                left: vec![LValue::Local(result.clone())],
+                right: Vec::new(),
+                prefix: true,
+                parallel: false, compound: false,
+            }),
+        ]);
+        body.0.extend(extra);
+        for index in 0..4 {
+            let mut region = terminal_search(frames, local("item"), &result);
+            let ret = region.pop().unwrap();
+            region.extend(tail());
+            region.push(ret);
+            body.0.push(Statement::If(If::new(
+                RValue::Literal(Literal::Boolean(index % 2 == 0)),
+                Block(region),
+                Block::default(),
+            )));
+        }
+        body
+    }
+
+    /// After `setfenv` (or `_G.setfenv`), a helper created earlier keeps the
+    /// old globals.
+    #[test]
+    fn a_dynamic_environment_disables_synthesis() {
+        let frames = local("frames");
+        let through_g = Index::new(global("_G"), RValue::Literal(Literal::from("setfenv"))).into();
+        for setfenv in [global("setfenv"), through_g] {
+            let setfenv = Statement::Call(Call::new(setfenv, vec![
+                RValue::Literal(Literal::Number(1.0)),
+                RValue::Table(crate::Table::default()),
+            ]));
+            let mut body = duplicated_search_scope(&frames, vec![setfenv], Vec::new);
+            assert_eq!(synthesize_terminal_helpers(&mut body), 0);
+        }
+        let mut plain = duplicated_search_scope(&frames, Vec::new(), Vec::new);
+        assert_eq!(synthesize_terminal_helpers(&mut plain), 1);
+    }
+
+    /// `frames:Report(change())` reads the register `frames` after `change`
+    /// reassigned it; a helper would fetch the upvalue before the call.
+    #[test]
+    fn refuses_a_late_register_read_of_a_closure_written_free_local() {
+        let frames = local("frames");
+        let change = local("change");
+        let writer = Function {
+            body: Block(vec![Statement::Assign(Assign::new(
+                vec![LValue::Local(frames.clone())],
+                vec![RValue::Table(crate::Table::default())],
+            ))]),
+            ..Default::default()
+        };
+        let mut declare_change = Assign::new(
+            vec![LValue::Local(change.clone())],
+            vec![RValue::Closure(Closure {
+                node_origin: Default::default(),
+                function: ByAddress(Arc::new(Mutex::new(writer))),
+                upvalues: vec![Upvalue::Ref(frames.clone())],
+            })],
+        );
+        declare_change.prefix = true;
+        let report = || vec![Statement::MethodCall(MethodCall::new(
+            RValue::Local(frames.clone()),
+            "Report".to_string(),
+            vec![RValue::Call(Call::new(RValue::Local(change.clone()), Vec::new()))],
+        ))];
+        let mut body = duplicated_search_scope(&frames, vec![declare_change.into()], report);
+        assert_eq!(synthesize_terminal_helpers(&mut body), 0);
+        // Reading it as an argument, before the call, is fine.
+        let argument = || vec![Statement::Call(Call::new(
+            RValue::Local(change.clone()),
+            vec![RValue::Local(frames.clone())],
+        ))];
+        let mut declare_change = Assign::new(
+            vec![LValue::Local(change.clone())],
+            vec![RValue::Closure(Closure {
+                node_origin: Default::default(),
+                function: ByAddress(Arc::new(Mutex::new(Function {
+                    body: Block(vec![Statement::Assign(Assign::new(
+                        vec![LValue::Local(frames.clone())],
+                        vec![RValue::Table(crate::Table::default())],
+                    ))]),
+                    ..Default::default()
+                }))),
+                upvalues: vec![Upvalue::Ref(frames.clone())],
+            })],
+        );
+        declare_change.prefix = true;
+        let mut body = duplicated_search_scope(&frames, vec![declare_change.into()], argument);
+        assert_eq!(synthesize_terminal_helpers(&mut body), 1);
+    }
+}

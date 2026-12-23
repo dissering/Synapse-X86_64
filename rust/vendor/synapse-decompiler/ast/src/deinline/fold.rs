@@ -594,3 +594,338 @@ pub(crate) fn solve_equations(
     proven.then(|| values.into_iter().filter(|(param, _)| !known.contains_key(param)).collect())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Binary, Call, IfExpression, Unary};
+
+    fn number(value: f64) -> RValue {
+        RValue::Literal(Literal::Number(value))
+    }
+
+    #[test]
+    fn vector_folds_use_component_precision_and_preserve_signed_zero() {
+        use BinaryOperation::*;
+        let vector = |x, y, z| RValue::Literal(Literal::Vector(x, y, z));
+        let sum = fold(&binary(vector(16_777_216.0, -0.0, 1.5), Add, vector(1.0, -0.0, 0.5))).unwrap();
+        assert!(sum.same(&Value::of(&Literal::Vector(16_777_216.0, -0.0, 2.0)).unwrap()));
+        let scaled = fold(&binary(vector(1.0, 2.0, 3.0), Mul, number(16_777_217.0))).unwrap();
+        assert!(scaled.same(&Value::of(&Literal::Vector(16_777_216.0, 33_554_432.0, 50_331_648.0)).unwrap()));
+        let negated = fold(&unary(UnaryOperation::Negate, vector(0.0, -0.0, 2.0))).unwrap();
+        assert!(negated.same(&Value::of(&Literal::Vector(-0.0, 0.0, -2.0)).unwrap()));
+        assert!(!negated.same(&Value::of(&Literal::Vector(0.0, 0.0, -2.0)).unwrap()));
+        let double = fold(&binary(Literal::VectorD(16_777_216.0, 0.0, 1.0).into(), Add,
+            Literal::VectorD(1.0, 0.0, 1.0).into())).unwrap();
+        assert!(double.same(&Value::of(&Literal::VectorD(16_777_217.0, 0.0, 2.0)).unwrap()));
+        assert!(fold(&binary(vector(1.0, 2.0, 3.0), Div, vector(1.0, 2.0, 3.0))).is_none());
+        assert!(fold(&binary(vector(1.0, 2.0, 3.0), Mul, number(f64::INFINITY))).is_none());
+        assert!(fold(&binary(vector(1.0, 2.0, 3.0), Div, number(0.0))).is_none());
+    }
+
+    #[test]
+    fn a_default_argument_is_solved_or_left_out() {
+        let argument = RcLocal::default();
+        let body = binary(argument.clone().into(), BinaryOperation::Or, number(8.0));
+        let solve_for = |goal: Literal| solve(&body, &Value::of(&goal).unwrap(), &argument, &|_| None, &PureHelpers::default());
+        assert!(solve_for(Literal::Number(6.0)).unwrap().same(&Value::Number(6.0)));
+        assert!(solve_for(Literal::Number(8.0)).unwrap().same(&Value::Nil));
+        assert!(solve_for(Literal::Boolean(false)).is_none());
+    }
+
+    #[test]
+    fn vector_components_and_inverse_arguments_are_proved() {
+        let vector = RValue::Literal(Literal::Vector(1.0, -0.0, 3.0));
+        assert_number(&crate::Index::new(vector.clone(), string("Y")).into(), -0.0);
+        assert!(fold(&crate::Index::new(vector.clone(), string("W")).into()).is_none());
+        assert_value(&binary(vector.clone(), BinaryOperation::Equal,
+            Literal::Vector(1.0, 0.0, 3.0).into()), Value::Boolean(true));
+        let argument = RcLocal::default();
+        let body = binary(argument.clone().into(), BinaryOperation::Mul, number(2.0));
+        let goal = Value::of(&Literal::Vector(2.0, -0.0, 6.0)).unwrap();
+        let solved = solve(&body, &goal, &argument, &|_| None, &PureHelpers::default()).unwrap();
+        assert!(solved.same(&Value::of(&Literal::Vector(1.0, -0.0, 3.0)).unwrap()));
+        // Syntactic vector.create remains a mutable library lookup.
+        assert!(fold(&Call::new(crate::Index::new(crate::Global::from("vector").into(), string("create")).into(),
+            vec![number(1.0), number(2.0), number(3.0)]).into()).is_none());
+    }
+    fn string(value: &str) -> RValue {
+        RValue::Literal(Literal::String(value.as_bytes().to_vec()))
+    }
+    fn boolean(value: bool) -> RValue {
+        RValue::Literal(Literal::Boolean(value))
+    }
+    fn nil() -> RValue {
+        RValue::Literal(Literal::Nil)
+    }
+    fn binary(left: RValue, operation: BinaryOperation, right: RValue) -> RValue {
+        RValue::Binary(Binary { node_origin: Default::default(), left: Box::new(left), right: Box::new(right), operation })
+    }
+    fn unary(operation: UnaryOperation, value: RValue) -> RValue {
+        RValue::Unary(Unary { node_origin: Default::default(), value: Box::new(value), operation })
+    }
+    fn select(condition: RValue, then_value: RValue, else_value: RValue) -> RValue {
+        RValue::IfExpression(IfExpression {
+            node_origin: Default::default(),
+            condition: Box::new(condition),
+            then_value: Box::new(then_value),
+            else_value: Box::new(else_value),
+        })
+    }
+    fn fold(value: &RValue) -> Option<Value> {
+        evaluate(value, &|_| None, &PureHelpers::default())
+    }
+    fn assert_number(value: &RValue, bits: f64) {
+        match fold(value) {
+            Some(Value::Number(folded)) => assert_eq!(folded.to_bits(), bits.to_bits(), "{value}: {folded} vs {bits}"),
+            other => panic!("{value}: {other:?}"),
+        }
+    }
+    fn assert_value(value: &RValue, expected: Value) {
+        let folded = fold(value).unwrap_or_else(|| panic!("{value} folds to nothing"));
+        assert!(folded.same(&expected), "{value}: {folded:?} vs {expected:?}");
+    }
+
+    use BinaryOperation::*;
+
+    /// Every expected value is what `luau-compile --text -O2` (release 736,
+    /// `D:/Medal/luau-tools-src/build`) loads for `print(<expression>)`:
+    /// the `LOADK`/`LOADN` constant, printed with 17 significant digits,
+    /// which round-trips.
+    #[test]
+    fn numbers_fold_as_luau_compile_folds_them() {
+        assert_number(&binary(number(13.0), Div, number(60.0)), 0.21666666666666667);
+        assert_number(&binary(number(143.0), Div, number(60.0)), 2.3833333333333333);
+        assert_number(&binary(number(0.35), Mul, number(60.0)), 21.0);
+        assert_number(&binary(number(21.0), Div, number(60.0)), 0.34999999999999998);
+        assert_number(&binary(number(6.0), Div, number(60.0)), 0.10000000000000001);
+        assert_number(&binary(number(7.0), IDiv, number(2.0)), 3.0);
+        assert_number(&binary(unary(UnaryOperation::Negate, number(7.0)), IDiv, number(2.0)), -4.0);
+        assert_number(&binary(number(7.0), IDiv, number(0.0)), f64::INFINITY);
+        assert_number(&binary(unary(UnaryOperation::Negate, number(0.0)), IDiv, number(1.0)), -0.0);
+        assert_number(&binary(number(7.0), Mod, unary(UnaryOperation::Negate, number(3.0))), -2.0);
+        assert_number(&binary(unary(UnaryOperation::Negate, number(7.0)), Mod, number(3.0)), 2.0);
+        assert_number(&binary(number(5.5), Mod, number(2.0)), 1.5);
+        assert_number(&binary(number(5.3), Mod, number(1.0)), 0.29999999999999982);
+        assert_number(&binary(unary(UnaryOperation::Negate, number(5.3)), Mod, number(1.0)), 0.70000000000000018);
+        assert_number(&unary(UnaryOperation::Negate, number(0.0)), -0.0);
+        assert_number(&binary(number(0.0), Mul, unary(UnaryOperation::Negate, number(1.0))), -0.0);
+        assert_number(&binary(number(1.0), Div, number(0.0)), f64::INFINITY);
+        assert_number(&binary(unary(UnaryOperation::Negate, number(1.0)), Div, number(0.0)), f64::NEG_INFINITY);
+        assert_number(&unary(UnaryOperation::Negate, binary(number(2.0), Sub, number(2.0))), -0.0);
+        assert_number(&binary(number(1.0), Sub, number(0.5)), 0.5);
+        assert_number(&binary(number(0.1), Add, number(0.2)), 0.30000000000000004);
+        assert_number(&binary(number(1e308), Mul, number(10.0)), f64::INFINITY);
+        assert_number(&binary(binary(number(1.0), Sub, number(0.5)), Mul, number(10.0)), 5.0);
+        assert_number(&unary(UnaryOperation::Negate, unary(UnaryOperation::Negate, number(0.0))), 0.0);
+        assert_number(&binary(unary(UnaryOperation::Negate, number(2.0)), Add, number(2.0)), 0.0);
+    }
+
+    /// What the rules here refuse although the compiler folds it: `^`
+    /// (`2 ^ 0.5` loads 1.4142135623730951 from the compiler's `pow`), a
+    /// NaN (`0 / 0`, `0 % 0`, `1 % 0` load `nan` with the hardware's
+    /// payload), and a `%` whose `floor(a / b) * b` is inexact (`0.1 %
+    /// 0.01` loads 0, a fused multiply-add gives -3.5e-18). `1e300 % 3`
+    /// also loads 0, but there the product is exact: it folds.
+    #[test]
+    fn pow_nan_and_inexact_remainders_are_refused() {
+        assert!(fold(&binary(number(2.0), Pow, number(0.5))).is_none());
+        assert_number(&binary(number(2.0), Pow, number(10.0)), 1024.0);
+        assert!(fold(&binary(number(2.5), Pow, number(2.0))).is_none());
+        assert!(fold(&binary(number(0.0), Div, number(0.0))).is_none());
+        assert!(fold(&binary(number(0.0), Mod, number(0.0))).is_none());
+        assert!(fold(&binary(number(1.0), Mod, number(0.0))).is_none());
+        assert_number(&binary(number(1e300), Mod, number(3.0)), 0.0);
+        assert!(fold(&binary(number(0.1), Mod, number(0.01))).is_none());
+        assert!(fold(&number(f64::NAN)).is_none());
+        assert!(fold(&RValue::Literal(Literal::Integer(3))).is_none());
+        assert!(fold(&RValue::Literal(Literal::Vector(f32::NAN, 2.0, 3.0))).is_none());
+    }
+
+    /// `"ab" .. "cd"` loads 'abcd'; 2048 + 2048 bytes fold, 2048 + 2049 do
+    /// not (`kConstantFoldStringLimit`), not even onto an empty string;
+    /// `"x" .. 1` and `1 .. 2` stay `CONCAT` (only strings fold); `#"hello"`
+    /// loads 5, `#""` 0; `-"2"` stays `MINUS`.
+    #[test]
+    fn strings_fold_within_the_compilers_limit() {
+        assert_value(&binary(string("ab"), Concat, string("cd")), Value::String(b"abcd".to_vec()));
+        assert_value(&binary(string(""), Concat, string("x")), Value::String(b"x".to_vec()));
+        let a = "a".repeat(2048);
+        let b = "b".repeat(2048);
+        let c = "c".repeat(2049);
+        assert_value(&binary(string(&a), Concat, string(&b)), Value::String(format!("{a}{b}").into_bytes()));
+        assert!(fold(&binary(string(&a), Concat, string(&c))).is_none());
+        assert!(fold(&binary(string(""), Concat, string(&format!("{a}{c}")))).is_none());
+        assert!(fold(&binary(string("x"), Concat, number(1.0))).is_none());
+        assert!(fold(&binary(number(1.0), Concat, number(2.0))).is_none());
+        assert_number(&unary(UnaryOperation::Length, string("hello")), 5.0);
+        assert_number(&unary(UnaryOperation::Length, string("")), 0.0);
+        assert!(fold(&unary(UnaryOperation::Negate, string("2"))).is_none());
+    }
+
+    /// `0 == -0` loads true, `(0/0) == (0/0)` false and `~=` true (Luau's
+    /// `constantsEqual`); `nil == false`, `true == 1`, `"1" == 1` false;
+    /// `1 < 2`, `1 <= 1`, `2 >= 2` true, `1 > 2` false, `(0/0) < 1` false;
+    /// `"a" < "b"` stays a jump (numbers only).
+    #[test]
+    fn comparisons_fold_as_constants_equal_and_on_numbers_only() {
+        let nan = || binary(number(0.0), Div, number(0.0));
+        let negative_zero = unary(UnaryOperation::Negate, number(0.0));
+        assert_value(&binary(number(0.0), Equal, negative_zero), Value::Boolean(true));
+        // The NaN itself is refused; equality with it is still decided by
+        // the rule (here on the evaluator's NaN-free values: see below).
+        assert!(fold(&binary(nan(), Equal, nan())).is_none());
+        assert_value(&binary(nil(), Equal, boolean(false)), Value::Boolean(false));
+        assert_value(&binary(boolean(true), Equal, number(1.0)), Value::Boolean(false));
+        assert_value(&binary(string("1"), Equal, number(1.0)), Value::Boolean(false));
+        assert_value(&binary(string("a"), Equal, string("a")), Value::Boolean(true));
+        assert_value(&binary(string("a"), NotEqual, string("b")), Value::Boolean(true));
+        assert_value(&binary(number(1.0), LessThan, number(2.0)), Value::Boolean(true));
+        assert_value(&binary(number(2.0), LessThan, number(1.0)), Value::Boolean(false));
+        assert_value(&binary(number(1.0), LessThanOrEqual, number(1.0)), Value::Boolean(true));
+        assert_value(&binary(number(1.0), GreaterThan, number(2.0)), Value::Boolean(false));
+        assert_value(&binary(number(2.0), GreaterThanOrEqual, number(2.0)), Value::Boolean(true));
+        assert!(fold(&binary(string("a"), LessThan, string("b"))).is_none());
+        // NaN equals nothing, itself included.
+        assert_eq!(constants_equal(&Value::Number(f64::NAN), &Value::Number(f64::NAN)), Some(false));
+        assert_eq!(constants_equal(&Value::Number(0.0), &Value::Number(-0.0)), Some(true));
+    }
+
+    /// `nil and 5` loads nil, `false and u` false, `false or "x"` 'x',
+    /// `true or u` true, `3 and 4` 4, `3 or u` 3; `true and u` and `nil or u`
+    /// fold to nothing (the result is `u`). `not nil` true, `not 0` and
+    /// `not "x"` false. `if true then 1 else 2` loads 1, `if nil then 1 else
+    /// 2` 2, `if 0 then "a" else u` 'a'.
+    #[test]
+    fn logic_folds_on_a_constant_left_side() {
+        let unknown = || RValue::Local(RcLocal::default());
+        assert_value(&binary(nil(), And, number(5.0)), Value::Nil);
+        assert_value(&binary(boolean(false), And, unknown()), Value::Boolean(false));
+        assert_value(&binary(boolean(false), Or, string("x")), Value::String(b"x".to_vec()));
+        assert_value(&binary(boolean(true), Or, unknown()), Value::Boolean(true));
+        assert_number(&binary(number(3.0), And, number(4.0)), 4.0);
+        assert_number(&binary(number(3.0), Or, unknown()), 3.0);
+        assert!(fold(&binary(boolean(true), And, unknown())).is_none());
+        assert!(fold(&binary(nil(), Or, unknown())).is_none());
+        assert_value(&unary(UnaryOperation::Not, nil()), Value::Boolean(true));
+        assert_value(&unary(UnaryOperation::Not, number(0.0)), Value::Boolean(false));
+        assert_value(&unary(UnaryOperation::Not, string("x")), Value::Boolean(false));
+        assert_number(&select(boolean(true), number(1.0), number(2.0)), 1.0);
+        assert_number(&select(nil(), number(1.0), number(2.0)), 2.0);
+        assert_value(&select(number(0.0), string("a"), unknown()), Value::String(b"a".to_vec()));
+    }
+
+    fn helper(params: Vec<RcLocal>, value: RValue) -> PureHelper {
+        PureHelper { params, value, proto: None }
+    }
+
+    fn call(callee: &RcLocal, arguments: Vec<RValue>) -> RValue {
+        RValue::Call(Call::new(RValue::Local(callee.clone()), arguments))
+    }
+
+    #[test]
+    fn calls_of_pure_helpers_fold_through_their_bodies_and_builtins_never() {
+        let n = RcLocal::default();
+        let frames = RcLocal::default();
+        let mut helpers = PureHelpers::default();
+        helpers.0.insert(frames.clone(), helper(vec![n.clone()], binary(RValue::Local(n.clone()), Div, number(60.0))));
+        let value = call(&frames, vec![number(13.0)]);
+        let folded = evaluate(&value, &|_| None, &helpers).unwrap();
+        assert!(folded.same(&Value::Number(0.21666666666666667)));
+        // A global's call (`math.floor(1.5)`, a library a script may have
+        // replaced) folds to nothing.
+        let floor = RValue::Call(Call::new(
+            RValue::Index(crate::Index::new(RValue::Global(crate::Global::new(b"math".to_vec())), string("floor"))),
+            vec![number(1.5)],
+        ));
+        assert!(evaluate(&floor, &|_| None, &helpers).is_none());
+        // A call of an unknown local folds to nothing.
+        assert!(evaluate(&call(&RcLocal::default(), vec![number(1.0)]), &|_| None, &helpers).is_none());
+    }
+
+    #[test]
+    fn solving_prefers_the_shortest_argument_that_folds_bit_for_bit() {
+        let n = RcLocal::default();
+        let frames = RcLocal::default();
+        let mut helpers = PureHelpers::default();
+        helpers.0.insert(frames.clone(), helper(vec![n.clone()], binary(RValue::Local(n.clone()), Div, number(60.0))));
+        let body = binary(RValue::Local(n.clone()), Div, number(60.0));
+        let solve_frames = |goal: f64| solve(&body, &Value::Number(goal), &n, &|_| None, &helpers);
+        for (goal, argument) in [(13.0 / 60.0, 13.0), (143.0 / 60.0, 143.0), (0.35, 21.0), (0.1, 6.0), (0.5, 30.0), (0.0, 0.0)] {
+            match solve_frames(goal) {
+                Some(Value::Number(found)) => assert_eq!(found.to_bits(), f64::to_bits(argument), "{goal}"),
+                other => panic!("{goal}: {other:?}"),
+            }
+        }
+        // `-0` is `frames(-0)`, bit for bit.
+        assert!(matches!(solve_frames(-0.0), Some(Value::Number(found)) if found.to_bits() == (-0.0f64).to_bits()));
+        // Through a call: `linear(p) = { frames(p) ... }`'s value.
+        let p = RcLocal::default();
+        let through = call(&frames, vec![RValue::Local(p.clone())]);
+        let found = solve(&through, &Value::Number(13.0 / 60.0), &p, &|_| None, &helpers).unwrap();
+        assert!(found.same(&Value::Number(13.0)));
+        // `1 - k = 0.5` and `k * 10 = 5` (fade(part, 0.5)).
+        let k = RcLocal::default();
+        let equations = vec![
+            (binary(number(1.0), Sub, RValue::Local(k.clone())), Literal::Number(0.5)),
+            (binary(RValue::Local(k.clone()), Mul, number(10.0)), Literal::Number(5.0)),
+        ];
+        let solved = solve_equations(&equations, &FxHashMap::default(), std::slice::from_ref(&k), &helpers).unwrap();
+        assert!(solved[&k].same(&Value::Number(0.5)));
+        // Two equations no one value satisfies.
+        let contradiction = vec![
+            (binary(number(1.0), Sub, RValue::Local(k.clone())), Literal::Number(0.5)),
+            (binary(RValue::Local(k.clone()), Mul, number(10.0)), Literal::Number(6.0)),
+        ];
+        assert!(solve_equations(&contradiction, &FxHashMap::default(), std::slice::from_ref(&k), &helpers).is_none());
+        // Strings: `"Slot" .. n = "Slot7"`.
+        let s = RcLocal::default();
+        let slot = binary(string("Slot"), Concat, RValue::Local(s.clone()));
+        assert!(solve(&slot, &Value::String(b"Slot7".to_vec()), &s, &|_| None, &helpers).unwrap().same(&Value::String(b"7".to_vec())));
+        // No inverse: `n // 2 = 3`, and `n` read twice.
+        let idiv = binary(RValue::Local(n.clone()), IDiv, number(2.0));
+        assert!(solve(&idiv, &Value::Number(3.0), &n, &|_| None, &helpers).is_none());
+        let twice = binary(RValue::Local(n.clone()), Add, RValue::Local(n.clone()));
+        assert!(solve(&twice, &Value::Number(4.0), &n, &|_| None, &helpers).is_none());
+        // `^` of integers giving an integer folds exactly, either way round.
+        let pow = binary(RValue::Local(n.clone()), Pow, number(2.0));
+        assert!(matches!(solve(&pow, &Value::Number(4.0), &n, &|_| None, &helpers), Some(Value::Number(n)) if n == 2.0));
+        let exponent = binary(number(10.0), Pow, RValue::Local(n.clone()));
+        assert!(matches!(solve(&exponent, &Value::Number(10000.0), &n, &|_| None, &helpers), Some(Value::Number(n)) if n == 4.0));
+        assert!(solve(&exponent, &Value::Number(0.01), &n, &|_| None, &helpers).is_none());
+    }
+
+    #[test]
+    fn pure_helpers_are_single_returns_of_foldable_values() {
+        use crate::{Function, Return};
+        let n = RcLocal::default();
+        let make = |value: RValue, variadic: bool| {
+            triomphe::Arc::new(parking_lot::Mutex::new(Function {
+                parameters: vec![n.clone()],
+                is_variadic: variadic,
+                body: crate::Block(vec![Return::new(vec![value]).into()]),
+                ..Function::default()
+            }))
+        };
+        let frames = RcLocal::default();
+        let twice = RcLocal::default();
+        let global = RcLocal::default();
+        let variadic = RcLocal::default();
+        let reassigned = RcLocal::default();
+        let declarations = vec![
+            (frames.clone(), make(binary(RValue::Local(n.clone()), Div, number(60.0)), false)),
+            (twice.clone(), make(binary(call(&frames, vec![RValue::Local(n.clone())]), Mul, number(2.0)), false)),
+            (global.clone(), make(binary(RValue::Global(crate::Global::new(b"x".to_vec())), Div, RValue::Local(n.clone())), false)),
+            (variadic.clone(), make(RValue::Local(n.clone()), true)),
+            (reassigned.clone(), make(RValue::Local(n.clone()), false)),
+        ];
+        let counts: FxHashMap<RcLocal, usize> = [(frames.clone(), 1), (twice.clone(), 1), (global.clone(), 1), (variadic.clone(), 1), (reassigned.clone(), 2)]
+            .into_iter()
+            .collect();
+        let helpers = PureHelpers::of(&declarations, &counts);
+        assert!(helpers.get(&frames).is_some());
+        assert!(helpers.get(&twice).is_some(), "calls a pure helper");
+        assert!(helpers.get(&global).is_none(), "reads a global");
+        assert!(helpers.get(&variadic).is_none());
+        assert!(helpers.get(&reassigned).is_none());
+    }
+}

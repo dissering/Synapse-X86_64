@@ -99,7 +99,12 @@ impl LoadedConstants {
             crate::telemetry::count("closure_identity_repeated_loads", 1);
             return true;
         }
-        let copied = self.functions.iter().any(|function| Arc::strong_count(function) > 2);
+        let owned = std::cell::LazyCell::new(crate::functions::owned);
+        let copied = self.functions.iter().any(|function| match Arc::strong_count(function) {
+            0..=2 => false,
+            3 => !owned.contains(&Arc::as_ptr(function).addr()),
+            _ => true,
+        });
         crate::telemetry::count("closure_identity_copied_literals", u64::from(copied));
         copied
     }
@@ -122,7 +127,7 @@ impl LoadedConstants {
     pub fn share(self, block: &mut Block) {
         if self.may_repeat() {
             drop(self);
-            share_closure_constants(block);
+            crate::functions::unowned(block, share_closure_constants);
         } else {
             drop(self);
             #[cfg(debug_assertions)]
@@ -774,3 +779,246 @@ fn replace_copies(block: &mut Block, key: Key, shared: &RcLocal, kept: &mut Opti
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use by_address::ByAddress;
+    use crate::{Call, Function, Global, Literal, Return, Table};
+
+    fn closure(constant: Option<usize>, upvalues: Vec<Upvalue>) -> RValue {
+        let function = Function { bytecode_proto_id: Some(1), closure_constant: constant, ..Function::default() };
+        Closure { node_origin: Default::default(), function: ByAddress(Arc::new(Mutex::new(function))), upvalues }.into()
+    }
+
+    fn table(value: RValue) -> RValue {
+        Table::new(vec![(Some(Literal::String(b"cb".to_vec()).into()), value)]).into()
+    }
+
+    fn print(arguments: Vec<RValue>) -> Statement {
+        Call::new(RValue::Global(Global::from("print")), arguments).into()
+    }
+
+    /// `print({cb = function() end}, {cb = function() end})`: one closure.
+    #[test]
+    fn escaping_copies_of_one_constant_share_one_binding() {
+        let mut block = Block(vec![print(vec![table(closure(Some(3), vec![])), table(closure(Some(3), vec![]))])]);
+        share_closure_constants(&mut block);
+        let text = block.to_string();
+        assert_eq!(text.matches("function").count(), 1, "{text}");
+        assert!(text.starts_with("local function"), "{text}");
+    }
+
+    /// A NEWCLOSURE copy is a new object each time, as two literals are.
+    #[test]
+    fn fresh_closures_stay_literals() {
+        let mut block = Block(vec![print(vec![table(closure(None, vec![])), table(closure(None, vec![]))])]);
+        share_closure_constants(&mut block);
+        assert_eq!(block.to_string().matches("function").count(), 2);
+    }
+
+    /// Two inlined `local function f() ... f() ... end` copies, only called.
+    #[test]
+    fn copies_only_called_keep_their_literals() {
+        let (first, second) = (RcLocal::default(), RcLocal::default());
+        let define = |local: &RcLocal| -> Statement {
+            let mut assign = Assign::new(vec![local.clone().into()], vec![closure(Some(0), vec![Upvalue::Copy(local.clone())])]);
+            assign.prefix = true;
+            assign.into()
+        };
+        let call = |local: &RcLocal| -> Statement { Call::new(local.clone().into(), vec![]).into() };
+        // `t = f()`: a one-result call is a `Select`.
+        let store = |local: &RcLocal| -> Statement {
+            Assign::new(vec![RcLocal::default().into()], vec![Select::Call(Call::new(local.clone().into(), vec![])).into()]).into()
+        };
+        let mut block = Block(vec![define(&first), call(&first), store(&first), define(&second), store(&second)]);
+        share_closure_constants(&mut block);
+        assert_eq!(block.0.len(), 5);
+        assert_eq!(block.to_string().matches("function").count(), 2);
+    }
+
+    /// Copies capturing different locals are one object only while the values
+    /// are equal: they stay literals.
+    #[test]
+    fn copies_capturing_different_values_stay_literals() {
+        let (a, b) = (RcLocal::default(), RcLocal::default());
+        let declare = |local: &RcLocal, value: f64| -> Statement {
+            let mut assign = Assign::new(vec![local.clone().into()], vec![Literal::Number(value).into()]);
+            assign.prefix = true;
+            assign.into()
+        };
+        let mut block = Block(vec![
+            declare(&a, 1.0),
+            declare(&b, 2.0),
+            Return::new(vec![
+                table(closure(Some(3), vec![Upvalue::Copy(a.clone())])),
+                table(closure(Some(3), vec![Upvalue::Copy(b.clone())])),
+            ]).into(),
+        ]);
+        share_closure_constants(&mut block);
+        assert_eq!(block.to_string().matches("function").count(), 2);
+    }
+
+    /// The same capture, declared before both copies and never written: the
+    /// binding goes after that declaration, in the block holding both copies.
+    #[test]
+    fn shared_binding_follows_its_captures() {
+        let value = RcLocal::default();
+        let mut declaration = Assign::new(vec![value.clone().into()], vec![Literal::Number(1.0).into()]);
+        declaration.prefix = true;
+        let copy = || table(closure(Some(3), vec![Upvalue::Copy(value.clone())]));
+        let mut block = Block(vec![
+            declaration.into(),
+            crate::If::new(Literal::Boolean(true).into(), Block(vec![print(vec![copy()])]), Block(vec![print(vec![copy()])])).into(),
+        ]);
+        share_closure_constants(&mut block);
+        assert_eq!(block.0.len(), 3);
+        assert!(matches!(&block.0[1], Statement::Assign(assign) if assign.prefix && matches!(assign.right[0], RValue::Closure(_))));
+        assert_eq!(block.to_string().matches("function").count(), 1);
+    }
+
+    /// Two inlined `local function f() ... f ... end` copies that escape: the
+    /// first definition is the shared closure, the second copy reads it. The
+    /// lifter writes such a definition as `local f` then `f = function`.
+    #[test]
+    fn escaping_recursive_copies_share_the_first_binding() {
+        for separate_declaration in [false, true] {
+            let (first, second) = (RcLocal::default(), RcLocal::default());
+            let define = |local: &RcLocal| -> Vec<Statement> {
+                let mut assign = Assign::new(vec![local.clone().into()], vec![closure(Some(0), vec![Upvalue::Copy(local.clone())])]);
+                if !separate_declaration {
+                    assign.prefix = true;
+                    return vec![assign.into()];
+                }
+                let mut declaration = Assign::new(vec![local.clone().into()], vec![]);
+                declaration.prefix = true;
+                vec![declaration.into(), assign.into()]
+            };
+            let mut block = Block([define(&first), vec![print(vec![first.clone().into()])], define(&second),
+                vec![print(vec![second.clone().into()])]].concat());
+            share_closure_constants(&mut block);
+            let text = block.to_string();
+            assert_eq!(text.matches("function").count(), 1, "{text}");
+            // The second copy is `local second = first`, right before its use.
+            let copy = block.0.iter().position(|statement| matches!(statement, Statement::Assign(assign)
+                if assign.prefix && assign.right == [RValue::Local(first.clone())])).expect(&text);
+            assert!(matches!(&block.0[copy + 1], Statement::Call(_)), "{text}");
+            assert_eq!(block.0.len(), copy + 2, "{text}");
+        }
+    }
+
+    /// The gate: a prototype loading one constant twice, or one literal two
+    /// places of the tree share (a pass copied it), lets the walk run; a
+    /// constant loaded once and held once skips it.
+    #[test]
+    fn loaded_constants_skip_the_walk_only_without_copies() {
+        let function = || Arc::new(Mutex::new(Function { bytecode_proto_id: Some(1), closure_constant: Some(3), ..Function::default() }));
+        let literal = |function: &Arc<Mutex<Function>>| -> RValue {
+            Closure { node_origin: Default::default(), function: ByAddress(function.clone()), upvalues: vec![] }.into()
+        };
+        let (first, second) = (function(), function());
+        let mut loaded = LoadedConstants::default();
+        loaded.record_prototype([&first, &second].into_iter());
+        assert!(loaded.may_repeat(), "one prototype loads slot 3 twice");
+
+        // The test's own handle is dropped: only the list and the tree hold
+        // a function, as in the pipeline.
+        let copied = function();
+        let mut loaded = LoadedConstants::default();
+        loaded.record_prototype(std::iter::once(&copied));
+        let mut block = Block(vec![print(vec![table(literal(&copied)), table(literal(&copied))])]);
+        drop(copied);
+        assert!(loaded.may_repeat(), "two places of the tree share one literal's function");
+        loaded.share(&mut block);
+        assert_eq!(block.to_string().matches("function").count(), 1, "{block}");
+
+        let once = function();
+        let mut loaded = LoadedConstants::default();
+        loaded.record_prototype(std::iter::once(&once));
+        let mut block = Block(vec![print(vec![table(literal(&once))])]);
+        drop(once);
+        assert!(!loaded.may_repeat());
+        loaded.share(&mut block);
+        assert_eq!(block.0.len(), 1);
+    }
+
+    /// A capture written after its declaration may differ between copies.
+    #[test]
+    fn written_capture_stays_literals() {
+        let value = RcLocal::default();
+        let mut declaration = Assign::new(vec![value.clone().into()], vec![Literal::Number(1.0).into()]);
+        declaration.prefix = true;
+        let copy = || table(closure(Some(3), vec![Upvalue::Copy(value.clone())]));
+        let mut block = Block(vec![
+            declaration.into(),
+            print(vec![copy()]),
+            Assign::new(vec![value.clone().into()], vec![Literal::Number(2.0).into()]).into(),
+            print(vec![copy()]),
+        ]);
+        share_closure_constants(&mut block);
+        assert_eq!(block.to_string().matches("function").count(), 2);
+    }
+
+    /// `local function h() end` for a prototype, then `t = <copy of K
+    /// capturing h>`: one loop body of `bindk(h)` -O2 inlined.
+    fn bound_copy(prototype: usize) -> (Block, Arc<Mutex<Function>>) {
+        let h = RcLocal::default();
+        let bound = Function { bytecode_proto_id: Some(prototype), ..Function::default() };
+        let bound = Closure { node_origin: Default::default(), function: ByAddress(Arc::new(Mutex::new(bound))), upvalues: vec![] };
+        let mut declaration = Assign::new(vec![h.clone().into()], vec![bound.into()]);
+        declaration.prefix = true;
+        let copy = Function { bytecode_proto_id: Some(1), closure_constant: Some(3), ..Function::default() };
+        let copy = Arc::new(Mutex::new(copy));
+        let literal = Closure { node_origin: Default::default(), function: ByAddress(copy.clone()), upvalues: vec![Upvalue::Copy(h)] };
+        (Block(vec![declaration.into(), print(vec![literal.into()])]), copy)
+    }
+
+    fn numeric_for(limit: RValue, body: Block) -> Statement {
+        crate::NumericFor::new(Literal::Number(1.0).into(), limit, Literal::Number(1.0).into(), RcLocal::default(), body).into()
+    }
+
+    /// `for i = 1, 2 do <bindk(h1)> end; repeat <bindk(h2)> until true`: the
+    /// first copy fills the constant's cache with `h1`; `h2`, a closure of
+    /// another function, never equals it, so the second copy is made anew.
+    #[test]
+    fn a_copy_another_copy_cached_differently_is_made_anew() {
+        let loaded = LoadedConstants { repeated: true, functions: Vec::new() };
+        let (first_body, first) = bound_copy(2);
+        let (second_body, second) = bound_copy(3);
+        let block = Block(vec![
+            numeric_for(Literal::Number(2.0).into(), first_body),
+            crate::Repeat::new(Literal::Boolean(true).into(), second_body).into(),
+        ]);
+        assert_eq!(loaded.mark_uncached_copies(&block), 1);
+        assert_eq!(first.lock().closure_constant, Some(3));
+        assert_eq!(second.lock().closure_constant, None);
+    }
+
+    /// Unmarked: the first copy in a loop that may make no trip (no copy is
+    /// known to run first), copies of one prototype's closures, or no
+    /// repeated load at all.
+    #[test]
+    fn a_copy_may_share_when_the_first_run_or_the_values_are_unknown() {
+        let unknown_trips = || {
+            let (first_body, _) = bound_copy(2);
+            let (second_body, second) = bound_copy(3);
+            let block = Block(vec![numeric_for(RcLocal::default().into(), first_body), second_body.0[0].clone(), second_body.0[1].clone()]);
+            (block, second)
+        };
+        let loaded = LoadedConstants { repeated: true, functions: Vec::new() };
+        let (block, second) = unknown_trips();
+        assert_eq!(loaded.mark_uncached_copies(&block), 0);
+        assert_eq!(second.lock().closure_constant, Some(3));
+
+        let (first_body, _) = bound_copy(2);
+        let (second_body, second) = bound_copy(2);
+        let block = Block(vec![numeric_for(Literal::Number(2.0).into(), first_body), numeric_for(Literal::Number(2.0).into(), second_body)]);
+        assert_eq!(loaded.mark_uncached_copies(&block), 0);
+        assert_eq!(second.lock().closure_constant, Some(3));
+
+        let (first_body, _) = bound_copy(2);
+        let (second_body, second) = bound_copy(3);
+        let block = Block(vec![numeric_for(Literal::Number(2.0).into(), first_body), numeric_for(Literal::Number(2.0).into(), second_body)]);
+        assert_eq!(LoadedConstants::default().mark_uncached_copies(&block), 0);
+        assert_eq!(second.lock().closure_constant, Some(3));
+    }
+}

@@ -3,7 +3,8 @@ use std::collections::{BTreeSet, HashMap};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    inline_temps::{collect_usage, is_generated_temp, Usage},
+    functions::Marked,
+    inline_temps::{is_generated_temp, Usage},
     replace_locals::replace_locals_in_statement,
     Block, LValue, LocalRw, RValue, RcLocal, Statement, Traverse,
 };
@@ -25,24 +26,42 @@ use crate::{
 /// gate.
 pub fn copy_cleanup(block: &mut Block) {
     // Every rewrite starts at a `local dst = src` alias.
-    if !block.any_statement_deep(&mut |statement| candidate_copy(statement).is_some()) {
+    if !crate::functions::any(block, |body| body.any_statement(&mut |statement| candidate_copy(statement).is_some())) {
+        return;
+    }
+    let marked = crate::functions::marked(block, holds_removable);
+    if marked.is_empty() {
         return;
     }
     // Whole-program capture set, computed ONCE (the per-block usage recomputed
     // during recursion is blind to a closure that captures a local but lives in a
     // sibling/enclosing scope — the C10 family). Mirrors `inline_temps`.
-    let mut captured: FxHashSet<RcLocal> = collect_usage(block)
-        .into_iter()
-        .filter(|(_, u)| u.captured)
-        .map(|(l, _)| l)
-        .collect();
-    cleanup_in_block(block, &mut captured, true, &FxHashSet::default());
+    let mut captured = FxHashSet::default();
+    crate::functions::captured(block, &mut captured);
+    cleanup_in_block(block, &mut captured, true, &FxHashSet::default(), &marked, marked.body().inner);
+}
+
+/// Whether `cleanup_current_block` may drop a copy of `body`'s: an alias
+/// named like a temp, or a store that may restore what another copy took.
+fn holds_removable(body: &Block) -> bool {
+    let (mut copies, mut stores) = (0, 0);
+    body.any_statement(&mut |statement| {
+        if let Statement::Assign(assign) = statement
+            && let ([LValue::Local(to)], [RValue::Local(_)]) = (assign.left.as_slice(), assign.right.as_slice())
+        {
+            copies += 1;
+            stores += usize::from(!assign.prefix);
+            return assign.prefix && is_generated_temp(to) || stores > 0 && copies > 1;
+        }
+        false
+    })
 }
 
 /// `upvalues`: the stable ids of the upvalues of the function `block` belongs
 /// to; any other local it reads is one of its registers.
-fn cleanup_in_block(block: &mut Block, captured: &mut FxHashSet<RcLocal>, function_root: bool, upvalues: &FxHashSet<u64>) {
-    cleanup_nested_blocks(block, captured, upvalues);
+fn cleanup_in_block(block: &mut Block, captured: &mut FxHashSet<RcLocal>, function_root: bool, upvalues: &FxHashSet<u64>,
+    marked: &Marked, inner: bool) {
+    cleanup_nested_blocks(block, captured, upvalues, marked, inner);
     cleanup_current_block(block, captured, function_root, upvalues);
 }
 
@@ -92,9 +111,9 @@ fn cleanup_current_block(block: &mut Block, captured: &mut FxHashSet<RcLocal>, f
     let mut last_writes = FxHashMap::default();
     let mut declarations = FxHashMap::default();
     for (index, statement) in block.iter().enumerate() {
-        let mut local_usage = FxHashMap::default();
+        let mut local_usage = crate::inline_temps::Usages::default();
         crate::inline_temps::collect_usage_in_statement(statement, &mut local_usage);
-        for (local, counts) in local_usage {
+        for (local, counts) in local_usage.into_iter() {
             let total = usage.entry(local.clone()).or_default();
             total.reads += counts.reads;
             total.writes += counts.writes;
@@ -197,51 +216,62 @@ fn captured_src_mutated_before_indexed_use(
 /// Recurse into nested blocks and closures first (mirrors
 /// `inline_temps::inline_single_use_temps`), so the fixpoint at every level only
 /// has to consider its own statement list.
-fn cleanup_nested_blocks(block: &mut Block, captured: &mut FxHashSet<RcLocal>, upvalues: &FxHashSet<u64>) {
+fn cleanup_nested_blocks(block: &mut Block, captured: &mut FxHashSet<RcLocal>, upvalues: &FxHashSet<u64>,
+    marked: &Marked, inner: bool) {
     for statement in &mut block.0 {
-        cleanup_nested_in_statement(statement, captured, upvalues);
+        cleanup_nested_in_statement(statement, captured, upvalues, marked, inner);
     }
 }
 
-fn cleanup_nested_in_statement(statement: &mut Statement, captured: &mut FxHashSet<RcLocal>, upvalues: &FxHashSet<u64>) {
-    cleanup_closures_in_statement(statement, captured);
+fn cleanup_nested_in_statement(statement: &mut Statement, captured: &mut FxHashSet<RcLocal>, upvalues: &FxHashSet<u64>,
+    marked: &Marked, inner: bool) {
+    if inner {
+        cleanup_closures_in_statement(statement, captured, marked);
+    }
     match statement {
         Statement::If(r#if) => {
-            cleanup_in_block(&mut r#if.then_block.lock(), captured, false, upvalues);
-            cleanup_in_block(&mut r#if.else_block.lock(), captured, false, upvalues);
+            cleanup_in_block(&mut r#if.then_block.lock(), captured, false, upvalues, marked, inner);
+            cleanup_in_block(&mut r#if.else_block.lock(), captured, false, upvalues, marked, inner);
         }
-        Statement::While(r#while) => cleanup_in_block(&mut r#while.block.lock(), captured, false, upvalues),
-        Statement::Repeat(repeat) => cleanup_in_block(&mut repeat.block.lock(), captured, false, upvalues),
+        Statement::While(r#while) => cleanup_in_block(&mut r#while.block.lock(), captured, false, upvalues, marked, inner),
+        Statement::Repeat(repeat) => cleanup_in_block(&mut repeat.block.lock(), captured, false, upvalues, marked, inner),
         Statement::NumericFor(numeric_for) => {
-            cleanup_in_block(&mut numeric_for.block.lock(), captured, false, upvalues)
+            cleanup_in_block(&mut numeric_for.block.lock(), captured, false, upvalues, marked, inner)
         }
         Statement::GenericFor(generic_for) => {
-            cleanup_in_block(&mut generic_for.block.lock(), captured, false, upvalues)
+            cleanup_in_block(&mut generic_for.block.lock(), captured, false, upvalues, marked, inner)
         }
         _ => {}
     }
 }
 
-fn cleanup_closures_in_statement(statement: &mut Statement, captured: &mut FxHashSet<RcLocal>) {
+fn cleanup_closures_in_statement(statement: &mut Statement, captured: &mut FxHashSet<RcLocal>, marked: &Marked) {
     let mut functions = Vec::new();
     statement.post_traverse_rvalues(&mut |rvalue| -> Option<()> {
-        if let RValue::Closure(closure) = rvalue {
-            let upvalues = closure.upvalues.iter().map(|upvalue| {
+        if let RValue::Closure(closure) = rvalue
+            && let Some(mark) = marked.get(&closure.function.0)
+        {
+            // Where Luau puts the code in place of a call again, they are registers.
+            let snapshots = closure.function.lock().keeps_snapshots;
+            let upvalues = closure.upvalues.iter().filter(|_| !snapshots).map(|upvalue| {
                 let (crate::Upvalue::Copy(local) | crate::Upvalue::Ref(local)) = upvalue;
                 local.stable_id()
             }).collect::<FxHashSet<_>>();
-            functions.push((closure.function.clone(), upvalues));
+            functions.push((closure.function.clone(), upvalues, mark));
         }
         None
     });
-    for (function, upvalues) in functions {
-        cleanup_in_block(&mut function.lock().body, captured, true, &upvalues);
+    for (function, upvalues, mark) in functions {
+        cleanup_in_block(&mut function.lock().body, captured, true, &upvalues, marked, mark.inner);
     }
 }
 
 #[cfg(test)]
+use crate::inline_temps::collect_usage;
+
+#[cfg(test)]
 fn cleanup_once(block: &mut Block, captured: &mut FxHashSet<RcLocal>, function_root: bool) -> bool {
-    let usage = collect_usage(block);
+    let usage = collect_usage(block).into_iter().collect::<FxHashMap<_, _>>();
     for index in 0..block.0.len() {
         let Some((dst, src)) = candidate_copy(&block.0[index]) else {
             continue;
@@ -428,3 +458,457 @@ fn src_written_after(block: &Block, decl_index: usize, src: &RcLocal) -> bool {
         .any(|statement| crate::inline_temps::statement_writes_any_local(statement, &set))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::copy_cleanup;
+    use crate::{
+        Assign, Block, Call, Closure, Function, Global, If, Index, LValue, Literal, Local, RValue,
+        RcLocal, Upvalue, While,
+    };
+    use by_address::ByAddress;
+    use parking_lot::Mutex;
+    use triomphe::Arc;
+
+    #[test]
+    fn indexed_alias_cleanup_matches_full_rescans() {
+        // Independently construct the two trees: substitution mutates shared
+        // closure bodies/local metadata, so a shallow clone is not a reference.
+        fn input(seed: u64) -> Block {
+            let mut random = seed + 1;
+            let mut next = || { random ^= random << 13; random ^= random >> 7; random ^= random << 17; random as usize };
+            let sources = [local("source"), local("other")];
+            let mut locals = sources.to_vec();
+            let mut block = Block::default();
+            for index in 0..30 {
+                let dst = local(&format!("v{index}"));
+                let src = locals[next() % locals.len()].clone();
+                block.push(declare(&dst, src.clone().into()));
+                match next() % 6 {
+                    0 => block.push(print(dst.clone().into())),
+                    1 => block.push(assign(src.clone().into(), global("replacement"))),
+                    2 => block.push(print(closure_capturing(&dst))),
+                    3 => block.push(If::new(global("flag"), Block(vec![print(dst.clone().into())]), Block::default()).into()),
+                    4 => block.push(print(src.clone().into())),
+                    _ => {}
+                }
+                locals.push(dst);
+            }
+            block.push(crate::Return::new(locals.into_iter().skip(2).map(RValue::from).collect()).into());
+            block
+        }
+        for seed in 0..200 {
+            for function_root in [false, true] {
+                let mut expected = input(seed);
+                let mut actual = input(seed);
+                let captures = |block: &Block| super::collect_usage(block).into_iter()
+                    .filter_map(|(local, usage)| usage.captured.then_some(local)).collect();
+                let mut expected_captures = captures(&expected);
+                let mut actual_captures = captures(&actual);
+                while super::cleanup_once(&mut expected, &mut expected_captures, function_root) {}
+                super::cleanup_current_block(&mut actual, &mut actual_captures, function_root, &Default::default());
+                assert_eq!(actual.to_string(), expected.to_string(), "seed {seed}, function root {function_root}");
+            }
+        }
+    }
+
+    fn local(name: &str) -> RcLocal {
+        RcLocal::new(Local::new(Some(name.to_string())))
+    }
+
+    fn global(name: &str) -> RValue {
+        RValue::Global(Global(name.as_bytes().to_vec()))
+    }
+
+    fn string(value: &str) -> RValue {
+        RValue::Literal(Literal::String(value.as_bytes().to_vec()))
+    }
+
+    fn local_value(local: &RcLocal) -> RValue {
+        RValue::Local(local.clone())
+    }
+
+    fn declare(local: &RcLocal, value: RValue) -> crate::Statement {
+        let mut assign = Assign::new(vec![LValue::Local(local.clone())], vec![value]);
+        assign.prefix = true;
+        assign.into()
+    }
+
+    fn assign(left: LValue, value: RValue) -> crate::Statement {
+        Assign::new(vec![left], vec![value]).into()
+    }
+
+    fn print(value: RValue) -> crate::Statement {
+        Call::new(global("print"), vec![value]).into()
+    }
+
+    fn closure_capturing(local: &RcLocal) -> RValue {
+        RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(Function::default()))),
+            upvalues: vec![Upvalue::Ref(local.clone())],
+        })
+    }
+
+    #[test]
+    fn removes_copy_and_substitutes_source() {
+        let src = local("v9");
+        let dst = local("v2");
+        let mut block = Block(vec![
+            declare(&dst, local_value(&src)),
+            print(RValue::Index(Index::new(
+                local_value(&dst),
+                string("floors"),
+            ))),
+        ]);
+
+        copy_cleanup(&mut block);
+
+        assert_eq!(block.0.len(), 1);
+        assert_eq!(block.to_string(), "print(v9.floors)");
+    }
+
+    #[test]
+    fn does_not_collapse_self_copy() {
+        // `local v9 = v9` is degenerate (dst == src); gate 1 must leave it alone
+        // (rewriting `v9 -> v9` would also spin the fixpoint).
+        let v = local("v9");
+        let mut block = Block(vec![declare(&v, local_value(&v)), print(local_value(&v))]);
+
+        copy_cleanup(&mut block);
+
+        assert_eq!(block.0.len(), 2);
+        assert_eq!(block.to_string(), "local v9 = v9\nprint(v9)");
+    }
+
+    #[test]
+    fn does_not_collapse_swap_triple() {
+        // local v3 = v1; v1 = v2; v2 = v3 — `v1`/`v2`/`v3` form a swap; `v1` and
+        // the copy source are reassigned in the live window, so gate 6 rejects.
+        let v1 = local("v1");
+        let v2 = local("v2");
+        let v3 = local("v3");
+        let mut block = Block(vec![
+            declare(&v3, local_value(&v1)),
+            assign(LValue::Local(v1.clone()), local_value(&v2)),
+            assign(LValue::Local(v2.clone()), local_value(&v3)),
+        ]);
+
+        copy_cleanup(&mut block);
+
+        assert_eq!(block.to_string(), "local v3 = v1\nv1 = v2\nv2 = v3");
+    }
+
+    #[test]
+    fn does_not_collapse_captured_destination() {
+        let src = local("v9");
+        let dst = local("v2");
+        let handler = local("handler");
+        let mut block = Block(vec![
+            declare(&dst, local_value(&src)),
+            declare(&handler, closure_capturing(&dst)),
+            assign(LValue::Local(src.clone()), string("changed")),
+            print(local_value(&dst)),
+        ]);
+
+        copy_cleanup(&mut block);
+
+        // The decl must survive (dst captured).
+        assert!(matches!(&block.0[0], crate::Statement::Assign(_)));
+        assert_eq!(block.0.len(), 4);
+    }
+
+    #[test]
+    fn collapses_captured_destination_onto_stable_source() {
+        let sound = local("sound");
+        let snapshot = local("v3");
+        let handler = local("handler");
+        let mut block = Block(vec![
+            declare(&snapshot, local_value(&sound)),
+            declare(&handler, closure_capturing(&snapshot)),
+        ]);
+
+        copy_cleanup(&mut block);
+
+        assert_eq!(block.0.len(), 1);
+        let crate::Statement::Assign(assign) = &block.0[0] else {
+            panic!()
+        };
+        let RValue::Closure(closure) = &assign.right[0] else {
+            panic!()
+        };
+        assert!(matches!(closure.upvalues.as_slice(), [Upvalue::Ref(local)] if local == &sound));
+    }
+
+    #[test]
+    fn keeps_nested_captured_snapshot_before_enclosing_source_write() {
+        let source = local("source");
+        let snapshot = local("v3");
+        let handler = local("handler");
+        let branch = If::new(
+            global("condition"),
+            Block(vec![
+                declare(&snapshot, local_value(&source)),
+                declare(&handler, closure_capturing(&snapshot)),
+            ]),
+            Block::default(),
+        );
+        let branch_ref = branch.then_block.clone();
+        let mut block = Block(vec![
+            branch.into(),
+            assign(LValue::Local(source), string("changed")),
+        ]);
+
+        copy_cleanup(&mut block);
+
+        let branch = branch_ref.lock();
+        assert_eq!(branch.0.len(), 2);
+        assert!(matches!(&branch.0[0], crate::Statement::Assign(_)));
+    }
+
+    #[test]
+    fn keeps_captured_snapshot_of_loop_mutated_outer_cell() {
+        let source = local("source");
+        let snapshot = local("v3");
+        let handler = local("handler");
+        let loop_ = While::new(
+            global("condition"),
+            Block(vec![
+                assign(LValue::Local(source.clone()), global("nextValue")),
+                declare(&snapshot, local_value(&source)),
+                declare(&handler, closure_capturing(&snapshot)),
+            ]),
+        );
+        let body_ref = loop_.block.clone();
+        let mut block = Block(vec![loop_.into()]);
+
+        copy_cleanup(&mut block);
+
+        let body = body_ref.lock();
+        assert_eq!(body.0.len(), 3);
+        assert!(matches!(&body.0[1], crate::Statement::Assign(_)));
+    }
+
+    #[test]
+    fn collapses_nested_captured_snapshot_of_same_block_binding() {
+        let sound = local("sound");
+        let snapshot = local("v3");
+        let handler = local("handler");
+        let branch = If::new(
+            global("condition"),
+            Block(vec![
+                declare(&sound, global("newSound")),
+                declare(&snapshot, local_value(&sound)),
+                declare(&handler, closure_capturing(&snapshot)),
+            ]),
+            Block::default(),
+        );
+        let branch_ref = branch.then_block.clone();
+        let mut block = Block(vec![branch.into()]);
+
+        copy_cleanup(&mut block);
+
+        let branch = branch_ref.lock();
+        assert_eq!(branch.0.len(), 2);
+        let crate::Statement::Assign(assign) = &branch.0[1] else {
+            panic!()
+        };
+        let RValue::Closure(closure) = &assign.right[0] else {
+            panic!()
+        };
+        assert!(matches!(closure.upvalues.as_slice(), [Upvalue::Ref(local)] if local == &sound));
+    }
+
+    #[test]
+    fn does_not_collapse_captured_source() {
+        // A captured `src` with a side-effecting statement BETWEEN the snapshot
+        // and the read of `dst`: the call could invoke `handler` and mutate `v9`,
+        // so collapsing `v2 -> v9` would read the post-mutation value (C10). The
+        // decl must survive.
+        let src = local("v9");
+        let dst = local("v2");
+        let handler = local("handler");
+        let mut block = Block(vec![
+            declare(&handler, closure_capturing(&src)),
+            declare(&dst, local_value(&src)),
+            print(global("tick")), // intervening side effect (could call handler)
+            print(local_value(&dst)),
+        ]);
+
+        copy_cleanup(&mut block);
+
+        assert_eq!(block.0.len(), 4);
+        // dst decl (index 1) must survive.
+        assert!(matches!(&block.0[1], crate::Statement::Assign(_)));
+    }
+
+    #[test]
+    fn collapses_captured_source_without_intervening_call() {
+        // A captured `src` but NO side effect between the snapshot and the read:
+        // nothing can call `handler`, so `v9` cannot change and collapsing
+        // `v2 -> v9` is value-identical. The decl is removed (window-aware C10).
+        let src = local("v9");
+        let dst = local("v2");
+        let handler = local("handler");
+        let mut block = Block(vec![
+            declare(&handler, closure_capturing(&src)),
+            declare(&dst, local_value(&src)),
+            crate::Return::new(vec![local_value(&dst)]).into(),
+        ]);
+
+        copy_cleanup(&mut block);
+
+        assert_eq!(block.0.len(), 2);
+        assert_eq!(block.0[1].to_string(), "return v9");
+    }
+
+    #[test]
+    fn does_not_collapse_meaningfully_named_destination() {
+        let src = local("v9");
+        let result = local("result");
+        let mut block = Block(vec![
+            declare(&result, local_value(&src)),
+            print(local_value(&result)),
+        ]);
+
+        copy_cleanup(&mut block);
+
+        assert_eq!(block.0.len(), 2);
+        assert_eq!(block.to_string(), "local result = v9\nprint(result)");
+    }
+
+    #[test]
+    fn does_not_collapse_when_source_reassigned_after_decl() {
+        // local v2 = src; src = "changed"; print(v2) — stale copy: `src` is
+        // reassigned while `v2` is still live, so substituting would read the new
+        // value. Gate 6 rejects.
+        let src = local("src");
+        let dst = local("v2");
+        let mut block = Block(vec![
+            declare(&dst, local_value(&src)),
+            assign(LValue::Local(src.clone()), string("changed")),
+            print(local_value(&dst)),
+        ]);
+
+        copy_cleanup(&mut block);
+
+        assert_eq!(block.0.len(), 3);
+    }
+
+    #[test]
+    fn rejects_source_reassigned_inside_nested_if() {
+        // The src-write gate must recurse into control-flow blocks.
+        let src = local("src");
+        let dst = local("v2");
+        let mut block = Block(vec![
+            declare(&dst, local_value(&src)),
+            If::new(
+                RValue::Literal(Literal::Boolean(true)),
+                Block(vec![assign(LValue::Local(src.clone()), string("changed"))]),
+                Block(vec![]),
+            )
+            .into(),
+            print(local_value(&dst)),
+        ]);
+
+        copy_cleanup(&mut block);
+
+        assert_eq!(block.0.len(), 3);
+    }
+
+    #[test]
+    fn does_not_collapse_captured_source_with_nested_read_after_side_effect() {
+        // `dst` is read ONLY inside a nested `if`, with a side-effecting call
+        // between the snapshot and the `if`. That call could invoke `handler` and
+        // mutate the captured `v9`, so the copy must NOT collapse. Regression for
+        // F2: `LocalRw::values_read` does not recurse into nested blocks, so the
+        // window scan must use `reads_local_deep`.
+        let src = local("v9");
+        let dst = local("v2");
+        let handler = local("handler");
+        let mut block = Block(vec![
+            declare(&handler, closure_capturing(&src)),
+            declare(&dst, local_value(&src)),
+            print(global("tick")), // intervening side effect (could call handler)
+            If::new(
+                RValue::Literal(Literal::Boolean(true)),
+                Block(vec![print(local_value(&dst))]), // only read of dst, NESTED
+                Block(vec![]),
+            )
+            .into(),
+        ]);
+
+        copy_cleanup(&mut block);
+
+        // dst decl (index 1) must survive.
+        assert!(matches!(&block.0[1], crate::Statement::Assign(_)));
+    }
+
+    #[test]
+    fn collapses_copy_inside_nested_if() {
+        // The pass recurses into nested blocks and collapses copies there.
+        let src = local("v9");
+        let dst = local("v2");
+        let mut block = Block(vec![If::new(
+            RValue::Literal(Literal::Boolean(true)),
+            Block(vec![
+                declare(&dst, local_value(&src)),
+                print(RValue::Index(Index::new(
+                    local_value(&dst),
+                    string("floors"),
+                ))),
+            ]),
+            Block(vec![]),
+        )
+        .into()]);
+
+        copy_cleanup(&mut block);
+
+        assert_eq!(block.to_string(), "do\n\tprint(v9.floors)\nend");
+    }
+
+    #[test]
+    fn collapses_copy_inside_closure_body() {
+        // The pass recurses into closures.
+        let src = local("v9");
+        let dst = local("v2");
+        let function = Arc::new(Mutex::new(Function::default()));
+        function.lock().body = Block(vec![
+            declare(&dst, local_value(&src)),
+            crate::Return::new(vec![RValue::Index(Index::new(
+                local_value(&dst),
+                string("floors"),
+            ))]).into(),
+        ]);
+        let closure = RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(function.clone()),
+            upvalues: vec![Upvalue::Ref(src.clone())],
+        });
+        let holder = local("fn");
+        let mut block = Block(vec![declare(&holder, closure)]);
+
+        copy_cleanup(&mut block);
+
+        assert_eq!(function.lock().body.to_string(), "return v9.floors");
+    }
+
+    #[test]
+    fn collapses_chain_of_copies() {
+        // local v2 = v9; local v3 = v2; print(v3.floors) -> print(v9.floors)
+        let src = local("v9");
+        let mid = local("v2");
+        let dst = local("v3");
+        let mut block = Block(vec![
+            declare(&mid, local_value(&src)),
+            declare(&dst, local_value(&mid)),
+            print(RValue::Index(Index::new(
+                local_value(&dst),
+                string("floors"),
+            ))),
+        ]);
+
+        copy_cleanup(&mut block);
+
+        assert_eq!(block.to_string(), "print(v9.floors)");
+    }
+}

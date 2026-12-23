@@ -151,3 +151,18 @@ Sections use the public categories Added, Fixed and Removed.
 - Options changes are saved immediately, the version title reads the running executable version, and failed window or setting actions show an error instead of failing silently.
 - The executor installs metatable natives before callback tracking, so the environment prelude completes and scripts can execute.
 
+
+## v0.5.4
+
+### Added
+- Synapse Decompiler v3 engine with faster, higher-fidelity Luau output.
+- Offline Monaco script editor with Luau syntax highlighting and the full Synapse completion list.
+- Per-surface transparency sliders for the window, title bars, panels, buttons, lists, tabs, inputs and editor.
+
+### Fixed
+- Executor environment initialization no longer faults while installing callback guards, so scripts run and the active session is detected.
+- Tab close buttons stay a clean X instead of turning into a square when a tab is selected or hovered.
+- Script Hub list entries stay inside their box instead of overlapping the pager and action buttons.
+
+### Removed
+- Ace editor as the default script editor.

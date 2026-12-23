@@ -9,6 +9,14 @@ use triomphe::Arc;
 
 use crate::{Block, Call, Function, LValue, Literal, RValue, RcLocal, Select, Statement, Traverse, Upvalue};
 
+mod roles;
+mod path;
+mod choices;
+mod callbacks;
+
+// One of the 24 slots belongs to the prior spelling stored in Node::before.
+const ADDITIONAL_CANDIDATES: usize = 24 - 1;
+
 #[derive(Clone, Copy)]
 pub struct Options {
     pub dont_reuse_var: bool,
@@ -72,6 +80,7 @@ pub struct Report {
 }
 
 struct Node {
+    signals: roles::Signals,
     local: RcLocal,
     name_tier: crate::NameTier,
     before: String,
@@ -115,11 +124,18 @@ enum ReturnRole {
 
 struct FunctionRoles {
     parameters: Vec<u64>,
+    key_value_slots: Option<[u8; 2]>,
     // Only a straight-line body with a fixed tuple of scalar local/field
     // reads. Field names describe result roles, not effect-free value aliases.
     // Never a guessed open pack, implicit nil, branch or nested-function return.
     returns: Option<Vec<ReturnRole>>,
     variadic: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CallTarget {
+    id: u64,
+    rebuilt: bool,
 }
 
 struct ResultUse {
@@ -130,7 +146,7 @@ struct ResultUse {
 
 struct Graph {
     options: Options,
-    nodes: BTreeMap<u64, Node>,
+    nodes: crate::FxIndexMap<u64, Node>,
     order: Vec<u64>,
     scopes: Vec<Option<usize>>,
     /// One preorder clock over statements, references and scope exits. Two
@@ -149,19 +165,24 @@ struct Graph {
     functions: BTreeMap<u64, FunctionRoles>,
     results: Vec<ResultUse>,
     reads: Vec<(u64, String)>,
+    derived: Vec<(u64, String, &'static str)>,
     joins: Vec<(u64, u64, u64)>,
-    calls: Vec<(Option<u64>, Vec<Option<u64>>)>,
+    calls: Vec<(Option<CallTarget>, Vec<Option<u64>>)>,
     /// `local value = use(state)`: (value, state).
     state_reads: Vec<(u64, u64)>,
     /// Locals declared as a table constructor.
     tables: BTreeSet<u64>,
     /// The locals `merge(table, props)` calls start from.
     merge_bases: Vec<u64>,
+    walks: Vec<path::Walk>,
+    choices: Vec<choices::Evidence>,
+    callbacks: callbacks::Callbacks,
+    predicate: callbacks::Predicate,
+    comparisons: Vec<[u64; 2]>,
     /// `local a, b = helper(...)` calls the de-inliner rebuilt: (helper,
     /// result locals, the constant arguments by position).
     rebuilt_results: Vec<(u64, Vec<Option<u64>>, Vec<Option<RValue>>)>,
-    /// The function each local is declared as, read only for the helpers of
-    /// `rebuilt_results`.
+    /// Function bodies used to name the result locals of rebuilt calls.
     closures: BTreeMap<u64, Arc<Mutex<Function>>>,
     report: Report,
 }
@@ -172,7 +193,7 @@ fn report_witness(emit: bool, build: impl FnOnce() -> String) -> String {
     if emit { build() } else { String::new() }
 }
 
-fn generated(name: &str) -> bool {
+pub(crate) fn generated(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some('p' | 'v')) && chars.all(|c| c.is_ascii_digit())
 }
@@ -352,46 +373,45 @@ fn module_leaf(value: &RValue) -> Option<String> {
 // Assertion messages must name exactly one identifier, and the guard must
 // refer to exactly one local through supported expressions. No free-text guess.
 fn assertion_name(message: &str) -> Option<&str> {
-    let parts: Vec<_> = message.split('`').take(4).collect();
-    (parts.len() == 3 && useful(parts[1])).then(|| parts[1])
+    let mut parts = message.split('`');
+    parts.next()?;
+    let name = parts.next()?;
+    parts.next()?;
+    (parts.next().is_none() && useful(name)).then_some(name)
 }
 
 fn guard_local(value: &RValue, depth: usize) -> Option<u64> {
-    fn collect(value: &RValue, depth: usize, ids: &mut BTreeSet<u64>) -> bool {
+    fn collect(value: &RValue, depth: usize, id: &mut Option<u64>) -> bool {
         if depth == 0 {
             return false;
         }
         match value {
-            RValue::Local(local) => {
-                ids.insert(local.stable_id());
-                true
-            }
+            RValue::Local(local) => *id.get_or_insert(local.stable_id()) == local.stable_id(),
             RValue::Literal(_) => true,
-            RValue::Unary(_) | RValue::Binary(_) => value
-                .rvalues()
-                .into_iter()
-                .all(|v| collect(v, depth - 1, ids)),
+            RValue::Unary(_) | RValue::Binary(_) => value.visit_rvalues(&mut |v| collect(v, depth - 1, id)),
             RValue::Call(c) | RValue::Select(Select::Call(c))
                 if matches!(&*c.value, RValue::Global(g) if g.0 == b"typeof" || g.0 == b"type")
                     && c.arguments.len() == 1 =>
             {
-                collect(&c.arguments[0], depth - 1, ids)
+                collect(&c.arguments[0], depth - 1, id)
             }
             _ => false,
         }
     }
-    let mut ids = BTreeSet::new();
-    (collect(value, depth.min(64), &mut ids) && ids.len() == 1).then(|| *ids.first().unwrap())
+    let mut id = None;
+    if collect(value, depth.min(64), &mut id) { id } else { None }
 }
 
 impl Graph {
     fn new(options: Options) -> Self {
         Self {
-            options, nodes: BTreeMap::new(), order: Vec::new(), scopes: vec![None],
+            options, nodes: Default::default(), order: Vec::new(), scopes: vec![None],
             clock: 0, scope_declarations: vec![Vec::new()], global_references: FxHashMap::default(),
             globals: BTreeSet::new(), copies: Vec::new(), functions: BTreeMap::new(),
-            results: Vec::new(), reads: Vec::new(), joins: Vec::new(), calls: Vec::new(),
-            state_reads: Vec::new(), tables: BTreeSet::new(), merge_bases: Vec::new(),
+            results: Vec::new(), reads: Vec::new(), derived: Vec::new(), joins: Vec::new(), calls: Vec::new(),
+            state_reads: Vec::new(), tables: BTreeSet::new(), merge_bases: Vec::new(), walks: Vec::new(), choices: Vec::new(),
+            callbacks: Default::default(),
+            predicate: Default::default(), comparisons: Vec::new(),
             rebuilt_results: Vec::new(), closures: BTreeMap::new(),
             report: Report::default(),
         }
@@ -413,7 +433,8 @@ impl Graph {
 
     fn node(&mut self, local: &RcLocal) -> Option<&mut Node> {
         let id = local.stable_id();
-        if !self.nodes.contains_key(&id) {
+        let known = self.nodes.get_index_of(&id);
+        if known.is_none() {
             if self.nodes.len() >= self.options.binding_budget {
                 self.report.budget_exhausted = true;
                 return None;
@@ -433,13 +454,10 @@ impl Graph {
                 .namer_stem()
                 .filter(|_| data.4.private_stem && !source_protected)
                 .map(|(stem, _)| format!("_{stem}"));
-            let mut candidates = vec![Candidate {
-                name: before.clone(),
-                priority: 20,
-                reason: "prior_deterministic_namer",
-                witness: report_witness(self.options.emit_report, || "selected legacy name; legacy alternatives are not collected here".into()),
-                from_binding: None,
-            }];
+            // The prior name is already stored in `before`. Its priority
+            // (20) is below every rename and propagation threshold. Keep
+            // its budget slot, and materialize it only in the final report.
+            let mut candidates = Vec::with_capacity(data.2.len() + usize::from(self.options.emit_report));
             for source in &data.2 {
                 candidates.push(Candidate {
                     name: source.name.clone(),
@@ -465,6 +483,7 @@ impl Graph {
             self.nodes.insert(
                 id,
                 Node {
+                    signals: roles::Signals::default(),
                     local: local.clone(),
                     name_tier,
                     before,
@@ -491,18 +510,19 @@ impl Graph {
             );
             self.order.push(id);
         }
-        self.nodes.get_mut(&id)
+        let index = known.unwrap_or(self.nodes.len() - 1);
+        Some(&mut self.nodes[index])
     }
 
-    fn declare(&mut self, local: &RcLocal, scope: usize, kind: &'static str) {
-        if let Some(node) = self.node(local) {
-            if node.scope.is_some() {
-                node.ambiguous_owner = true;
-            }
-            node.scope = Some(scope);
-            node.kind = kind;
-            self.scope_declarations[scope].push(local.stable_id());
+    fn declare(&mut self, local: &RcLocal, scope: usize, kind: &'static str) -> Option<&mut Node> {
+        self.scope_declarations[scope].push(local.stable_id());
+        let node = self.node(local)?;
+        if node.scope.is_some() {
+            node.ambiguous_owner = true;
         }
+        node.scope = Some(scope);
+        node.kind = kind;
+        Some(node)
     }
 
     fn tick(&mut self) -> u32 {
@@ -569,6 +589,11 @@ impl Graph {
         let Some(node) = self.nodes.get_mut(&id) else {
             return false;
         };
+        // `MEDAL_TRACE_NAMES=1`: the final names proposed here, with their
+        // priority and reason.
+        if crate::env_flag!("MEDAL_TRACE_NAMES") {
+            eprintln!("NAME {} priority={} binding={id} reason={}", candidate.name, candidate.priority, candidate.reason);
+        }
         if let Some(existing) = node.candidates.iter_mut().find(|c| {
             c.name == candidate.name
                 && c.reason == candidate.reason
@@ -578,7 +603,7 @@ impl Graph {
                 *existing = candidate;
                 return true;
             }
-        } else if node.candidates.len() < 24 {
+        } else if node.candidates.len() < ADDITIONAL_CANDIDATES {
             node.candidates.push(candidate);
             return true;
         } else {
@@ -588,19 +613,29 @@ impl Graph {
     }
 
     fn role(&mut self, key: &RValue, value: &RValue) {
-        let (Some(key), RValue::Local(local)) = (string(key), value) else {
-            return;
+        let Some(key) = string(key) else { return };
+        let (local, reason) = match value {
+            RValue::Local(local) => (local, "record_field_value"),
+            other if let Some(local) = roles::defaulted(other)
+                && self.nodes.get(&local.stable_id()).is_some_and(|node|node.kind=="parameter")
+                => (local, "defaulted_record_parameter"),
+            _ => return,
         };
+        if key == "__index" {
+            return;
+        }
         let Some(name) = field_role(key) else {
             return;
         };
-        self.node(local);
+        if let Some(node) = self.node(local) && name == "instance" {
+            node.signals.as_instance();
+        }
         self.candidate(
             local.stable_id(),
             Candidate {
                 name,
                 priority: 85,
-                reason: "record_field_value",
+                reason,
                 witness: report_witness(self.options.emit_report, || key.into()),
                 from_binding: None,
             },
@@ -616,6 +651,16 @@ impl Graph {
     }
 
     fn call(&mut self, call: &Call) {
+        self.callbacks.observe(call);
+        if let [RValue::Local(object), _] = call.arguments.as_slice()
+            && matches!(&*call.value, RValue::Global(g) if g.0 == b"setmetatable")
+            && let Some(node) = self.nodes.get_mut(&object.stable_id()) {
+            node.signals.given_metatable();
+        }
+        if let Some(id) = roles::require_root(call)
+            && let Some(node) = self.nodes.get_mut(&id) {
+            node.signals.import();
+        }
         if call.arguments.len() >= 2
             && let RValue::Local(base) = &call.arguments[0]
             && is_merge(&call.value)
@@ -623,7 +668,7 @@ impl Graph {
             self.merge_bases.push(base.stable_id());
         }
         self.calls.push((
-            local_id(&call.value),
+            local_id(&call.value).map(|id| CallTarget { id, rebuilt: call.rebuilt.is_some() }),
             call.arguments.iter().map(local_id).collect(),
         ));
         if matches!(&*call.value, RValue::Global(g) if g.0 == b"assert")
@@ -688,21 +733,45 @@ impl Graph {
                 }
                 let body = self.tick();
                 self.make_visible(&function.parameters, body);
+                let outer = std::mem::replace(&mut self.predicate, callbacks::Predicate::of(&function));
                 self.block(&function.body, child, depth + 1);
+                if let Some(pair) = std::mem::replace(&mut self.predicate, outer).observed() {
+                    self.comparisons.push(pair);
+                }
                 self.exit_scope(child);
                 return;
             }
             RValue::Table(table) => {
+                if let Some(seed) = roles::state_seed(table)
+                    && let Some(node) = self.nodes.get_mut(&seed.stable_id())
+                    && node.kind=="parameter" {
+                    node.signals.initial_state();
+                }
                 for (key, value) in &table.0 {
                     if let Some(key) = key {
                         self.key(key);
+                        if string(key) == Some("__index") && let RValue::Local(methods) = value
+                            && let Some(node) = self.node(methods) {
+                            node.signals.index_table();
+                        }
                         self.role(key, value);
                     }
                 }
             }
-            RValue::Index(index) => self.key(&index.right),
+            RValue::Index(index) => {
+                self.key(&index.right);
+                if let (RValue::Local(local), Some(field)) = (&*index.left, string(&index.right))
+                    && let Some(node) = self.nodes.get_mut(&local.stable_id()) {
+                    node.signals.field(field);
+                }
+            }
             RValue::Call(call) | RValue::Select(Select::Call(call)) => self.call(call),
-            RValue::MethodCall(_) | RValue::Select(Select::MethodCall(_)) => {
+            RValue::MethodCall(call) | RValue::Select(Select::MethodCall(call)) => {
+                if let [RValue::Local(arg)] = call.arguments.as_slice()
+                    && call.method.starts_with("Get") && call.method.contains("By") && call.method.ends_with("Id")
+                    && let Some(node) = self.nodes.get_mut(&arg.stable_id()) {
+                    node.signals.by_id();
+                }
                 self.report.unresolved_calls += 1
             }
             _ => {}
@@ -754,12 +823,14 @@ impl Graph {
             }
             match statement {
                 Statement::Assign(assign) => {
+                    if let Some(choice) = choices::Evidence::observe(assign, &block[index+1..]) {
+                        self.choices.push(choice);
+                    }
                     for left in &assign.left {
                         match left {
                             LValue::Local(local) => {
                                 let node = if assign.prefix {
-                                    self.declare(local, scope, "local");
-                                    self.node(local)
+                                    self.declare(local, scope, "local")
                                 } else {
                                     self.reference(local)
                                 };
@@ -777,6 +848,10 @@ impl Graph {
                     }
                     if assign.right.len() == 1 {
                         if let Some(call) = as_call(&assign.right[0]) {
+                            if assign.prefix && !assign.parallel && !assign.compound
+                                && let [LValue::Local(local)] = &assign.left[..] {
+                                self.callbacks.import(local.stable_id(), call);
+                            }
                             // In assignment position the lifter also uses
                             // Select::Call for a fixed multi-result CALL. The
                             // formatter emits it bare; the LHS fixes its arity.
@@ -791,10 +866,39 @@ impl Graph {
                     }
                     for (left, right) in assign.left.iter().zip(&assign.right) {
                         match left {
-                            LValue::Index(index) => self.role(&index.right, right),
+                            LValue::Index(index) => {
+                                self.role(&index.right, right);
+                                // An existing public object with a separate backing
+                                // table has a stronger identity than a generic class.
+                                if string(&index.right) == Some("__index")
+                                    && let RValue::Local(internal) = right
+                                    && let Some(get) = as_call(&index.left)
+                                    && matches!(&*get.value, RValue::Global(g) if g.0 == b"getmetatable")
+                                    && let [RValue::Local(public)] = &get.arguments[..]
+                                    && public != internal
+                                    && self.tables.contains(&internal.stable_id())
+                                    && let Some(visible) = self.nodes.get(&public.stable_id())
+                                    && let name = base_name(visible)
+                                    && name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+                                    && useful(name)
+                                {
+                                    self.candidate(internal.stable_id(), Candidate {
+                                        name: format!("{name}Internal"), priority: 90,
+                                        reason: "public_index_storage",
+                                        witness: report_witness(self.options.emit_report, || format!("__index of b{}", public.stable_id())),
+                                        from_binding: Some(public.stable_id()),
+                                    });
+                                }
+                            }
                             LValue::Local(local) => {
                                 if let RValue::Local(source) = right {
                                     self.copies.push((local.stable_id(), source.stable_id()));
+                                }
+                                if assign.prefix && assign.left.len() == 1 && assign.right.len() == 1
+                                    && let Some((name,reason)) = roles::derived(right, |id| self.nodes.get(&id)
+                                        .is_some_and(|node| node.module_leaf.as_deref() == Some("Symbol")))
+                                {
+                                    self.derived.push((local.stable_id(),name,reason));
                                 }
                                 if assign.prefix && !assign.parallel && assign.left.len() == 1 && assign.right.len() == 1
                                     && let Some(name) = arithmetic_snapshot_role(right)
@@ -834,6 +938,7 @@ impl Graph {
                                 }
                                 if let Some(node) = self.nodes.get_mut(&local.stable_id()) {
                                     node.module_leaf = module_leaf(right);
+                                    if assign.prefix { node.signals.initializer(right); }
                                 }
                                 if let RValue::Index(index) = right {
                                     if let Some(role) = string(&index.right).and_then(field_role) {
@@ -857,6 +962,7 @@ impl Graph {
                                     });
                                     self.functions.insert(local.stable_id(), FunctionRoles {
                                         parameters: function.parameters.iter().map(RcLocal::stable_id).collect(),
+                                        key_value_slots: roles::key_value_slots(&function),
                                         returns, variadic: function.is_variadic,
                                     });
                                 }
@@ -866,6 +972,7 @@ impl Graph {
                     }
                 }
                 Statement::Call(call) => self.call(call),
+                Statement::Return(result) => self.predicate.result(&result.values),
                 Statement::MethodCall(_) => self.report.unresolved_calls += 1,
                 Statement::SetList(list) => {
                     if let Some(node) = self.reference(&list.object_local) {
@@ -908,7 +1015,11 @@ impl Graph {
                     self.declare(&loop_.counter, child, "iteration");
                     let body = self.tick();
                     self.make_visible([&loop_.counter], body);
-                    self.block(&loop_.block.lock(), child, depth + 1);
+                    let statements = loop_.block.lock();
+                    if let Some(walk) = path::Walk::observe(&block[..index], &statements, std::slice::from_ref(&loop_.counter), &[]) {
+                        self.walks.push(walk);
+                    }
+                    self.block(&statements, child, depth + 1);
                     self.exit_scope(child);
                 }
                 Statement::GenericFor(loop_) => {
@@ -918,7 +1029,11 @@ impl Graph {
                     }
                     let body = self.tick();
                     self.make_visible(&loop_.res_locals, body);
-                    self.block(&loop_.block.lock(), child, depth + 1);
+                    let statements = loop_.block.lock();
+                    if let Some(walk) = path::Walk::observe(&block[..index], &statements, &loop_.res_locals, &loop_.right) {
+                        self.walks.push(walk);
+                    }
+                    self.block(&statements, child, depth + 1);
                     self.exit_scope(child);
                 }
                 _ => {}
@@ -952,13 +1067,16 @@ impl Graph {
         })
     }
 
-    fn resolvable_function(&self, id: u64) -> bool {
-        // A Ref capture alone does not rebind a function. Resolve only a
-        // lexically owned closure declaration with exactly one write in the
-        // entire graph, including nested closures. Value-role copy edges still
-        // use the stricter immutable() gate and never unify capture cells.
-        self.functions.contains_key(&id) && self.nodes.get(&id).is_some_and(|node|
+    /// A Ref capture alone does not rebind an imported or local function.
+    /// Count writes in nested closures too. Value-role copies still require
+    /// immutable() and never unify capture cells.
+    fn single_definition(&self, id: u64) -> bool {
+        self.nodes.get(&id).is_some_and(|node|
             node.kind == "local" && node.writes == 1 && node.scope.is_some() && !node.ambiguous_owner)
+    }
+
+    fn resolvable_function(&self, id: u64) -> bool {
+        self.functions.contains_key(&id) && self.single_definition(id)
     }
 
     /// The one name the best useful candidates of `id` agree on, if they rank
@@ -966,8 +1084,9 @@ impl Graph {
     fn best(&self, id: u64) -> Option<(String, u8)> {
         let candidates = &self.nodes[&id].candidates;
         let priority = candidates.iter().filter(|c| useful(&c.name)).map(|c| c.priority).max()?;
-        let names: BTreeSet<_> = candidates.iter().filter(|c| c.priority == priority).map(|c| &c.name).collect();
-        (priority >= 40 && names.len() == 1).then(|| ((*names.first().unwrap()).clone(), priority))
+        let mut names = candidates.iter().filter(|c| c.priority == priority).map(|c| &c.name);
+        let name = names.next()?;
+        (priority >= 40 && names.all(|other| other == name)).then(|| (name.clone(), priority))
     }
 
     fn propagate<const INCREMENTAL: bool>(&mut self) {
@@ -980,8 +1099,9 @@ impl Graph {
                 self.report.refused_edges += 1;
             }
         }
+        let mut record_roles = Vec::new();
         for (callee, arguments) in &self.calls {
-            let Some(id) = callee.filter(|id| self.resolvable_function(*id)) else {
+            let Some(CallTarget { id, rebuilt }) = callee.filter(|target| self.resolvable_function(target.id)) else {
                 self.report.unresolved_calls += 1;
                 continue;
             };
@@ -996,6 +1116,22 @@ impl Graph {
                 self.report.refused_edges += 1;
                 continue;
             }
+            // A restored constructor call moves the table uses out of
+            // its caller. Keep those roles on the caller's parameters,
+            // without treating the two bindings as aliases.
+            if rebuilt
+                && let Some([key, value]) = function.key_value_slots.map(|slots| slots.map(usize::from))
+                && let (Some(k), Some(v)) = (arguments[key], arguments[value])
+                && k != v
+            {
+                for (slot, actual, name) in [(key, k, "key"), (value, v, "value")] {
+                    if self.immutable(parameters[slot]) && self.immutable(actual)
+                        && self.nodes[&actual].kind == "parameter"
+                    {
+                        record_roles.push((actual, name, parameters[slot], id));
+                    }
+                }
+            }
             for (parameter, argument) in parameters.iter().zip(arguments) {
                 if let Some(argument) = argument
                     && self.immutable(*parameter)
@@ -1006,6 +1142,13 @@ impl Graph {
                     self.report.refused_edges += 1;
                 }
             }
+        }
+        for (id, name, parameter, helper) in record_roles {
+            self.candidate(id, Candidate {
+                name: name.into(), priority: 81, reason: "rebuilt_record_input",
+                witness: report_witness(self.options.emit_report, || format!("return field {name} in helper b{helper}")),
+                from_binding: Some(parameter),
+            });
         }
         let mut result_fields = Vec::new();
         for result in &self.results {
@@ -1281,11 +1424,39 @@ impl Graph {
         }
     }
 
-    fn solve(mut self) -> Report {
+    /// The names other scripts give locals used like those no rule names.
+    fn propose_learned_names(&self, block: &Block, proposals: &mut BTreeMap<u64, String>) {
+        let wanted = self.nodes.iter().filter_map(|(&id, node)| {
+            // A neutral name chosen for conflicting structural evidence
+            // must not be replaced by a single learned use-site hint.
+            if node.candidates.iter().any(|c| matches!(c.reason, "conflicting_field_roles" | "hierarchy_walk")) {
+                return None;
+            }
+            let current = proposals.get(&id).map_or_else(|| base_name(node), String::as_str);
+            let what = match node.kind {
+                "parameter" => 'p',
+                "iteration" => 'i',
+                _ => 'l',
+            };
+            let what = if generated(current) { what }
+                else if crate::learned_names::WEAK.contains(&current) { what.to_ascii_uppercase() }
+                else { return None };
+            // A temporary nothing reads stays one.
+            let nameable = !node.source_protected && !node.ambiguous_owner && node.scope.is_some()
+                && (node.reads != 0 || node.kind != "local");
+            nameable.then_some((id, what))
+        }).collect();
+        for (id, name) in crate::learned_names::names(block, wanted) {
+            if name != base_name(&self.nodes[&id]) { proposals.insert(id, name.to_owned()); }
+        }
+    }
+
+    fn solve(mut self, block: &Block) -> Report {
         self.report.binding_count = self.nodes.len();
         self.report.scope_count = self.scopes.len();
         if !self.report.budget_exhausted {
-            for id in self.order.clone() {
+            for position in 0..self.order.len() {
+                let id = self.order[position];
                 let node = &self.nodes[&id];
                 if node.key_use
                     && node.writes == 1
@@ -1336,6 +1507,32 @@ impl Graph {
                 }
             }
             self.name_rebuilt_results();
+            self.apply_walks();
+            self.apply_choices();
+            self.apply_callbacks();
+            for pair in std::mem::take(&mut self.comparisons) {
+                self.apply_predicate(pair);
+            }
+            for (id,name,reason) in std::mem::take(&mut self.derived) {
+                if !self.immutable(id) { continue; }
+                self.candidate(id, Candidate {
+                    name, priority: 92, reason,
+                    witness: report_witness(self.options.emit_report, || format!("binding b{id}: {reason}")),
+                    from_binding: None,
+                });
+            }
+            for position in 0..self.order.len() {
+                let id = self.order[position];
+                let node = &self.nodes[&id];
+                if !self.immutable(id) || node.source_protected { continue; }
+                if let Some((name, reason)) = node.signals.role(self.tables.contains(&id)) {
+                    self.candidate(id, Candidate {
+                        name: name.into(), priority: 92, reason,
+                        witness: report_witness(self.options.emit_report, || format!("binding b{id}: {reason}")),
+                        from_binding: None,
+                    });
+                }
+            }
         }
         let mut statuses = BTreeMap::new();
         let mut proposals = BTreeMap::new();
@@ -1370,7 +1567,22 @@ impl Graph {
                 "unknown_owner"
             } else if node.overflow {
                 "candidate_budget_exhausted"
-            } else if !(generated(&node.before) || generic_parameter || module_key || weak(node)) {
+            } else if !(generated(&node.before) || generic_parameter || module_key || weak(node)
+                || base_name(node) == "fn" && self.immutable(id)
+                    && node.candidates.iter().any(|c| c.reason == "record_field_value")
+                    && self.closures.get(&id).is_some_and(|handle| handle.lock().name.is_none())
+                || matches!(base_name(node), "parent" | "frozen" | "text")
+                    && node.candidates.iter().any(|c| c.priority == 92)
+                || matches!(base_name(node), "input" | "tweenInfo" | "raycastResult")
+                    && node.candidates.iter().any(|c| c.reason == "conflicting_field_roles")
+                || matches!(base_name(node), "child" | "path" | "instance" | "timeout")
+                    && node.candidates.iter().any(|c| c.reason == "hierarchy_walk")
+                || matches!(base_name(node), "count" | "selected")
+                    && node.candidates.iter().any(|c| c.reason == "bounded_length")
+                || base_name(node) == "vector"
+                    && node.candidates.iter().any(|c| c.reason == "basis_up_axis")
+                || base_name(node) == "named" && node.candidates.iter().any(|c| c.reason == "symbol_label")
+                || base_name(node) == "class" && node.candidates.iter().any(|c| c.reason == "metatable_instance_field")) {
                 "kept_existing_role"
             } else {
                 let floor = rename_floor(node);
@@ -1380,23 +1592,20 @@ impl Graph {
                     .filter(|c| c.priority >= floor && (c.reason != "retained_arithmetic_snapshot" || node.writes == 1))
                     .map(|c| c.priority)
                     .max();
-                let names: BTreeSet<_> = node
+                let mut names = node
                     .candidates
                     .iter()
                     .filter(|c| Some(c.priority) == best && (c.reason != "retained_arithmetic_snapshot" || node.writes == 1))
-                    .map(|c| &c.name)
-                    .collect();
-                if best.is_none() {
-                    "no_stronger_evidence"
-                } else if names.len() > 1 {
-                    self.report.conflicts += 1;
-                    "conflicting_evidence"
-                } else {
-                    let name = (*names.first().unwrap()).clone();
-                    if name == node.before {
-                        "kept_matching_role"
-                    } else {
-                        proposals.insert(id, name);
+                    .map(|c| &c.name);
+                match names.next() {
+                    None => "no_stronger_evidence",
+                    Some(name) if names.any(|other| other != name) => {
+                        self.report.conflicts += 1;
+                        "conflicting_evidence"
+                    }
+                    Some(name) if name == &node.before => "kept_matching_role",
+                    Some(name) => {
+                        proposals.insert(id, name.clone());
                         "proposed"
                     }
                 }
@@ -1404,11 +1613,19 @@ impl Graph {
             if self.options.emit_report { statuses.insert(id, status); }
         }
         if !self.report.budget_exhausted {
+            self.propose_learned_names(block, &mut proposals);
             self.respell(&proposals, &mut statuses);
         }
         if self.options.emit_report {
             for id in self.order {
-                let node = self.nodes.remove(&id).unwrap();
+                let mut node = self.nodes.swap_remove(&id).unwrap();
+                node.candidates.insert(0, Candidate {
+                    name: node.before.clone(),
+                    priority: 20,
+                    reason: "prior_deterministic_namer",
+                    witness: "selected legacy name; legacy alternatives are not collected here".into(),
+                    from_binding: None,
+                });
                 let after = node.local.0.lock().0.clone().unwrap_or_default();
                 self.report.bindings.push(BindingReport {
                     id,
@@ -1594,7 +1811,7 @@ impl<'a> NameIndex<'a> {
     /// Index the bindings and globals whose names are `relevant`: the only
     /// names queries ask about.
     fn new(
-        nodes: &'a BTreeMap<u64, Node>, globals: &'a BTreeSet<String>, references: &'a FxHashMap<String, Vec<u32>>,
+        nodes: &'a crate::FxIndexMap<u64, Node>, globals: &'a BTreeSet<String>, references: &'a FxHashMap<String, Vec<u32>>,
         file_unique: bool, relevant: impl Fn(&str) -> bool,
     ) -> Self {
         let mut index = Self { file_unique, names: FxHashMap::default() };
@@ -1775,6 +1992,1537 @@ pub fn refine_final_names(block: &Block, options: Options) -> Report {
     let mut graph = Graph::new(options);
     graph.block(block, 0, 0);
     graph.exit_scope(0);
-    graph.solve()
+    graph.solve(block)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Assign, Binary, BinaryOperation, BindingOrigin, Closure, Function, Global, If, Index,
+        Local, Return, SourceBinding, Table,
+    };
+    use by_address::ByAddress;
+    use parking_lot::Mutex;
+    use triomphe::Arc;
+
+    #[test]
+    fn dirty_role_rounds_match_full_sweeps_including_caps_and_witnesses() {
+        for seed in 1..100u64 {
+            let locals: Vec<_> = (0..32).map(|i| local(&format!("v{i}"))).collect();
+            let build = || {
+                let mut graph = Graph::new(Options { emit_report: true, ..Default::default() });
+                let mut random = seed;
+                let mut next = || { random ^= random << 13; random ^= random >> 7; random ^= random << 17; random as usize };
+                for (index, local) in locals.iter().enumerate() {
+                    let node = graph.node(local).unwrap();
+                    node.kind = "local";
+                    node.scope = Some(0);
+                    node.writes = if index < 24 { 1 } else { 3 };
+                    for _ in 0..(next() % 30) {
+                        let role = next() % 12;
+                        graph.candidate(local.stable_id(), Candidate {
+                            name: format!("role{role}"), priority: (next() % 100) as u8,
+                            reason: if next() % 2 == 0 { "record_field_value" } else { "assertion_parameter" },
+                            witness: format!("seed {seed}, local {index}, role {role}"),
+                            from_binding: None,
+                        });
+                    }
+                }
+                for _ in 0..96 {
+                    graph.copies.push((locals[next() % 24].stable_id(), locals[next() % 24].stable_id()));
+                }
+                for index in 24..32 {
+                    graph.joins.push((locals[index].stable_id(), locals[next() % 24].stable_id(), locals[next() % 24].stable_id()));
+                }
+                for index in 0..8 {
+                    let callee = locals[index].stable_id();
+                    graph.functions.insert(callee, FunctionRoles {
+                        parameters: vec![locals[next() % 24].stable_id()],
+                        key_value_slots: None,
+                        returns: Some(vec![ReturnRole::Binding(locals[next() % 24].stable_id()), ReturnRole::Field("payload".into())]),
+                        variadic: index == 7,
+                    });
+                    graph.calls.push((Some(CallTarget { id: callee, rebuilt: false }), vec![Some(locals[next() % 32].stable_id())]));
+                    graph.results.push(ResultUse { callee: Some(callee), arguments: Some(1),
+                        destinations: vec![Some(locals[next() % 24].stable_id()), Some(locals[next() % 24].stable_id())] });
+                }
+                graph
+            };
+            let mut indexed = build();
+            let mut reference = build();
+            indexed.propagate::<true>();
+            reference.propagate::<false>();
+            for (id, expected) in &reference.nodes {
+                let actual = &indexed.nodes[id];
+                assert_eq!(format!("{:?}", actual.candidates), format!("{:?}", expected.candidates), "seed {seed}, local {id}");
+                assert_eq!(actual.overflow, expected.overflow, "seed {seed}, local {id}");
+            }
+            assert_eq!(format!("{:?}", indexed.report), format!("{:?}", reference.report));
+        }
+    }
+
+    #[test]
+    fn the_prior_name_keeps_its_slot_in_both_candidate_budgets() {
+        for emit_report in [false, true] {
+            let binding = local("value");
+            let block = Block(vec![
+                declare(&binding, Literal::Number(3.0).into()),
+                Statement::Return(Return::new(vec![binding.clone().into()])),
+            ]);
+            let mut graph = Graph::new(Options { emit_report, ..Default::default() });
+            graph.block(&block, 0, 0);
+            graph.exit_scope(0);
+            let id = binding.stable_id();
+            assert!(graph.nodes[&id].candidates.is_empty());
+            for index in 0..24 {
+                let admitted = graph.candidate(id, Candidate {
+                    name: format!("signal{index}"),
+                    priority: 60,
+                    reason: "record_field_value",
+                    witness: "example".into(),
+                    from_binding: None,
+                });
+                assert_eq!(admitted, index < 23);
+                assert_eq!(graph.nodes[&id].overflow, index == 23);
+            }
+            let report = graph.solve(&block);
+            assert_eq!(binding.to_string(), "value");
+            if emit_report {
+                let row = &report.bindings[0];
+                assert_eq!(row.status, "candidate_budget_exhausted");
+                assert_eq!(row.candidates.len(), 24);
+                assert_eq!(row.candidates[0].name, row.before);
+                assert_eq!(row.candidates[0].reason, "prior_deterministic_namer");
+            }
+        }
+    }
+
+    #[test]
+    fn source_only_naming_omits_explanations_without_changing_decisions() {
+        let input = local("v0");
+        input.0.lock().1 = Some("number".into());
+        let output = local("v1");
+        let block = Block(vec![declare(&input, Literal::Number(4.0).into()),
+            declare(&output, input.clone().into()),
+            Assign::new(vec![Index::new(global("record"), Literal::String(b"width".to_vec()).into()).into()], vec![output.clone().into()]).into()]);
+        let mut source = Graph::new(Options::default());
+        let mut detailed = Graph::new(Options { emit_report: true, ..Default::default() });
+        source.block(&block, 0, 0);
+        detailed.block(&block, 0, 0);
+        assert!(source.nodes.values().all(|node| node.type_evidence.is_empty() && node.candidates.iter().all(|c| c.witness.is_empty())));
+        assert!(!detailed.nodes[&input.stable_id()].type_evidence.is_empty());
+        let report = source.solve(&Block::default());
+        let names = (input.to_string(), output.to_string());
+        input.0.lock().0 = Some("v0".into()); output.0.lock().0 = Some("v1".into());
+        let detailed_report = detailed.solve(&Block::default());
+        assert_eq!(names, (input.to_string(), output.to_string()));
+        assert_eq!(report.renamed, detailed_report.renamed);
+        assert_eq!(report.conflicts, detailed_report.conflicts);
+        assert_eq!(report.refused_edges, detailed_report.refused_edges);
+        assert!(report.bindings.is_empty());
+        assert!(detailed_report.bindings.iter().flat_map(|b| &b.candidates).all(|c| !c.witness.is_empty()));
+    }
+
+    fn store(target: &str, key: &str, value: &RcLocal) -> Statement {
+        Assign::new(vec![Index::new(global(target), text(key)).into()], vec![value.clone().into()]).into()
+    }
+
+    fn counted(name: &str, base: &str) -> RcLocal {
+        let mut local = Local::new(None);
+        local.set_counted_name(name.into(), base);
+        RcLocal::new(local)
+    }
+
+    fn numeric_for(counter: &RcLocal, body: Vec<Statement>) -> Statement {
+        Statement::NumericFor(Box::new(crate::NumericFor::new(
+            Literal::Number(1.0).into(), Literal::Number(9.0).into(), Literal::Number(1.0).into(),
+            counter.clone(), Block(body),
+        )))
+    }
+
+    #[test]
+    fn crowded_name_lists_answer_exactly_as_holder_by_holder_checks() {
+        for seed in 1..60u64 {
+            let mut random = seed;
+            let mut next = move || { random ^= random << 13; random ^= random >> 7; random ^= random << 17; random as u32 };
+            // Laminar scopes as preorder clock intervals, each binding visible
+            // from a point of its scope to the scope's exit.
+            let mut scopes = vec![(0u32, 100_000u32)];
+            while scopes.len() < 24 {
+                let (start, end) = scopes[next() as usize % scopes.len()];
+                if end - start < 8 { continue; }
+                let a = start + 1 + next() % (end - start - 2);
+                let b = a + 1 + next() % (end - a);
+                scopes.push((a, b.min(end - 1).max(a + 1)));
+            }
+            let mut graph = Graph::new(Options::default());
+            let locals: Vec<_> = (0..60).map(|i| local(if i < 50 { "x" } else { "y" })).collect();
+            for local in &locals {
+                let (start, end) = scopes[next() as usize % scopes.len()];
+                let visible = start + next() % (end - start + 1);
+                let mut references = vec![visible];
+                for _ in 0..next() % 4 {
+                    references.push(visible + next() % (end - visible + 1));
+                }
+                references.sort_unstable();
+                let node = graph.node(local).unwrap();
+                node.scope = Some(0);
+                node.region = Some((visible, end));
+                node.references = references;
+            }
+            let globals = BTreeSet::new();
+            let global_references = FxHashMap::default();
+            let mut index = NameIndex::new(&graph.nodes, &globals, &global_references, false, |_| true);
+            let mut holders: Vec<u64> = locals[..50].iter().map(RcLocal::stable_id).collect();
+            for step in 0..40 {
+                for query in &locals[50..] {
+                    let node = &graph.nodes[&query.stable_id()];
+                    let expected = holders.iter().all(|id| compatible(node, &graph.nodes[id]));
+                    assert_eq!(index.free("x", node), expected, "seed {seed}, step {step}");
+                }
+                // Holders leave and join the crowded name between queries.
+                let id = locals[next() as usize % 60].stable_id();
+                let node = &graph.nodes[&id];
+                if let Some(position) = holders.iter().position(|&holder| holder == id) {
+                    holders.remove(position);
+                    index.remove("x", node);
+                    index.insert(Cow::Borrowed("z"), node);
+                } else if !locals[50..].iter().any(|local| local.stable_id() == id) {
+                    holders.push(id);
+                    index.remove("z", node);
+                    index.insert(Cow::Borrowed("x"), node);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sequential_bindings_of_one_scope_keep_distinct_names() {
+        // `local a = 1; local b = 2; return a + b`: a scope-entry clock gave
+        // both the empty region of a scope with no later child, and could
+        // spell them `x` and `x`.
+        let a = local("v");
+        let b = local("v2");
+        let block = Block(vec![
+            declare(&a, Literal::Number(1.0).into()),
+            declare(&b, Literal::Number(2.0).into()),
+            store("T", "size", &a),
+            store("T", "size", &b),
+            Return::new(vec![Binary::new(a.clone().into(), b.clone().into(), BinaryOperation::Add).into()]).into(),
+        ]);
+        run(&block);
+        assert_eq!(a.to_string(), "size");
+        assert_eq!(b.to_string(), "size2");
+    }
+
+    #[test]
+    fn a_name_used_only_before_a_declaration_is_free_after_it() {
+        // `if c then local part = ...; use(part) end; local part2 = ...`: the
+        // earlier binding's region ended, so the later one compacts to `part`.
+        let early = local("part");
+        let late = counted("part2", "part");
+        let block = Block(vec![
+            If::new(
+                global("c"),
+                Block(vec![declare(&early, global("x")), Return::new(vec![early.clone().into()]).into()]),
+                Block(vec![]),
+            )
+            .into(),
+            declare(&late, global("y")),
+            Return::new(vec![late.clone().into()]).into(),
+        ]);
+        run(&block);
+        assert_eq!(late.to_string(), "part");
+        // Still visible and read after the declaration: no compaction.
+        let outer = local("part");
+        let inner = counted("part2", "part");
+        let block = Block(vec![
+            declare(&outer, global("x")),
+            If::new(
+                global("c"),
+                Block(vec![declare(&inner, global("y")), Return::new(vec![inner.clone().into()]).into()]),
+                Block(vec![]),
+            )
+            .into(),
+            Return::new(vec![outer.clone().into()]).into(),
+        ]);
+        run(&block);
+        assert_eq!(inner.to_string(), "part2");
+        // Not read after the inner declaration, but visible there: compacting
+        // would shadow it, so it is refused too.
+        let outer = local("part");
+        let inner = counted("part2", "part");
+        let block = Block(vec![
+            declare(&outer, global("x")),
+            Call::new(global("use"), vec![outer.clone().into()]).into(),
+            If::new(
+                global("c"),
+                Block(vec![declare(&inner, global("y")), Return::new(vec![inner.clone().into()]).into()]),
+                Block(vec![]),
+            )
+            .into(),
+        ]);
+        run(&block);
+        assert_eq!(inner.to_string(), "part2");
+    }
+
+    #[test]
+    fn generated_counters_compact_and_unread_temps_become_underscore() {
+        let read = local("v3");
+        let unread = local("v5");
+        let block = Block(vec![
+            declare(&read, global("x")),
+            declare(&unread, Call::new(global("f"), vec![]).into()),
+            Assign::new(vec![unread.clone().into()], vec![Call::new(global("g"), vec![]).into()]).into(),
+            Return::new(vec![read.clone().into()]).into(),
+        ]);
+        run(&block);
+        assert_eq!(read.to_string(), "v");
+        assert_eq!(unread.to_string(), "_");
+        // Another `_` visible in its region keeps an unread temp off `_`: a
+        // write would land on whichever `_` is innermost.
+        let outer = local("v4");
+        let inner = local("_");
+        let block = Block(vec![
+            declare(&outer, Call::new(global("f"), vec![]).into()),
+            If::new(global("c"), Block(vec![
+                declare(&inner, Call::new(global("g"), vec![]).into()),
+                Assign::new(vec![outer.clone().into()], vec![global("x")]).into(),
+            ]), Block(vec![])).into(),
+        ]);
+        run(&block);
+        assert_eq!(outer.to_string(), "v");
+        // A script reading the global `_` keeps every binding off that name.
+        let unread = local("v5");
+        let block = Block(vec![
+            declare(&unread, Call::new(global("f"), vec![]).into()),
+            Assign::new(vec![unread.clone().into()], vec![Call::new(global("g"), vec![]).into()]).into(),
+            Return::new(vec![global("_")]).into(),
+        ]);
+        run(&block);
+        assert_eq!(unread.to_string(), "v");
+    }
+
+    #[test]
+    fn late_underscore_counters_compact_within_their_family() {
+        // `clone_3` from a late pass's `unique_name`: `clone` is held in its
+        // region, `clone_2` is not.
+        let held = local("clone");
+        let gone = counted("clone_2", "clone");
+        let counted = counted("clone_3", "clone");
+        let block = Block(vec![
+            If::new(global("c"), Block(vec![declare(&gone, global("x")), Return::new(vec![gone.clone().into()]).into()]), Block(vec![])).into(),
+            declare(&held, global("y")),
+            declare(&counted, global("z")),
+            Return::new(vec![held.clone().into(), counted.clone().into()]).into(),
+        ]);
+        run(&block);
+        assert_eq!((held.to_string(), counted.to_string()), ("clone".into(), "clone_2".into()));
+    }
+
+    #[test]
+    fn a_taken_base_falls_back_to_its_private_spelling_before_a_counter() {
+        // `local light2 = self._light` beside a visible `light`: the field's
+        // own spelling reads better than a counter. Another counted name
+        // keeps counting.
+        let light = local("light");
+        let private = counted("light2", "light");
+        private.0 .0.lock().4.private_stem = true;
+        let other = counted("part2", "part");
+        let part = local("part");
+        let block = Block(vec![
+            declare(&light, global("a")),
+            declare(&part, global("c")),
+            declare(&private, global("d")),
+            declare(&other, global("f")),
+            Return::new([&light, &part, &private, &other].map(|l| l.clone().into()).into()).into(),
+        ]);
+        run(&block);
+        assert_eq!((private.to_string(), other.to_string()), ("_light".into(), "part2".into()));
+    }
+
+    #[test]
+    fn a_free_base_still_wins_over_its_private_spelling() {
+        let private = counted("light2", "light");
+        private.0 .0.lock().4.private_stem = true;
+        let block = Block(vec![declare(&private, global("a")), Return::new(vec![private.clone().into()]).into()]);
+        run(&block);
+        assert_eq!(private.to_string(), "light");
+    }
+
+    #[test]
+    fn a_suffix_the_evidence_spelled_is_no_counter() {
+        // `FindFirstChild("Wheel_2")` and `("Wheel_3")` name `wheel_2` and
+        // `wheel_3`: nothing appended those numbers, so nothing renumbers them,
+        // although `wheel` is free.
+        let front = local("wheel_2");
+        let back = local("wheel_3");
+        let level = local("level_10");
+        let block = Block(vec![
+            declare(&front, global("x")),
+            declare(&back, global("y")),
+            declare(&level, global("z")),
+            Return::new(vec![front.clone().into(), back.clone().into(), level.clone().into()]).into(),
+        ]);
+        run(&block);
+        assert_eq!((front.to_string(), back.to_string(), level.to_string()), ("wheel_2".into(), "wheel_3".into(), "level_10".into()));
+    }
+
+    #[test]
+    fn nested_loop_counters_read_i_j_k() {
+        let outer = local("i");
+        let middle = counted("i2", "i");
+        let inner = counted("i3", "i");
+        let use_all = Call::new(global("use"), vec![outer.clone().into(), middle.clone().into(), inner.clone().into()]);
+        let block = Block(vec![numeric_for(&outer, vec![numeric_for(&middle, vec![numeric_for(&inner, vec![use_all.into()])])])]);
+        run(&block);
+        assert_eq!((outer.to_string(), middle.to_string(), inner.to_string()), ("i".into(), "j".into(), "k".into()));
+    }
+
+    #[test]
+    fn a_global_blocks_a_name_only_inside_the_region_it_is_read_in() {
+        // `local type2 = type` becomes `local type = type`: the global is read
+        // only in the declaration, before the local is visible.
+        let alias = counted("type2", "type");
+        let block = Block(vec![
+            declare(&alias, global("type")),
+            Return::new(vec![Call::new(alias.clone().into(), vec![global("x")]).into()]).into(),
+        ]);
+        run(&block);
+        assert_eq!(alias.to_string(), "type");
+        // A later read of the global would be captured.
+        let alias = counted("type2", "type");
+        let block = Block(vec![
+            declare(&alias, global("type")),
+            Return::new(vec![Call::new(alias.clone().into(), vec![Call::new(global("type"), vec![]).into()]).into()]).into(),
+        ]);
+        run(&block);
+        assert_eq!(alias.to_string(), "type2");
+    }
+
+    #[test]
+    fn a_local_function_sees_its_own_name_in_its_body() {
+        // `local size2 = function() return size end` prints as `local function`,
+        // whose body would read the function itself as `size`.
+        let function_local = counted("size2", "size");
+        let block = Block(vec![
+            declare(&function_local, closure(vec![], Block(vec![Return::new(vec![global("size")]).into()]))),
+            Return::new(vec![function_local.clone().into()]).into(),
+        ]);
+        run(&block);
+        assert_eq!(function_local.to_string(), "size2");
+        // A plain value is visible only after its declaration.
+        let value = counted("size2", "size");
+        let block = Block(vec![declare(&value, global("size")), Return::new(vec![value.clone().into()]).into()]);
+        run(&block);
+        assert_eq!(value.to_string(), "size");
+    }
+
+    #[test]
+    fn method_parameters_compact_after_self_and_captures_block_compaction() {
+        let receiver = local("self");
+        let parameter = counted("p2", "p");
+        let block = function(vec![receiver.clone(), parameter.clone()], vec![
+            Return::new(vec![receiver.clone().into(), parameter.clone().into()]).into(),
+        ]);
+        run(&block);
+        assert_eq!(parameter.to_string(), "p");
+        // An outer `p` read inside the inner function keeps the inner `p2`.
+        let outer = local("p");
+        let inner = counted("p2", "p");
+        let block = function(vec![outer.clone()], vec![Return::new(vec![closure(
+            vec![inner.clone()],
+            Block(vec![Return::new(vec![outer.clone().into(), inner.clone().into()]).into()]),
+        )])
+        .into()]);
+        run(&block);
+        assert_eq!(inner.to_string(), "p2");
+    }
+
+    fn local(name: &str) -> RcLocal {
+        RcLocal::new(Local::new(Some(name.into())))
+    }
+
+    #[test]
+    fn comparison_names_cover_only_unnamed_unchanged_parameter_pairs() {
+        for case in [
+            "forward",
+            "reversed",
+            "packed",
+            "writes",
+            "named",
+            "captured",
+            "recorded",
+            "nested",
+            "not_boolean",
+            "variadic",
+            "unary",
+            "three",
+            "self",
+        ] {
+            let a = local(if case == "named" { "duration" } else { "p" });
+            let b = local("p2");
+            let mut params = vec![a.clone(), b.clone()];
+            if case == "three" {
+                params.push(local("p3"));
+            }
+            if case == "unary" {
+                params.pop();
+            }
+            if case == "recorded" {
+                a.0.lock().add_source_binding(SourceBinding {
+                    name: "p".into(),
+                    origin: BindingOrigin::DebugLocal {
+                        prototype: 1,
+                        register: 1,
+                        start_pc: 0,
+                        end_pc: 14,
+                    },
+                });
+            }
+            let cmp = || {
+                let (x, y) = match case {
+                    "reversed" => (&b, &a),
+                    "self" => (&a, &a),
+                    _ => (&a, &b),
+                };
+                Binary::new(x.clone().into(), y.clone().into(), BinaryOperation::LessThan).into()
+            };
+            let mut body = Block::default();
+            if case == "writes" {
+                body.push(Assign::new(vec![b.clone().into()], vec![global("replace")]).into());
+            }
+            if case == "not_boolean" {
+                body.push(
+                    If::new(
+                        global("test"),
+                        Block(vec![Return::new(vec![Literal::Nil.into()]).into()]),
+                        Block::default(),
+                    )
+                    .into(),
+                );
+            }
+            if case == "captured" || case == "nested" {
+                let mut sub = closure(vec![], Block(vec![Return::new(vec![cmp()]).into()]));
+                if let RValue::Closure(child) = &mut sub {
+                    child.upvalues.push(Upvalue::Ref(a.clone()));
+                }
+                body.push(declare(&local("check"), sub));
+            }
+            let mut ret = vec![if case == "nested" {
+                Literal::Boolean(true).into()
+            } else {
+                cmp()
+            }];
+            if case == "packed" {
+                ret.push(Literal::Boolean(false).into());
+            }
+            body.push(Return::new(ret).into());
+            let expr = closure(params, body);
+            if case == "variadic"
+                && let RValue::Closure(c) = &expr
+            {
+                c.function.lock().is_variadic = true;
+            }
+            let report = run(&Block(vec![Return::new(vec![expr]).into()]));
+            let expected = matches!(case, "forward" | "reversed");
+            assert_eq!(a.to_string() == "a", expected, "{case}");
+            assert_eq!(b.to_string() == "b", expected, "{case}");
+            assert_eq!(
+                report
+                    .bindings
+                    .iter()
+                    .any(|r| r.candidates.iter().any(|c| c.reason == "comparison_operands")),
+                expected,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_callbacks_require_related_imports_and_both_parameter_uses() {
+        use crate::Index;
+        for case in [
+            "valid",
+            "other_root",
+            "wrong_import",
+            "write",
+            "not_called",
+            "wrong_binding",
+            "swap",
+            "recorded",
+            "other_builder",
+            "unrelated_field",
+            "rebound_cleanup",
+        ] {
+            let (root, other, make, clean) = (local("pkg"), local("other"), local("make"), local("clean"));
+            let (use_, scope) = (local("callback"), local("p"));
+            let import = |package: &RcLocal, group: &str, member: &str| {
+                let field: RValue = Index::new(package.clone().into(), text(group)).into();
+                Call::new(global("require"), vec![Index::new(field, text(member)).into()]).into()
+            };
+            let mut body = vec![
+                declare(
+                    &make,
+                    import(
+                        &root,
+                        "State",
+                        if case == "other_builder" { "Other" } else { "Computed" },
+                    ),
+                ),
+                declare(
+                    &clean,
+                    import(
+                        if case == "other_root" { &other } else { &root },
+                        if case == "unrelated_field" { "Logging" } else { "Memory" },
+                        if case == "wrong_import" { "reset" } else { "doCleanup" },
+                    ),
+                ),
+            ];
+            if case == "write" {
+                body.push(Assign::new(vec![make.clone().into()], vec![global("replace")]).into());
+            }
+            if case == "recorded" {
+                scope.0.lock().add_source_binding(SourceBinding {
+                    name: "p".into(),
+                    origin: BindingOrigin::DebugLocal {
+                        prototype: 1,
+                        register: 1,
+                        start_pc: 0,
+                        end_pc: 15,
+                    },
+                });
+            }
+            let mut inner = Block::default();
+            if case != "not_called" {
+                inner.push(Call::new(use_.clone().into(), vec![global("state")]).into());
+            }
+            inner.push(
+                Call::new(
+                    clean.clone().into(),
+                    vec![
+                        if case == "wrong_binding" {
+                            other.clone()
+                        } else {
+                            scope.clone()
+                        }
+                        .into(),
+                    ],
+                )
+                .into(),
+            );
+            let mut params = vec![use_.clone(), scope.clone()];
+            if case == "swap" {
+                params.reverse();
+            }
+            if case == "rebound_cleanup" {
+                inner.push(Assign::new(vec![clean.clone().into()], vec![global("replace")]).into());
+            }
+            let mut argument = closure(params, inner);
+            if let RValue::Closure(callback) = &mut argument {
+                callback.upvalues.push(Upvalue::Ref(clean.clone()));
+            }
+            body.push(Call::new(make.clone().into(), vec![global("owner"), argument]).into());
+            let report = run(&function(vec![root, other], body));
+            let expected = matches!(case, "valid" | "recorded");
+            assert_eq!(use_.to_string() == "use", expected, "{case}");
+            assert_eq!(scope.to_string() == "scope", case == "valid", "{case}");
+            assert_eq!(
+                report.bindings.iter().any(|b| b
+                    .candidates
+                    .iter()
+                    .any(|c| c.reason == "scoped_callback" && c.from_binding == Some(make.stable_id()))),
+                expected,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn type_test_flags_need_distinct_labels_and_one_stable_type_query() {
+        for case in [
+            "normal",
+            "reverse",
+            "mutated",
+            "recorded",
+            "other",
+            "different",
+            "duplicate",
+            "not_equal",
+        ] {
+            let (arg, kind, a, b) = (local("p"), local("typeName"), local("v"), local("v2"));
+            let test = |id: &RcLocal, tag: &str| {
+                let (name, query) = (text(tag), RValue::Local(id.clone()));
+                let (x, y) = if case == "reverse" {
+                    (name, query)
+                } else {
+                    (query, name)
+                };
+                Binary::new(
+                    x,
+                    y,
+                    if case == "not_equal" {
+                        BinaryOperation::NotEqual
+                    } else {
+                        BinaryOperation::Equal
+                    },
+                )
+                .into()
+            };
+            let mut body = vec![
+                declare(
+                    &kind,
+                    Call::new(
+                        global(if case == "other" { "describe" } else { "typeof" }),
+                        vec![arg.clone().into()],
+                    )
+                    .into(),
+                ),
+                declare(&a, test(&kind, "table")),
+                declare(
+                    &b,
+                    test(
+                        if case == "different" { &arg } else { &kind },
+                        if case == "duplicate" { "table" } else { "userdata" },
+                    ),
+                ),
+            ];
+            if case == "mutated" {
+                body.push(Assign::new(vec![kind.clone().into()], vec![global("other")]).into());
+            }
+            if case == "recorded" {
+                a.0.lock().add_source_binding(SourceBinding {
+                    name: "v".into(),
+                    origin: BindingOrigin::DebugLocal {
+                        prototype: 1,
+                        register: 1,
+                        start_pc: 0,
+                        end_pc: 19,
+                    },
+                });
+            }
+            body.push(Return::new(vec![a.clone().into(), b.clone().into()]).into());
+            let report = run(&function(vec![arg], body));
+            let accepted = matches!(case, "normal" | "reverse" | "recorded");
+            assert_eq!(a.to_string() == "isTable", accepted && case != "recorded", "{case}");
+            assert_eq!(b.to_string() == "isUserdata", accepted, "{case}");
+            assert_eq!(
+                report.bindings.iter().any(|r| r
+                    .candidates
+                    .iter()
+                    .any(|c| c.reason == "type_test_flag" && c.from_binding == Some(kind.stable_id()))),
+                accepted,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn selected_lengths_require_the_same_sequence_limit_and_stable_inputs() {
+        use crate::{IfExpression, MethodCall, Unary, UnaryOperation};
+        for mode in ["same", "recorded", "other_list", "other_limit", "reassigned", "other_size", "other_library"] {
+            let (list, other, limit, count, size) = (local("items"), local("other"), local("count"), local("v"), local("v2"));
+            let length = |key: &RcLocal| Unary::new(key.clone().into(), UnaryOperation::Length).into();
+            let bound = if mode == "other_limit" { &other } else { &limit };
+            let list_in_limit = if mode == "other_list" { &other } else { &list };
+            let library = if mode == "other_library" { "sample" } else { "math" };
+            let capped = Call::new(Index::new(global(library), text("min")).into(),
+                vec![length(list_in_limit), bound.clone().into()]);
+            let select = IfExpression::new(limit.clone().into(), capped.into(), length(&list));
+            let plus = |x,y| Binary::new(x,y,BinaryOperation::Add).into();
+            let increase = if mode == "other_size" { &other } else { &size };
+            if mode == "recorded" {
+                limit.0.lock().add_source_binding(SourceBinding {
+                    name: "count".into(), origin: BindingOrigin::DebugLocal {
+                        prototype: 0, register: 0, start_pc: 0, end_pc: 20,
+                    },
+                });
+            }
+            let mut statements = vec![
+                declare(&count, select.into()),
+                declare(&size, plus(count.clone().into(), Literal::Number(4.0).into())),
+                MethodCall::new(global("buf"), "_resizeUpTo".into(), vec![
+                    plus(global("cursor"), increase.clone().into()),
+                ]).into(),
+            ];
+            if mode == "reassigned" {
+                statements.push(Assign::new(vec![limit.clone().into()],vec![Literal::Nil.into()]).into());
+            }
+            statements.push(Return::new(vec![count.clone().into(),size.clone().into()]).into());
+            let body = function(vec![list,other,limit.clone()],statements);
+            run(&body);
+            let matched = matches!(mode, "same" | "recorded" | "other_size");
+            assert_eq!(count.to_string() == "len", matched, "{mode}");
+            assert_eq!(size.to_string() == "size", matched && mode != "other_size", "{mode}");
+            assert_eq!(limit.to_string() == "length", matched && mode != "recorded", "{mode}");
+        }
+    }
+
+    #[test]
+    fn class_and_basis_roles_reject_lookalike_constructors_and_cross_operands() {
+        use crate::{IfExpression, MethodCall};
+        let index = |value, name| RValue::from(Index::new(value,text(name)));
+        let equal = |left:&RcLocal, right| Binary::new(left.clone().into(),right,BinaryOperation::Equal).into();
+        for matched in [false,true] {
+            let (flag, result) = (local("flag"),local("v"));
+            let instance = |name| Call::new(index(global("Instance"),"new"),vec![text(name)]).into();
+            let suffix = if matched { "RemoteEvent" } else { "BindableEvent" };
+            let value = IfExpression::new(equal(&flag, Literal::Boolean(true).into()),
+                instance("UnreliableRemoteEvent"), instance(suffix));
+            let body = function(vec![flag.clone()],vec![declare(&result,value.into()),
+                Return::new(vec![result.into()]).into()]);
+            run(&body);
+            assert_eq!(flag.to_string() == "unreliable", matched);
+
+            let (p,q,up,unit,first,second) = (local("p"),local("p2"),local("vector"),local("unit"),local("cross"),local("cross2"));
+            let select = IfExpression::new(equal(&q,Literal::Nil.into()),
+                index(global("Vector3"),"yAxis"), index(q.clone().into(),"Unit"));
+            let cross = |a:&RcLocal,b:&RcLocal| MethodCall::new(a.clone().into(),"Cross".into(),vec![b.clone().into()]).into();
+            let body = function(vec![p.clone(),q.clone()],vec![
+                declare(&up,select.into()),
+                declare(&unit,index(p.clone().into(),"Unit")),
+                declare(&first,cross(&up,&unit)),
+                declare(&second,cross(&unit,if matched {&first} else {&up})),
+                Return::new(vec![second.into()]).into(),
+            ]);
+            run(&body);
+            assert_eq!(p.to_string()=="direction",matched);
+            assert_eq!(q.to_string()=="upVector",matched);
+            assert_eq!(up.to_string()=="up",matched);
+        }
+    }
+
+    #[test]
+    fn path_roles_follow_the_bound_iterator_and_a_single_receiver_update() {
+        use crate::{GenericFor, MethodCall};
+        for mode in ["normal", "padding", "other_key", "other_state", "extra_write", "recorded"] {
+            let root = local("p");
+            let path = local("p2");
+            let timeout = local("p3");
+            let receiver = local("child");
+            let parts = local("parts");
+            let key = local("segment");
+            if mode == "recorded" {
+                root.0.lock().add_source_binding(SourceBinding {
+                    name: "p".into(),
+                    origin: BindingOrigin::DebugLocal { prototype: 1, register: 0, start_pc: 0, end_pc: 18 },
+                });
+            }
+            let split = MethodCall::new(path.clone().into(), "split".into(), vec![text("/")]);
+            let part = if mode == "other_key" { path.clone() } else { key.clone() };
+            let step = MethodCall::new(receiver.clone().into(), "WaitForChild".into(),
+                vec![part.into(), timeout.clone().into()]);
+            let assign = |value: RValue| -> Statement {
+                Assign::new(vec![receiver.clone().into()], vec![value]).into()
+            };
+            let mut body = Block(vec![assign(step.into())]);
+            if mode == "extra_write" {
+                body.0.push(assign(global("unrelated")));
+            }
+            let mut inputs = vec![parts.clone().into()];
+            match mode {
+                "padding" => inputs.extend([RValue::from(Literal::Nil), Literal::Nil.into()]),
+                "other_state" => inputs.push(root.clone().into()),
+                _ => {}
+            }
+            let tree = function(vec![root.clone(), path.clone(), timeout.clone()], vec![
+                declare(&receiver, root.clone().into()),
+                declare(&parts, split.into()),
+                GenericFor::new(vec![local("_"), key], inputs, body).into(),
+                Return::new(vec![receiver.clone().into()]).into(),
+            ]);
+            let report = run(&tree);
+            let hits = report.bindings.iter().flat_map(|r| &r.candidates).filter(|c| c.reason == "hierarchy_walk").count();
+            if matches!(mode, "normal" | "padding" | "recorded") {
+                assert_eq!(root.to_string(), if mode == "recorded" { "p" } else { "parent" });
+                assert_eq!(path.to_string(), "path");
+                assert_eq!(timeout.to_string(), "timeout");
+                assert_eq!(receiver.to_string(), "instance");
+                assert_eq!(hits, if mode == "recorded" { 3 } else { 4 });
+            } else {
+                assert_eq!(hits, 0, "{mode}");
+            }
+        }
+    }
+
+    #[test]
+    fn retained_arithmetic_names_are_weak_final_roles_with_source_and_collision_guards() {
+        use crate::{Binary, BinaryOperation as Op};
+        let half = |value: RValue| -> RValue { Binary::new(value, Literal::Number(2.0).into(), Op::Div).into() };
+        let axes = half(Binary::new(local("X").into(), local("X2").into(), Op::Add).into());
+        assert_eq!(arithmetic_snapshot_role(&axes).as_deref(), Some("midpointX"));
+        let size = local("extentsSize");
+        let first = local("v"); let middle = local("v2"); let written = local("v3"); let sourced = local("v4");
+        let generic = local("v5");
+        sourced.0.lock().add_source_binding(crate::SourceBinding {
+            name: "v4".into(), origin: crate::BindingOrigin::DebugLocal { prototype: 0, register: 4, start_pc: 0, end_pc: 30 },
+        });
+        let sum = Binary::new(global("low"), global("high"), Op::Add).into();
+        let block = Block(vec![
+            declare(&size, global("extent")), declare(&first, half(size.clone().into())),
+            declare(&middle, half(sum)), declare(&written, half(size.clone().into())),
+            Assign::new(vec![written.clone().into()], vec![Literal::Number(7.0).into()]).into(),
+            declare(&sourced, half(size.clone().into())), declare(&generic, half(local("vector2").into())),
+            Call::new(global("halfExtentsSize"), vec![first.clone().into(), middle.clone().into()]).into(),
+            Call::new(global("print"), vec![written.clone().into(), generic.clone().into()]).into(),
+        ]);
+        let report = refine_final_names(&block, Options { emit_report: true, ..Default::default() });
+        assert_eq!(first.to_string(), "halfExtentsSize2");
+        assert_eq!(middle.to_string(), "midpoint");
+        // No role, so only their counters compact into the names given up.
+        assert_eq!(written.to_string(), "v");
+        assert_eq!(sourced.to_string(), "v4");
+        assert_eq!(generic.to_string(), "v2");
+        let candidates = &report.bindings.iter().find(|b| b.id == middle.stable_id()).unwrap().candidates;
+        assert!(candidates.iter().any(|c| c.priority == 40 && c.reason == "retained_arithmetic_snapshot"));
+    }
+    fn text(value: &str) -> RValue {
+        Literal::String(value.as_bytes().to_vec()).into()
+    }
+    fn global(name: &str) -> RValue {
+        Global::from(name).into()
+    }
+    fn declare(local: &RcLocal, value: RValue) -> Statement {
+        Assign {
+            node_origin: Default::default(),
+            left: vec![local.clone().into()],
+            right: vec![value],
+            prefix: true,
+            parallel: false, compound: false,
+        }
+        .into()
+    }
+    fn record(key: &str, value: &RcLocal) -> Statement {
+        Return::new(vec![
+            Table::new(vec![(Some(text(key)), value.clone().into())]).into()
+        ])
+        .into()
+    }
+    fn closure(parameters: Vec<RcLocal>, body: Block) -> RValue {
+        Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(Function {
+                parameters,
+                body,
+                ..Default::default()
+            }))),
+            upvalues: vec![],
+        }
+        .into()
+    }
+    fn function(parameters: Vec<RcLocal>, statements: Vec<Statement>) -> Block {
+        Block(vec![Return::new(vec![closure(
+            parameters,
+            Block(statements),
+        )])
+        .into()])
+    }
+    fn assertion(condition: RValue, message: &str) -> Statement {
+        Call::new(global("assert"), vec![condition, text(message)]).into()
+    }
+    fn run(block: &Block) -> Report {
+        refine_final_names(
+            block,
+            Options {
+                emit_report: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn module_and_defaults_tables_are_named_by_contents_and_use() {
+        let require = |path: &[&str]| -> RValue {
+            let mut node = global("package");
+            for key in path {
+                node = Index::new(node, text(key)).into();
+            }
+            Call::new(global("require"), vec![node]).into()
+        };
+        let (components, modules, defaults, merged, merged_again, props) =
+            (local("v1"), local("v2"), local("v3"), local("v4"), local("v5"), local("p"));
+        let block = function(vec![props.clone()], vec![
+            declare(&components, Table::new(vec![
+                (Some(text("Stroke")), require(&["Components", "Base", "Stroke"])),
+                (Some(text("Shine")), require(&["Components", "Effects", "Shine"])),
+            ]).into()),
+            declare(&modules, Table::new(vec![(Some(text("Util")), require(&["Util"]))]).into()),
+            declare(&defaults, Table::new(vec![(Some(text("Size")), global("size"))]).into()),
+            declare(&merged, Call::new(Index::new(global("Utils"), text("merge")).into(),
+                vec![defaults.clone().into(), props.clone().into()]).into()),
+            // Merging onto a call's result names nothing.
+            declare(&merged_again, Call::new(Index::new(global("Utils"), text("merge")).into(),
+                vec![merged.clone().into(), props.clone().into()]).into()),
+            Call::new(global("print"), vec![components.clone().into(), modules.clone().into(), merged_again.clone().into()]).into(),
+        ]);
+        run(&block);
+        assert_eq!(components.to_string(), "components");
+        assert_eq!(modules.to_string(), "modules");
+        assert_eq!(defaults.to_string(), "defaults");
+        // No role: what `merge` usually gives.
+        assert_eq!(merged.to_string(), "merged");
+    }
+
+    #[test]
+    fn a_constructor_noun_yields_only_to_strong_role_evidence() {
+        let computed = |name: &str| local(name);
+        let (bound, read, unbound, reader) = (computed("computed"), computed("v2"), computed("computed2"), local("use"));
+        let construct = || -> RValue { Call::new(global("Computed"), vec![]).into() };
+        let block = function(vec![reader.clone()], vec![
+            declare(&bound, construct()),
+            declare(&unbound, construct()),
+            declare(&read, Call::new(reader.clone().into(), vec![bound.clone().into()]).into()),
+            Call::new(global("print"), vec![read.clone().into(), unbound.clone().into()]).into(),
+            Return::new(vec![Table::new(vec![(Some(text("Text")), bound.clone().into())]).into()]).into(),
+        ]);
+        run(&block);
+        assert_eq!(bound.to_string(), "text");
+        assert_eq!(read.to_string(), "currentText");
+        // A state read of it is no reason to rename the state itself.
+        assert_eq!(unbound.to_string(), "computed2");
+    }
+
+    #[test]
+    fn a_state_read_is_named_after_the_settled_state() {
+        let (reader, state, value, written) = (local("use"), local("v1"), local("v2"), local("v3"));
+        let read = |default: Option<RValue>| {
+            let call: RValue = Call::new(reader.clone().into(), vec![state.clone().into()]).into();
+            match default {
+                Some(default) => crate::Binary::new(call, default, crate::BinaryOperation::Or).into(),
+                None => call,
+            }
+        };
+        let block = function(vec![reader.clone()], vec![
+            declare(&state, Call::new(global("Value"), vec![]).into()),
+            declare(&value, read(Some(global("fallback")))),
+            declare(&written, read(None)),
+            Assign::new(vec![written.clone().into()], vec![global("other")]).into(),
+            Call::new(global("print"), vec![value.clone().into(), written.clone().into()]).into(),
+            record("AnchorPoint", &state),
+        ]);
+        let report = run(&block);
+        assert_eq!(state.to_string(), "anchorPoint");
+        assert_eq!(value.to_string(), "currentAnchorPoint");
+        // A local written again holds more than the state's value.
+        assert_eq!(written.to_string(), "v");
+        let candidates = &report.bindings.iter().find(|b| b.id == value.stable_id()).unwrap().candidates;
+        assert!(candidates.iter().any(|c| c.reason == "state_current_value" && c.from_binding == Some(state.stable_id())));
+    }
+
+    #[test]
+    fn inferred_selection_keeps_a_more_specific_existing_name() {
+        let value = local("playerGui");
+        value.0.lock().4.conditional_result = true;
+        let block = Block(vec![declare(&value, Literal::Nil.into()), Return::new(vec![value.clone().into()]).into()]);
+        run(&block);
+        assert_eq!(value.to_string(), "playerGui");
+    }
+
+    #[test]
+    fn inferred_selection_yields_to_field_evidence() {
+        for selected in [false, true] {
+            let value = local("v");
+            value.0.lock().4.conditional_result = selected;
+            let block = Block(vec![declare(&value, Literal::Nil.into()),
+                Assign::new(vec![Index::new(global("object"), text("_CachedFolder")).into()],
+                    vec![value.clone().into()]).into(),
+                Return::new(vec![value.clone().into()]).into()]);
+            run(&block);
+            assert_eq!(value.to_string(), "cachedFolder");
+        }
+    }
+
+    #[test]
+    fn diamond_roles_require_both_immutable_inputs_to_agree() {
+        for conflict in [false, true] {
+            let a = local("p");
+            let b = local("p2");
+            let selected = local("v");
+            let copy = |from: &RcLocal| Block(vec![Assign::new(vec![selected.clone().into()], vec![from.clone().into()]).into()]);
+            let block = function(vec![a.clone(), b.clone()], vec![
+                assertion(a.clone().into(), "Expected `props`"),
+                assertion(b.clone().into(), if conflict { "Expected `state`" } else { "Expected `props`" }),
+                declare(&selected, Literal::Nil.into()),
+                If::new(global("condition"), copy(&a), copy(&b)).into(),
+                Return::new(vec![selected.clone().into()]).into(),
+            ]);
+            let report = run(&block);
+            assert_eq!(selected.to_string(), if conflict { "v" } else { "props3" });
+            if !conflict {
+                assert!(report.bindings.iter().flat_map(|r| &r.candidates).any(|c| c.reason == "private_diamond_role_consensus"));
+            }
+        }
+    }
+
+    #[test]
+    fn key_value_roles_follow_only_unambiguous_rebuilt_arguments() {
+        use crate::call_origins::Kind;
+        for case in ["fields", "source", "duplicate", "computed", "same", "mutable", "reassigned", "short", "named"] {
+            let helper = local("make");
+            let (key, value) = (local("a"), local("b"));
+            let mut entries = vec![(Some(text("key")), key.clone().into()), (Some(text("value")), value.clone().into())];
+            if case == "duplicate" { entries.push((Some(text("key")), value.clone().into())); }
+            if case == "computed" { entries.push((Some(global("field")), value.clone().into())); }
+            let body = Block(vec![Return::new(vec![Table::new(entries).into()]).into()]);
+            let (x, y) = (local(if case == "named" { "customer" } else { "object" }), local("p"));
+            let mut args = vec![y.clone().into(), x.clone().into()];
+            if case == "same" { args[0] = x.clone().into(); }
+            if case == "short" { args.pop(); }
+            let mut call = Call::new(helper.clone().into(), args);
+            call.rebuilt = (case != "source").then_some(Kind::StatementDeinline);
+            let mut uses = Vec::new();
+            if case == "mutable" { uses.push(Assign::new(vec![x.clone().into()], vec![global("other")]).into()); }
+            uses.push(Return::new(vec![call.into()]).into());
+            let mut root = vec![declare(&helper, closure(vec![value, key.clone()], body))];
+            if case == "reassigned" { root.push(Assign::new(vec![helper.clone().into()], vec![global("other")]).into()); }
+            root.extend(function(vec![x.clone(), y.clone()], uses).0);
+            let report = run(&Block(root));
+            let evidence = report.bindings.iter().find(|row| row.id == x.stable_id()).unwrap()
+                .candidates.iter().find(|candidate| candidate.reason == "rebuilt_record_input");
+            if matches!(case, "fields" | "named") {
+                assert_eq!(evidence.unwrap().from_binding, Some(key.stable_id()));
+                assert_eq!(x.to_string(), if case == "fields" { "key" } else { "customer" });
+                assert_eq!(y.to_string(), "value");
+            } else {
+                assert!(evidence.is_none(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_local_return_tuple_propagates_roles_without_merging_identity() {
+        for refuse in 0..5 {
+            let helper = local("helper");
+            let width = local("v");
+            let height = local("v2");
+            let result = local("v3");
+            let second = local("v4");
+            let field = |key| Index::new(global("record"), text(key)).into();
+            let mut body = vec![declare(&width, field("Width")), declare(&height, field("Height"))];
+            if refuse == 1 {
+                body.push(Assign::new(vec![width.clone().into()], vec![Literal::Nil.into()]).into());
+            }
+            if refuse == 2 {
+                body.push(If::new(Literal::Boolean(true).into(), Block::default(), Block::default()).into());
+            }
+            body.push(Return::new(if refuse == 3 { vec![Call::new(global("unknown"), vec![]).into()] }
+                else { vec![width.clone().into(), height.clone().into()] }).into());
+            let mut statements = vec![declare(&helper, closure(vec![], Block(body)))];
+            if refuse == 4 {
+                statements.push(Assign::new(vec![helper.clone().into()], vec![global("unknown")]).into());
+            }
+            statements.push(Assign { node_origin: Default::default(), left: vec![result.clone().into(), second.clone().into()],
+                right: vec![Call::new(helper.clone().into(), vec![]).into()], prefix: true, parallel: false, compound: false}.into());
+            statements.push(Return::new(vec![result.clone().into(), second.clone().into()]).into());
+            let report = run(&Block(statements));
+            // The helper's own `width` is not visible where the result is.
+            if refuse == 0 {
+                assert_eq!(result.to_string(), "width");
+            } else {
+                assert!(generated(&result.to_string()), "refusal {refuse} named {result}");
+            }
+            if refuse == 0 {
+                assert_eq!(second.to_string(), "height");
+                let row = report.bindings.iter().find(|b| b.id == result.stable_id()).unwrap();
+                assert!(row.candidates.iter().any(|c| c.reason == "resolved_local_call_result" && c.from_binding == Some(width.stable_id())));
+                assert_ne!(width.stable_id(), result.stable_id());
+            }
+        }
+    }
+
+    /// A call the de-inliner rebuilt names its result after the local the
+    /// helper returns (`loadTrack` returning `track`), else after the subject
+    /// of the helper's name; other role evidence of the result decides first,
+    /// and a call that was never inlined keeps its name.
+    #[test]
+    fn a_rebuilt_call_result_takes_the_name_the_helper_returns() {
+        let call = |helper: &RcLocal, arguments: Vec<RValue>, rebuilt: bool| -> RValue {
+            let mut call = Call::new(helper.clone().into(), arguments);
+            call.rebuilt = rebuilt.then_some(crate::call_origins::Kind::StatementDeinline);
+            call.into()
+        };
+        let make = || -> RValue { Call::new(global("make"), vec![]).into() };
+        // local function loadTrack() local track = make(); return track end
+        let (load, track) = (local("loadTrack"), local("track"));
+        let load_body = Block(vec![declare(&track, make()), Return::new(vec![track.clone().into()]).into()]);
+        // local function getOwnPlot(plot) if plot then return plot end return nil end
+        let (get, plot) = (local("getOwnPlot"), local("plot"));
+        let get_body = Block(vec![
+            If::new(plot.clone().into(), Block(vec![Return::new(vec![plot.clone().into()]).into()]), Block::default()).into(),
+            Return::new(vec![Literal::Nil.into()]).into(),
+        ]);
+        // local function fade(frame) return frame end
+        let (fade, frame) = (local("fade"), local("frame"));
+        let fade_body = Block(vec![Return::new(vec![frame.clone().into()]).into()]);
+        let (first, second, plain, owned, faded, recorded) =
+            (local("v"), local("v2"), local("v3"), local("v4"), local("v5"), local("v6"));
+        let caller = Block(vec![
+            declare(&first, call(&load, vec![], true)),
+            declare(&second, call(&load, vec![], true)),
+            declare(&plain, call(&load, vec![], false)),
+            declare(&owned, call(&get, vec![make()], true)),
+            declare(&faded, call(&fade, vec![make()], true)),
+            declare(&recorded, call(&load, vec![], true)),
+            Call::new(global("print"), vec![first.clone().into(), second.clone().into(), plain.clone().into(),
+                owned.clone().into(), faded.clone().into()]).into(),
+            record("Animation", &recorded),
+        ]);
+        run(&Block(vec![
+            declare(&load, closure(vec![], load_body)),
+            declare(&get, closure(vec![plot.clone()], get_body)),
+            declare(&fade, closure(vec![frame.clone()], fade_body)),
+            Return::new(vec![closure(vec![], caller)]).into(),
+        ]));
+        let names = [&first, &second, &plain, &owned, &faded, &recorded].map(|local| local.to_string());
+        assert_eq!(names, ["track", "track2", "v", "ownPlot", "v2", "animation"]);
+    }
+
+    #[test]
+    fn direct_field_result_slots_survive_prior_temp_inlining() {
+        let helper = local("measures");
+        let width = local("v");
+        let height = local("v2");
+        let reads = vec![Index::new(global("record"), text("Width")).into(),
+            Index::new(global("record"), text("Height")).into()];
+        let block = Block(vec![declare(&helper, closure(vec![], Block(vec![Return::new(reads).into()]))),
+            Assign { node_origin: Default::default(), left: vec![width.clone().into(), height.clone().into()],
+                right: vec![RValue::Select(Select::Call(Call::new(helper.clone().into(), vec![])))], prefix: true, parallel: false, compound: false}.into()]);
+        let report = run(&block);
+        assert_eq!(width.to_string(), "width");
+        assert_eq!(height.to_string(), "height");
+        assert_eq!(block.to_string().matches("record.Width").count(), 1);
+        assert_eq!(block.to_string().matches("record.Height").count(), 1);
+        assert_eq!(report.renamed, 2);
+    }
+
+    #[test]
+    fn ref_captured_helper_resolves_only_without_rebinding_in_any_closure() {
+        for rebound in [false, true] {
+            let helper = local("measures");
+            let width = local("v");
+            let height = local("v2");
+            let mut body = vec![Assign { node_origin: Default::default(), left: vec![width.clone().into(), height.clone().into()],
+                right: vec![Call::new(helper.clone().into(), vec![]).into()], prefix: true, parallel: false, compound: false}.into()];
+            if rebound {
+                body.push(Assign::new(vec![helper.clone().into()], vec![global("unknown")]).into());
+            }
+            body.push(Return::new(vec![width.clone().into(), height.clone().into()]).into());
+            let mut returned = closure(vec![], Block(body));
+            if let RValue::Closure(closure) = &mut returned { closure.upvalues.push(Upvalue::Ref(helper.clone())); }
+            let block = Block(vec![declare(&helper, closure(vec![], Block(vec![Return::new(vec![
+                Index::new(global("record"), text("Width")).into(),
+                Index::new(global("record"), text("Height")).into(),
+            ]).into()]))), Return::new(vec![returned]).into()]);
+            run(&block);
+            assert_eq!(width.to_string(), if rebound { "v" } else { "width" });
+            assert_eq!(height.to_string(), if rebound { "v2" } else { "height" });
+        }
+    }
+
+    #[test]
+    fn recorded_numeric_type_is_reported_without_inventing_a_domain_role() {
+        let parameter = local("p");
+        let mut function = Function { parameters: vec![parameter.clone()],
+            parameter_annotations: vec![Some("number".into())],
+            parameter_name_hints: vec![Some("number".into())],
+            body: Block(vec![Return::new(vec![parameter.clone().into()]).into()]), ..Default::default() };
+        let block = Block(vec![Return::new(vec![Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(std::mem::take(&mut function)))), upvalues: vec![],
+        }.into()]).into()]);
+        let report = run(&block);
+        assert_eq!(parameter.to_string(), "p");
+        assert_eq!(report.bindings[0].type_evidence.len(), 2);
+        assert!(report.bindings[0].type_evidence.iter().all(|e| e.representation == "number"));
+    }
+
+    #[test]
+    fn assertion_and_record_candidates_keep_evidence_and_identity() {
+        let component = local("p");
+        let id = component.stable_id();
+        let block = function(
+            vec![component.clone()],
+            vec![
+                assertion(component.clone().into(), "Expected `component`"),
+                record("component", &component),
+            ],
+        );
+        let report = run(&block);
+        assert_eq!(component.to_string(), "component");
+        assert_eq!(component.stable_id(), id);
+        assert_eq!(report.renamed, 1);
+        assert!(report.bindings[0]
+            .candidates
+            .iter()
+            .any(|c| c.reason == "assertion_parameter"));
+        assert!(report.bindings[0]
+            .candidates
+            .iter()
+            .any(|c| c.reason == "record_field_value"));
+    }
+
+    #[test]
+    fn warning_keys_are_not_parameter_roles_but_private_fields_are() {
+        assert_eq!(field_role("EXTREMELY_DANGEROUS_usedAsValue"), None);
+        assert_eq!(field_role("MAX_SPEED"), None);
+        assert_eq!(field_role("_scope"), Some("scope".into()));
+        assert_eq!(
+            field_role("BackgroundColor3"),
+            Some("backgroundColor".into())
+        );
+    }
+
+    #[test]
+    fn equal_priority_conflict_refuses_and_ambiguous_assertions_do_not_guess() {
+        let width = local("p");
+        let other = local("p2");
+        let block = function(
+            vec![width.clone(), other.clone()],
+            vec![
+                assertion(
+                    Binary::new(
+                        width.clone().into(),
+                        other.clone().into(),
+                        BinaryOperation::And,
+                    )
+                    .into(),
+                    "Expected `height`",
+                ),
+                assertion(other.clone().into(), "Expected `left` or `right`"),
+                record("Width", &width),
+                record("Height", &width),
+            ],
+        );
+        let report = run(&block);
+        assert_eq!(width.to_string(), "p");
+        assert_eq!(other.to_string(), "p2");
+        assert_eq!(report.conflicts, 1);
+    }
+
+    #[test]
+    fn source_and_method_receiver_are_protected() {
+        let p = local("p");
+        p.0.lock().add_source_binding(SourceBinding {
+            name: "p".into(),
+            origin: BindingOrigin::DebugLocal {
+                prototype: 0,
+                register: 0,
+                start_pc: 0,
+                end_pc: 10,
+            },
+        });
+        let receiver = local("self");
+        let block = function(
+            vec![p.clone(), receiver.clone()],
+            vec![record("component", &p), record("props", &receiver)],
+        );
+        let report = run(&block);
+        assert_eq!(p.to_string(), "p");
+        assert_eq!(receiver.to_string(), "self");
+        assert_eq!(report.renamed, 0);
+        assert_eq!(report.bindings[0].status, "source_protected");
+    }
+
+    #[test]
+    fn consumer_role_overrides_only_a_weak_type_name() {
+        for (tier, expected) in [(crate::NameTier::TypeFallback, "title"), (crate::NameTier::Evidence, "str")] {
+            let parameter = local("str");
+            parameter.0.lock().4.name_tier = tier;
+            let block = function(vec![parameter.clone()], vec![record("Title", &parameter)]);
+            let report = run(&block);
+            assert_eq!(parameter.to_string(), expected);
+            assert_eq!(report.bindings[0].name_tier, crate::NameTier::Evidence);
+        }
+    }
+
+    #[test]
+    fn copies_propagate_roles_but_mutable_cells_do_not() {
+        for mutable in [false, true] {
+            let parameter = local("p");
+            let copy = local("v");
+            let mut body = vec![declare(&copy, parameter.clone().into())];
+            if mutable {
+                body.push(
+                    Assign::new(vec![parameter.clone().into()], vec![Literal::Nil.into()]).into(),
+                );
+            }
+            body.push(record("props", &copy));
+            let report = run(&function(vec![parameter.clone()], body));
+            assert_ne!(parameter.stable_id(), copy.stable_id());
+            assert_eq!(copy.to_string(), if mutable { "props" } else { "props2" });
+            assert_eq!(parameter.to_string(), if mutable { "p" } else { "props" });
+            assert_eq!(report.refused_edges, usize::from(mutable));
+        }
+    }
+
+    #[test]
+    fn sibling_scopes_can_reuse_but_captures_and_globals_cannot() {
+        for unique in [false, true] {
+            let a = local("v");
+            let b = local("v2");
+            let child =
+                |p: &RcLocal| Block(vec![declare(p, Literal::Nil.into()), record("props", p)]);
+            let block = Block(vec![If::new(
+                Literal::Boolean(true).into(),
+                child(&a),
+                child(&b),
+            )
+            .into()]);
+            refine_final_names(
+                &block,
+                Options {
+                    dont_reuse_var: unique,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(a.to_string(), "props");
+            assert_eq!(b.to_string(), if unique { "props2" } else { "props" });
+        }
+        let a = local("p");
+        let inner = local("props");
+        let block = function(
+            vec![a.clone()],
+            vec![
+                Call::new(global("props2"), vec![]).into(),
+                Return::new(vec![closure(vec![inner], Block(vec![record("props", &a)]))]).into(),
+            ],
+        );
+        run(&block);
+        assert_eq!(a.to_string(), "props3");
+    }
+
+    #[test]
+    fn static_module_key_frees_lowercase_parameter_name() {
+        let key = local("children");
+        let parameter = local("p");
+        let path = Index {
+            node_origin: Default::default(),
+            left: Box::new(global("script")),
+            right: Box::new(text("Children")),
+        }
+        .into();
+        let body = vec![
+            assertion(parameter.clone().into(), "Expected `children`"),
+            Return::new(vec![Table::new(vec![(
+                Some(key.clone().into()),
+                parameter.clone().into(),
+            )])
+            .into()])
+            .into(),
+        ];
+        let block = Block(vec![
+            declare(&key, Call::new(global("require"), vec![path]).into()),
+            Return::new(vec![closure(vec![parameter.clone()], Block(body))]).into(),
+        ]);
+        run(&block);
+        assert_eq!(key.to_string(), "Children");
+        assert_eq!(parameter.to_string(), "children");
+    }
+
+    #[test]
+    fn resolved_local_calls_connect_only_immutable_exact_positions() {
+        for dynamic in [false, true] {
+            let helper = local("helper");
+            let parameter = local("p");
+            let argument = local("p2");
+            let call = Call::new(
+                if dynamic {
+                    global("helper")
+                } else {
+                    helper.clone().into()
+                },
+                vec![argument.clone().into()],
+            );
+            let block = function(
+                vec![argument.clone()],
+                vec![
+                    declare(
+                        &helper,
+                        closure(
+                            vec![parameter.clone()],
+                            Block(vec![record("props", &parameter)]),
+                        ),
+                    ),
+                    call.into(),
+                ],
+            );
+            let report = run(&block);
+            // Unresolved, the argument only compacts once the helper's `p`
+            // became `props`.
+            assert_eq!(argument.to_string(), if dynamic { "p" } else { "props" });
+            assert!(
+                dynamic
+                    || report.bindings.iter().any(|b| b
+                        .candidates
+                        .iter()
+                        .any(|c| c.reason == "resolved_local_call_argument"))
+            );
+        }
+    }
+
+    #[test]
+    fn budget_exhaustion_is_atomic_and_multiple_declarations_are_unknown() {
+        let p = local("p");
+        let block = function(
+            vec![p.clone()],
+            vec![record("props", &p), record("props", &p)],
+        );
+        for options in [
+            Options {
+                node_budget: 4,
+                ..Default::default()
+            },
+            Options {
+                binding_budget: 0,
+                ..Default::default()
+            },
+            Options {
+                depth_budget: 0,
+                ..Default::default()
+            },
+        ] {
+            let report = refine_final_names(&block, options);
+            assert!(report.budget_exhausted);
+            assert_eq!(report.renamed, 0);
+            assert_eq!(p.to_string(), "p");
+        }
+        let block = Block(vec![
+            declare(&p, Literal::Nil.into()),
+            declare(&p, Literal::Nil.into()),
+            record("props", &p),
+        ]);
+        let report = run(&block);
+        assert_eq!(p.to_string(), "p");
+        assert_eq!(report.bindings[0].status, "unknown_owner");
+    }
+
+    #[test]
+    fn implicit_setlist_global_and_external_references_are_reserved() {
+        let p = local("p");
+        let target = local("target");
+        let external = local("tbl");
+        let block = function(
+            vec![p.clone()],
+            vec![
+                assertion(p.clone().into(), "Expected `table`"),
+                crate::SetList::new(target.clone(), 1, vec![], Some(crate::VarArg {}.into())).into(),
+                Return::new(vec![external.into()]).into(),
+            ],
+        );
+        run(&block);
+        // A builtin's spelling reads as its alternative, and the undeclared
+        // `tbl` is reserved everywhere.
+        assert_eq!(p.to_string(), "tbl2");
+        // The open SETLIST prints `table.pack`: an alias counted from `table`
+        // keeps its counter.
+        let alias = counted("table2", "table");
+        let block = Block(vec![
+            declare(&alias, global("table")),
+            crate::SetList::new(target, 1, vec![], Some(crate::VarArg {}.into())).into(),
+            Return::new(vec![alias.clone().into()]).into(),
+        ]);
+        run(&block);
+        assert_eq!(alias.to_string(), "table2");
+    }
+}

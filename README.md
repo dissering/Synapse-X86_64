@@ -1,6 +1,6 @@
 # Synapse X (x86-64)
 
-Windows x86-64 Synapse X: a Rust executor with a modified Luau environment and the V3 `syn` / `syn.crypt` libraries, the built-in Synapse v2.7 Luau decompiler, and a Svelte 5 + Tauri 2 desktop UI rendered in WebView2. The UI lives in `ui-tauri`; it is the only UI.
+Windows x86-64 Synapse X: a Rust executor with a modified Luau environment and the V3 `syn` / `syn.crypt` libraries, the built-in Synapse Decompiler v3, and a Svelte 5 + Tauri 2 desktop UI rendered in WebView2. The UI lives in `ui-tauri`; it is the only UI.
 
 ## Download
 

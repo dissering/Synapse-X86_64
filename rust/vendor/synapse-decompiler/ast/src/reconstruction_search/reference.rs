@@ -4,7 +4,7 @@
 use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, marker::PhantomData, rc::Rc};
 use serde::Serialize;
 
-pub const PC_LIMIT: usize = 200_000;
+pub const PC_LIMIT: usize = 1_000_000;
 pub const REGION_LIMIT: usize = 8192;
 const OWNERS_PER_LINE: usize = 16;
 
@@ -86,3 +86,31 @@ pub fn report() -> (Vec<Region>, bool) {
     STATE.with(|s| { let state = s.borrow(); (state.regions.clone(), state.truncated) })
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn line_pc_regions_prioritize_but_keep_every_rival_and_restore_scope() {
+        let _scope = enter(vec![vec![Some(8), Some(9), Some(9), None], vec![Some(9)], vec![Some(30)]]);
+        for (id, proto) in [(101, 0), (201, 1), (301, 2)] { register_function(id, proto); }
+        assert_eq!(prioritize(&[2, 1], Some(101), |i| i * 100 + 101), vec![1, 2]);
+        let (regions, truncated) = report();
+        assert!(!truncated);
+        assert!(regions.iter().any(|r| r.caller_prototype == 0 && r.helper_prototype == 1 && r.start_pc == 1 && r.end_pc_exclusive == 3));
+        {
+            let _nested = enter(vec![]);
+            assert_eq!(prioritize(&[2, 1], Some(101), |i| i * 100 + 101), vec![2, 1]);
+        }
+        assert_eq!(prioritize(&[2, 1], Some(101), |i| i * 100 + 101), vec![1, 2]);
+    }
+    #[test]
+    fn missing_or_over_budget_lines_fall_back_to_structural_order() {
+        let _scope = enter(vec![vec![None; PC_LIMIT + 1]]);
+        assert!(report().1);
+        assert_eq!(prioritize(&[3, 1, 2], None, |i| i), vec![3, 1, 2]);
+        let _nested = enter_truncated();
+        assert!(report().1);
+        assert!(report().0.is_empty());
+        assert_eq!(prioritize(&[3, 1, 2], None, |i| i), vec![3, 1, 2]);
+    }
+}

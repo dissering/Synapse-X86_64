@@ -127,6 +127,7 @@ fn dc_stmt(statement: &Statement) -> Statement {
         Statement::MethodCall(method_call) => Statement::MethodCall(dc_method_call(method_call)),
         Statement::Return(r#return) => Statement::Return(Return {
             node_origin: Default::default(),
+            site: r#return.site,
             values: r#return.values.iter().map(dc_rvalue).collect(),
         }),
         Statement::If(r#if) => Statement::If(If {
@@ -622,6 +623,16 @@ fn trailing_continue_only(cont: &[Statement]) -> bool {
     matches!(cont.last(), Some(Statement::Continue(_))) && !seq_needs_loop(&cont[..cont.len() - 1])
 }
 
+/// The value an assignment gives the local `next` branches on.
+fn constant_condition(statement: &Statement, next: &Statement) -> Option<bool> {
+    let (Statement::Assign(assign), Statement::If(branch)) = (statement, next) else { return None };
+    match (&assign.left[..], &assign.right[..], &branch.condition) {
+        ([LValue::Local(local)], [RValue::Literal(Literal::Boolean(value))], RValue::Local(condition))
+            if condition == local => Some(*value),
+        _ => None,
+    }
+}
+
 // Tail duplication can leave `x = <bool>` immediately followed by `if x then ...`,
 // where the condition is now constant. Replace such an `if` with the branch that
 // actually runs, dropping the dead one. Pure cleanup — the assignment is kept in
@@ -641,26 +652,14 @@ fn fold_constant_conditions(block: &mut Block) {
         }
     }
 
-    let mut out: Vec<Statement> = Vec::with_capacity(block.0.len());
-    let mut it = std::mem::take(&mut block.0).into_iter().peekable();
+    let Some(first) = block.0.windows(2).position(|pair| constant_condition(&pair[0], &pair[1]).is_some()) else {
+        return;
+    };
+    let mut it = block.0.split_off(first).into_iter().peekable();
+    let out = &mut block.0;
     while let Some(s) = it.next() {
         // Is `s` a `x = <bool>` whose value the next `if x` tests?
-        let taken: Option<bool> = match &s {
-            Statement::Assign(a) if a.left.len() == 1 && a.right.len() == 1 => {
-                match (a.left.first(), a.right.first()) {
-                    (Some(LValue::Local(x)), Some(RValue::Literal(Literal::Boolean(b)))) => {
-                        match it.peek() {
-                            Some(Statement::If(f)) if matches!(&f.condition, RValue::Local(y) if y == x) => {
-                                Some(*b)
-                            }
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
+        let taken = it.peek().and_then(|next| constant_condition(&s, next));
         out.push(s);
         let Some(b) = taken else { continue };
 
@@ -681,7 +680,6 @@ fn fold_constant_conditions(block: &mut Block) {
             out.extend(std::mem::take(&mut branch.lock().0));
         }
     }
-    block.0 = out;
 }
 
 fn collect_goto_targets(block: &Block, out: &mut FxHashSet<String>) {
@@ -2297,4 +2295,867 @@ pub fn hoist_locals_for_gotos(block: &mut Block) {
     block.0 = rebuilt;
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BinaryOperation, Closure, Function, GenericForInit, Global, Local};
+    use by_address::ByAddress;
 
+    fn local(name: &str) -> RcLocal {
+        RcLocal::new(Local::new(Some(name.to_string())))
+    }
+
+    fn global(name: &str) -> RValue {
+        RValue::Global(Global::from(name))
+    }
+
+    fn bool_lit(value: bool) -> RValue {
+        RValue::Literal(Literal::Boolean(value))
+    }
+
+    fn string_lit(value: &str) -> RValue {
+        RValue::Literal(Literal::String(value.as_bytes().to_vec()))
+    }
+
+    fn local_value(local: &RcLocal) -> RValue {
+        RValue::Local(local.clone())
+    }
+
+    fn assign(local: &RcLocal, value: RValue) -> Statement {
+        Assign::new(vec![LValue::Local(local.clone())], vec![value]).into()
+    }
+
+    fn goto(label: &str) -> Statement {
+        crate::Goto::new(label.into()).into()
+    }
+
+    fn label(label: &str) -> Statement {
+        crate::Label(label.into()).into()
+    }
+
+    fn print(local: &RcLocal) -> Statement {
+        Call::new(global("print"), vec![local_value(local)]).into()
+    }
+
+    #[test]
+    fn final_invariant_rejects_unlowered_loop_markers() {
+        let generator = local("generator");
+        let state = local("state");
+        let control = local("control");
+        let block = Block(vec![GenericForInit::new(generator, state, control).into()]);
+
+        assert!(block_has_unlowered_control(&block));
+        assert!(function_tree_has_unlowered_control(&block));
+    }
+
+    fn contains_goto_or_label(stmts: &[Statement]) -> bool {
+        stmts.iter().any(|statement| match statement {
+            Statement::Goto(_) | Statement::Label(_) => true,
+            Statement::If(r#if) => {
+                contains_goto_or_label(&r#if.then_block.lock().0)
+                    || contains_goto_or_label(&r#if.else_block.lock().0)
+            }
+            Statement::While(r#while) => contains_goto_or_label(&r#while.block.lock().0),
+            Statement::Repeat(repeat) => contains_goto_or_label(&repeat.block.lock().0),
+            Statement::NumericFor(numeric_for) => {
+                contains_goto_or_label(&numeric_for.block.lock().0)
+            }
+            Statement::GenericFor(generic_for) => {
+                contains_goto_or_label(&generic_for.block.lock().0)
+            }
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn reloops_infinite_while_shared_tail_with_hit_flag() {
+        let stage = local("stage");
+        let key = local("key");
+        let entry = local("entry");
+
+        let break_condition = RValue::Unary(Unary {
+            node_origin: Default::default(),
+            value: Box::new(local_value(&stage)),
+            operation: crate::UnaryOperation::Not,
+        });
+        let hit_condition = RValue::Binary(Binary {
+            node_origin: Default::default(),
+            left: Box::new(local_value(&entry)),
+            right: Box::new(bool_lit(true)),
+            operation: BinaryOperation::Equal,
+        });
+        let nested_for = GenericFor::new(
+            vec![key, entry.clone()],
+            vec![global("pairs")],
+            Block(vec![
+                If::new(
+                    hit_condition,
+                    vec![assign(&stage, bool_lit(false)), goto("tail")].into(),
+                    Block::default(),
+                )
+                .into(),
+            ]),
+        );
+
+        let mut block = Block(vec![
+            While::new(
+                bool_lit(true),
+                Block(vec![
+                    If::new(
+                        break_condition,
+                        vec![Break {}.into()].into(),
+                        Block::default(),
+                    )
+                    .into(),
+                    assign(&stage, string_lit("intervening")),
+                    label("tail"),
+                    print(&stage),
+                ]),
+            )
+            .into(),
+            nested_for.into(),
+            print(&stage),
+            assign(&stage, string_lit("fallback")),
+            goto("tail"),
+        ]);
+
+        assert_eq!(structure_loop_entry_gotos(&mut block), 1);
+        assert!(
+            !contains_goto_or_label(&block.0),
+            "shared-tail reloop should remove labels and gotos:\n{}",
+            block
+        );
+
+        let Statement::While(r#while) = &block.0[0] else {
+            panic!("expected while after reloop:\n{}", block);
+        };
+        let body = r#while.block.lock();
+        let Statement::If(replaced_break) = &body.0[0] else {
+            panic!(
+                "expected original break guard to receive fallback region:\n{}",
+                block
+            );
+        };
+        let then_body = replaced_break.then_block.lock();
+        assert_eq!(
+            then_body.0.len(),
+            5,
+            "replacement should be reset flag, fallback search, guarded suffix, tail copy, continue:\n{}",
+            block
+        );
+        let Statement::Assign(reset_hit) = &then_body.0[0] else {
+            panic!("expected hit flag reset before fallback search:\n{}", block);
+        };
+        let [LValue::Local(hit_local)] = reset_hit.left.as_slice() else {
+            panic!("hit flag reset should assign a local:\n{}", block);
+        };
+        assert!(
+            matches!(reset_hit.right.as_slice(), [RValue::Literal(
+                Literal::Boolean(false)
+            )]),
+            "hit flag must reset before each replacement execution:\n{}",
+            block
+        );
+
+        let Statement::GenericFor(rewritten_for) = &then_body.0[1] else {
+            panic!(
+                "expected fallback search loop inside break branch:\n{}",
+                block
+            );
+        };
+        let for_body = rewritten_for.block.lock();
+        let Statement::If(hit_if) = &for_body.0[0] else {
+            panic!("expected hit branch inside fallback loop:\n{}", block);
+        };
+        let hit_then = hit_if.then_block.lock();
+        assert!(
+            matches!(
+                &hit_then.0[1],
+                Statement::Assign(assign)
+                    if matches!(assign.left.as_slice(), [LValue::Local(local)] if local == hit_local)
+                        && matches!(assign.right.as_slice(), [RValue::Literal(Literal::Boolean(true))])
+            ) && matches!(&hit_then.0[2], Statement::Break(_)),
+            "target goto should become hit-flag assignment plus break:\n{}",
+            block
+        );
+
+        let Statement::If(fallback_if) = &then_body.0[2] else {
+            panic!(
+                "expected fallback suffix to be guarded by hit flag:\n{}",
+                block
+            );
+        };
+        let guarded_suffix = fallback_if.then_block.lock();
+        assert!(
+            matches!(guarded_suffix.0.as_slice(), [
+                Statement::Call(_),
+                Statement::Assign(_)
+            ]),
+            "hit flag must guard every statement skipped by the original goto:\n{}",
+            block
+        );
+        assert!(
+            !matches!(
+                &fallback_if.condition,
+                RValue::Unary(Unary { value, operation: crate::UnaryOperation::Not, .. })
+                    if matches!(&**value, RValue::Local(local) if local == &stage)
+            ),
+            "fallback guard must use a dedicated hit flag, not the payload local:\n{}",
+            block
+        );
+        assert!(
+            matches!(&then_body.0[3], Statement::Call(_))
+                && matches!(&then_body.0[4], Statement::Continue(_)),
+            "break replacement must jump to a duplicated tail instead of falling through pre-label statements:\n{}",
+            block
+        );
+        assert!(
+            matches!(&body.0[1], Statement::Assign(_)) && matches!(&body.0[2], Statement::Call(_)),
+            "non-break path must keep the pre-label statement before the original tail:\n{}",
+            block
+        );
+    }
+
+    #[test]
+    fn does_not_reloop_conditional_while_shared_tail() {
+        let stage = local("stage");
+        let mut block = Block(vec![
+            While::new(
+                global("running"),
+                Block(vec![
+                    If::new(
+                        global("done"),
+                        vec![Break {}.into()].into(),
+                        Block::default(),
+                    )
+                    .into(),
+                    label("tail"),
+                    print(&stage),
+                ]),
+            )
+            .into(),
+            assign(&stage, string_lit("fallback")),
+            goto("tail"),
+        ]);
+
+        assert_eq!(structure_loop_entry_gotos(&mut block), 0);
+        assert!(
+            contains_goto_or_label(&block.0),
+            "conditional loops must not be rewritten by the infinite-loop-only pass"
+        );
+        simplify_gotos(&mut block);
+        assert!(contains_goto_or_label(&block.0));
+
+        // Production ordering: declarations first, then the irreducible
+        // dispatcher.  `stage` must be declared outside its synthetic while so
+        // the fallback assignment survives the state transition to `tail`.
+        let block = Arc::new(Mutex::new(block));
+        crate::local_declarations::LocalDeclarer::default()
+            .declare_locals(block.clone(), &FxHashSet::default());
+        hoist_locals_for_gotos(&mut block.lock());
+        structure_irreducible_dispatchers(&mut block.lock());
+        let block = Arc::try_unwrap(block).unwrap().into_inner();
+        assert!(
+            !contains_goto_or_label(&block.0),
+            "the complete pass must still eliminate the guarded loop edge:\n{}",
+            block
+        );
+        let rendered = block.to_string();
+        assert!(rendered.contains("controlFlowState"), "{}", rendered);
+        assert_eq!(rendered.matches("print(stage)").count(), 1, "{}", rendered);
+        assert_eq!(
+            rendered.matches("stage = \"fallback\"").count(),
+            1,
+            "{}",
+            rendered
+        );
+        let Statement::Assign(declaration) = &block.0[0] else {
+            panic!(
+                "dispatcher locals must be declared before the loop:\n{}",
+                block
+            );
+        };
+        assert!(declaration.prefix && declaration.right.is_empty());
+        assert!(
+            declaration
+                .left
+                .iter()
+                .any(|left| matches!(left, LValue::Local(local) if local == &stage)),
+            "stage must persist across dispatcher iterations:\n{}",
+            block
+        );
+        let mut named = block;
+        crate::name_locals::name_locals(&mut named, true);
+        let named = named.to_string();
+        assert!(named.contains("controlFlowState"), "{}", named);
+        assert!(named.contains("controlFlowJumped"), "{}", named);
+    }
+
+    #[test]
+    fn irreducible_dispatcher_uses_fresh_names_after_local_naming() {
+        let user = local("controlFlowState");
+        let mut block = Block(vec![
+            assign(&user, RValue::Literal(Literal::Number(7.0))),
+            goto("A"),
+            label("A"),
+            assign(&user, RValue::Literal(Literal::Number(8.0))),
+            goto("B"),
+            label("B"),
+            Return::new(vec![local_value(&user)]).into(),
+        ]);
+
+        let changes = structure_irreducible_dispatchers(&mut block);
+        assert!(changes > 0, "expected a direct irreducible dispatcher:\n{block}");
+        let rendered = block.to_string();
+        assert!(
+            rendered.contains("controlFlowState_2"),
+            "synthetic state must avoid the user's controlFlowState binding:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("controlFlowState = 7")
+                || rendered.contains("controlFlowState = 8"),
+            "user binding must remain distinct from the dispatcher state:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn does_not_reloop_region_with_enclosing_loop_control() {
+        let stage = local("stage");
+        let mut block = Block(vec![
+            While::new(
+                bool_lit(true),
+                Block(vec![
+                    If::new(
+                        global("done"),
+                        vec![Break {}.into()].into(),
+                        Block::default(),
+                    )
+                    .into(),
+                    label("tail"),
+                    print(&stage),
+                ]),
+            )
+            .into(),
+            If::new(
+                global("outer_done"),
+                vec![Break {}.into()].into(),
+                Block::default(),
+            )
+            .into(),
+            assign(&stage, string_lit("fallback")),
+            goto("tail"),
+        ]);
+
+        assert_eq!(structure_loop_entry_gotos(&mut block), 0);
+        assert!(
+            contains_goto_or_label(&block.0),
+            "regions with enclosing-loop break/continue must not be moved into the inner loop"
+        );
+    }
+
+    #[test]
+    fn does_not_reloop_when_tail_jumps_to_entry_label() {
+        let stage = local("stage");
+        let mut block = Block(vec![
+            While::new(
+                bool_lit(true),
+                Block(vec![
+                    If::new(
+                        global("done"),
+                        vec![Break {}.into()].into(),
+                        Block::default(),
+                    )
+                    .into(),
+                    label("tail"),
+                    If::new(global("again"), vec![goto("tail")].into(), Block::default()).into(),
+                    print(&stage),
+                ]),
+            )
+            .into(),
+            assign(&stage, string_lit("fallback")),
+            goto("tail"),
+        ]);
+
+        assert_eq!(structure_loop_entry_gotos(&mut block), 0);
+        assert!(
+            contains_goto_or_label(&block.0),
+            "tail that still jumps to its entry label must keep the label"
+        );
+    }
+
+    #[test]
+    fn does_not_reloop_region_with_labels_to_duplicate() {
+        let stage = local("stage");
+        let mut block = Block(vec![
+            While::new(
+                bool_lit(true),
+                Block(vec![
+                    If::new(
+                        global("done"),
+                        vec![Break {}.into()].into(),
+                        Block::default(),
+                    )
+                    .into(),
+                    label("tail"),
+                    print(&stage),
+                ]),
+            )
+            .into(),
+            label("fallback"),
+            assign(&stage, string_lit("fallback")),
+            goto("tail"),
+        ]);
+
+        assert_eq!(structure_loop_entry_gotos(&mut block), 0);
+        assert!(
+            contains_goto_or_label(&block.0),
+            "fallback regions with labels must not be duplicated into break sites"
+        );
+    }
+
+    #[test]
+    fn structures_large_forward_tail_without_duplication() {
+        let mut then_block = Block(vec![goto("tail")]);
+        let mut block = Block(vec![
+            If::new(
+                global("skip"),
+                std::mem::take(&mut then_block),
+                Block::default(),
+            )
+            .into(),
+            print(&local("before_tail")),
+            label("tail"),
+        ]);
+        for _ in 0..=MAX_DUP_SIZE {
+            block.0.push(print(&local("tail_value")));
+        }
+
+        simplify_gotos(&mut block);
+
+        assert!(
+            !contains_goto_or_label(&block.0),
+            "large forward tails must use a guard rather than leak goto:\n{}",
+            block
+        );
+        assert_eq!(
+            block.to_string().matches("print(tail_value)").count(),
+            MAX_DUP_SIZE + 1,
+            "the large tail must not be duplicated:\n{}",
+            block
+        );
+    }
+
+    #[test]
+    fn forward_escape_propagates_out_of_nested_loops() {
+        let nested = While::new(
+            global("running"),
+            Block(vec![
+                If::new(global("skip"), vec![goto("tail")].into(), Block::default()).into(),
+            ]),
+        );
+        let mut block = Block(vec![
+            NumericFor::new(
+                Literal::Number(1.0).into(),
+                Literal::Number(10.0).into(),
+                Literal::Number(1.0).into(),
+                local("i"),
+                Block(vec![nested.into()]),
+            )
+            .into(),
+            print(&local("skipped")),
+            label("tail"),
+            print(&local("kept")),
+        ]);
+
+        structure_forward_gotos(&mut block);
+        let mut targets = FxHashSet::default();
+        collect_goto_targets(&block, &mut targets);
+        remove_dead_labels(&mut block, &targets);
+
+        assert!(
+            !contains_goto_or_label(&block.0),
+            "the escape flag must propagate through every nested loop:\n{}",
+            block
+        );
+        assert_eq!(block.to_string().matches("print(skipped)").count(), 1);
+        assert_eq!(block.to_string().matches("print(kept)").count(), 1);
+    }
+
+    #[test]
+    fn final_invariant_descends_into_closures() {
+        let function = Arc::new(Mutex::new(Function {
+            body: Block(vec![goto("inside"), label("inside")]),
+            ..Function::default()
+        }));
+        let block = Block(vec![
+            Return::new(vec![RValue::Closure(Closure {
+                node_origin: Default::default(),
+                function: ByAddress(function),
+                upvalues: Vec::new(),
+            })])
+            .into(),
+        ]);
+
+        assert!(!block_has_goto_or_label(&block));
+        assert!(function_tree_has_goto_or_label(&block));
+    }
+
+    #[test]
+    fn structures_single_entry_backward_edge_as_loop() {
+        let mut block = Block(vec![
+            label("head"),
+            print(&local("body")),
+            If::new(global("again"), vec![goto("head")].into(), Block::default()).into(),
+            print(&local("tail")),
+        ]);
+
+        simplify_gotos(&mut block);
+
+        assert!(
+            !contains_goto_or_label(&block.0),
+            "a single-entry back-edge must become a structured loop:\n{}",
+            block
+        );
+        assert!(matches!(block.0.first(), Some(Statement::While(_))));
+        assert_eq!(block.to_string().matches("print(body)").count(), 1);
+        assert_eq!(block.to_string().matches("print(tail)").count(), 1);
+    }
+
+    #[test]
+    fn backward_restart_propagates_out_of_nested_loop() {
+        let nested = GenericFor::new(
+            vec![local("item")],
+            vec![global("items")],
+            Block(vec![
+                If::new(global("again"), vec![goto("head")].into(), Block::default()).into(),
+            ]),
+        );
+        let mut block = Block(vec![
+            label("head"),
+            nested.into(),
+            print(&local("after_loop")),
+        ]);
+
+        simplify_gotos(&mut block);
+
+        assert!(
+            !contains_goto_or_label(&block.0),
+            "restart must propagate through the nested generic-for:\n{}",
+            block
+        );
+        assert_eq!(block.to_string().matches("print(after_loop)").count(), 1);
+    }
+
+    #[test]
+    fn exhausted_for_shared_tail_resumes_at_outside_continuation() {
+        let mut block = Block(vec![
+            GenericFor::new(
+                vec![local("item")],
+                vec![global("items")],
+                Block(vec![
+                    If::new(
+                        global("stop"),
+                        vec![Break {}.into()].into(),
+                        Block::default(),
+                    )
+                    .into(),
+                    label("tail"),
+                    print(&local("item")),
+                ]),
+            )
+            .into(),
+            goto("tail"),
+            Return::default().into(),
+        ]);
+
+        simplify_gotos(&mut block);
+
+        assert!(!contains_goto_or_label(&block.0), "{}", block);
+        let rendered = block.to_string();
+        assert_eq!(rendered.matches("print(item)").count(), 2, "{}", rendered);
+        assert!(matches!(block.0.last(), Some(Statement::Return(_))));
+    }
+
+    #[test]
+    fn for_tail_is_not_copied_from_a_source_before_its_owner_loop() {
+        let mut block = Block(vec![
+            goto("tail"),
+            GenericFor::new(
+                vec![local("item")],
+                vec![global("items")],
+                Block(vec![label("tail"), print(&local("item"))]),
+            )
+            .into(),
+            Return::default().into(),
+        ]);
+
+        simplify_gotos(&mut block);
+
+        assert!(
+            contains_goto_or_label(&block.0),
+            "source-side exhaustion must be proven before removing the synthetic for back-edge:\n{}",
+            block
+        );
+        assert_eq!(block.to_string().matches("print(item)").count(), 1);
+    }
+
+    #[test]
+    fn generated_labels_skip_reserved_names_across_fixpoints() {
+        let mut reserved = FxHashSet::default();
+        reserved.insert("dup1".to_string());
+        let mut fixer = GotoFixer {
+            continuations: FxHashMap::default(),
+            continue_owner: FxHashMap::default(),
+            exhausted_for_tail: FxHashSet::default(),
+            reserved_labels: reserved,
+            fresh_counter: 0,
+            loop_counter: 0,
+        };
+        let mut sequence = vec![label("original")];
+        fixer.relabel_fresh(&mut sequence);
+        assert!(matches!(&sequence[0], Statement::Label(label) if label.0 == "dup2"));
+
+        let mut counter = 0;
+        let mut reserved = FxHashSet::default();
+        reserved.insert("after1".to_string());
+        assert_eq!(
+            fresh_generated_label("after", &mut counter, &mut reserved),
+            "after2"
+        );
+    }
+
+    #[test]
+    fn dispatcher_replays_enclosing_break_and_continue() {
+        let body = Block(vec![
+            label("a"),
+            If::new(global("to_b"), vec![goto("b")].into(), Block::default()).into(),
+            Break {}.into(),
+            label("b"),
+            If::new(global("to_a"), vec![goto("a")].into(), Block::default()).into(),
+            Continue {}.into(),
+        ]);
+        let mut root = Block(vec![While::new(global("running"), body).into()]);
+
+        simplify_gotos(&mut root);
+        let root = Arc::new(Mutex::new(root));
+        crate::local_declarations::LocalDeclarer::default()
+            .declare_locals(root.clone(), &FxHashSet::default());
+        hoist_locals_for_gotos(&mut root.lock());
+        structure_irreducible_dispatchers(&mut root.lock());
+        let root = Arc::try_unwrap(root).unwrap().into_inner();
+
+        assert!(!contains_goto_or_label(&root.0), "{}", root);
+        let Statement::While(outer) = &root.0[0] else {
+            panic!("expected original enclosing loop:\n{}", root);
+        };
+        let outer_body = outer.block.lock();
+        assert!(
+            outer_body.0.iter().any(|statement| matches!(
+                statement,
+                Statement::If(node)
+                    if matches!(node.then_block.lock().0.as_slice(), [Statement::Break(_)])
+            )),
+            "encoded break must be replayed after the dispatcher:\n{}",
+            root
+        );
+        assert!(
+            outer_body.0.iter().any(|statement| matches!(
+                statement,
+                Statement::If(node)
+                    if matches!(node.then_block.lock().0.as_slice(), [Statement::Continue(_)])
+            )),
+            "encoded continue must be replayed after the dispatcher:\n{}",
+            root
+        );
+    }
+
+    #[test]
+    fn dispatcher_never_consumes_label_targeted_from_parent_scope() {
+        let child = Block(vec![
+            label("a"),
+            If::new(global("to_b"), vec![goto("b")].into(), Block::default()).into(),
+            label("b"),
+            If::new(global("to_a"), vec![goto("a")].into(), Block::default()).into(),
+            Break {}.into(),
+        ]);
+        let mut root = Block(vec![While::new(global("running"), child).into(), goto("a")]);
+
+        assert_eq!(structure_irreducible_dispatchers(&mut root), 0);
+        assert!(
+            contains_goto_or_label(&root.0),
+            "an open child region must remain intact for an outer structurer or the final fail-closed gate:\n{}",
+            root
+        );
+        let Statement::While(loop_node) = &root.0[0] else {
+            panic!("expected original loop")
+        };
+        assert!(matches!(
+            loop_node.block.lock().0.first(),
+            Some(Statement::Label(label)) if label.0 == "a"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod invariant_query_reference {
+    use super::*;
+pub fn function_tree_has_goto_or_label(block: &Block) -> bool {
+    fn value_has_goto(value: &RValue, visited: &mut FxHashSet<usize>) -> bool {
+        if let RValue::Closure(closure) = value {
+            let address = Arc::as_ptr(&closure.function.0) as usize;
+            return visited.insert(address)
+                && tree_block_has_goto(&closure.function.lock().body, visited);
+        }
+        value
+            .rvalues()
+            .into_iter()
+            .any(|child| value_has_goto(child, visited))
+    }
+
+    fn tree_block_has_goto(block: &Block, visited: &mut FxHashSet<usize>) -> bool {
+        for statement in &block.0 {
+            if matches!(statement, Statement::Goto(_) | Statement::Label(_))
+                || crate::deinline::stmt_rvalues(statement)
+                    .into_iter()
+                    .any(|value| value_has_goto(value, visited))
+            {
+                return true;
+            }
+            let nested = match statement {
+                Statement::If(node) => {
+                    tree_block_has_goto(&node.then_block.lock(), visited)
+                        || tree_block_has_goto(&node.else_block.lock(), visited)
+                }
+                Statement::While(node) => tree_block_has_goto(&node.block.lock(), visited),
+                Statement::Repeat(node) => tree_block_has_goto(&node.block.lock(), visited),
+                Statement::NumericFor(node) => tree_block_has_goto(&node.block.lock(), visited),
+                Statement::GenericFor(node) => tree_block_has_goto(&node.block.lock(), visited),
+                _ => false,
+            };
+            if nested {
+                return true;
+            }
+        }
+        false
+    }
+
+    tree_block_has_goto(block, &mut FxHashSet::default())
+}
+
+/// Complete-function-tree variant of [`block_has_unlowered_control`].
+/// Closure bodies are visited and de-duplicated because a closure can be
+/// referenced from several places in the surrounding AST.
+pub fn function_tree_has_unlowered_control(block: &Block) -> bool {
+    fn value_has_unlowered(value: &RValue, visited: &mut FxHashSet<usize>) -> bool {
+        if let RValue::Closure(closure) = value {
+            let address = Arc::as_ptr(&closure.function.0) as usize;
+            return visited.insert(address)
+                && tree_block_has_unlowered(&closure.function.lock().body, visited);
+        }
+        value
+            .rvalues()
+            .into_iter()
+            .any(|child| value_has_unlowered(child, visited))
+    }
+
+    fn tree_block_has_unlowered(block: &Block, visited: &mut FxHashSet<usize>) -> bool {
+        for statement in &block.0 {
+            if matches!(
+                statement,
+                Statement::NumForInit(_)
+                    | Statement::NumForNext(_)
+                    | Statement::GenericForInit(_)
+                    | Statement::GenericForNext(_)
+            ) {
+                return true;
+            }
+
+            // `deinline::stmt_rvalues` also includes expressions embedded in
+            // index l-values, which `Traverse::rvalues` intentionally exposes
+            // only as direct expression roots.  Inspect both sets so a marker
+            // hidden in a closure cannot evade the final invariant.
+            if crate::deinline::stmt_rvalues(statement)
+                .into_iter()
+                .any(|value| value_has_unlowered(value, visited))
+                || statement
+                    .rvalues()
+                    .into_iter()
+                    .any(|value| value_has_unlowered(value, visited))
+            {
+                return true;
+            }
+
+            let nested = match statement {
+                Statement::If(node) => {
+                    tree_block_has_unlowered(&node.then_block.lock(), visited)
+                        || tree_block_has_unlowered(&node.else_block.lock(), visited)
+                }
+                Statement::While(node) => tree_block_has_unlowered(&node.block.lock(), visited),
+                Statement::Repeat(node) => tree_block_has_unlowered(&node.block.lock(), visited),
+                Statement::NumericFor(node) => {
+                    tree_block_has_unlowered(&node.block.lock(), visited)
+                }
+                Statement::GenericFor(node) => {
+                    tree_block_has_unlowered(&node.block.lock(), visited)
+                }
+                _ => false,
+            };
+            if nested {
+                return true;
+            }
+        }
+        false
+    }
+
+    tree_block_has_unlowered(block, &mut FxHashSet::default())
+}
+
+
+    #[test]
+    fn allocation_free_invariants_match_legacy_selector_domains_and_aliases() {
+        let local = RcLocal::new(crate::Local::new(Some("local".into())));
+        for terminal in 0..4 {
+            for location in 0..12 {
+                let body = match terminal {
+                    0 => Block::default(),
+                    1 => Block(vec![crate::Label::from("target").into()]),
+                    2 => Block(vec![crate::Goto(crate::Label::from("target")).into()]),
+                    _ => Block(vec![crate::NumForInit::new(local.clone(), local.clone(), local.clone()).into()]),
+                };
+                let function = Arc::new(Mutex::new(crate::Function { body, ..Default::default() }));
+                let closure = || -> RValue { crate::Closure { node_origin: Default::default(),
+                    function: by_address::ByAddress(function.clone()), upvalues: vec![] }.into() };
+                let statement: Statement = match location {
+                    0 => Return::new(vec![closure()]).into(),
+                    1 => Assign::new(vec![Index::new(closure(), Literal::Nil.into()).into()], vec![]).into(),
+                    2 => Assign::new(vec![Index::new(Literal::Nil.into(), closure()).into()], vec![]).into(),
+                    3 => Call::new(closure(), vec![closure()]).into(),
+                    4 => Return::new(vec![Table::new(vec![(Some(closure()), closure())]).into()]).into(),
+                    5 => Return::new(vec![crate::IfExpression::new(closure(), closure(), closure()).into()]).into(),
+                    6 => SetList::new(local.clone(), 1, vec![closure()], Some(closure())).into(),
+                    7 => NumericFor::new(closure(), Literal::Nil.into(), Literal::Nil.into(), local.clone(), Block::default()).into(),
+                    8 => GenericFor::new(vec![local.clone()], vec![closure()], Block::default()).into(),
+                    9 => If::new(Literal::Boolean(true).into(), Block(vec![Return::new(vec![closure()]).into()]), Block::default()).into(),
+                    10 => crate::NumForInit { counter: (local.clone().into(), closure()),
+                        limit: (local.clone().into(), Literal::Nil.into()), step: (local.clone().into(), Literal::Nil.into()) }.into(),
+                    _ => Return::new(vec![Select::Call(Call::new(closure(), vec![closure()])).into()]).into(),
+                };
+                let block = Block(vec![statement]);
+                let owners = Arc::strong_count(&function);
+                assert_eq!(super::function_tree_has_goto_or_label(&block), function_tree_has_goto_or_label(&block),
+                    "goto terminal {terminal}, location {location}");
+                assert_eq!(super::function_tree_has_unlowered_control(&block), function_tree_has_unlowered_control(&block),
+                    "marker terminal {terminal}, location {location}");
+                assert_eq!(super::function_tree_has_residual_control(&block),
+                    function_tree_has_goto_or_label(&block) || function_tree_has_unlowered_control(&block),
+                    "residual terminal {terminal}, location {location}");
+                assert_eq!(Arc::strong_count(&function), owners);
+                // Re-query after publication must observe the new child state;
+                // neither implementation may retain a cross-query cache.
+                function.lock().body = Block(vec![crate::Label::from("published").into()]);
+                assert_eq!(super::function_tree_has_goto_or_label(&block), function_tree_has_goto_or_label(&block));
+                assert_eq!(super::function_tree_has_unlowered_control(&block), function_tree_has_unlowered_control(&block));
+            }
+        }
+    }
+}

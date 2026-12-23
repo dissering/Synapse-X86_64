@@ -10,33 +10,50 @@
 
 use rustc_hash::FxHashSet;
 
-use crate::{Assign, Block, LValue, Literal, RValue, RcLocal, Select, Statement, Traverse};
+use crate::{Assign, Block, LValue, Literal, RValue, RcLocal, Select, Statement};
+use crate::local_producers::{Ledger, Pass, Role};
 
 const MAX_ACTIVE_LOCALS: usize = 200;
 
 pub fn materialize_call_assignment_receivers(block: &mut Block) {
-    let mut context = FunctionContext::new(block, 0);
-    materialize_block(block, &mut context);
+    materialize_with_report(block, false);
 }
 
-struct FunctionContext {
+/// A receiver binding is a new name for a call result. Tracking a snapshot
+/// never gives it the identity of a source declaration or SSA definition.
+pub fn materialize_with_report(block: &mut Block, record: bool) -> Option<Pass> {
+    let mut ledger = record.then(Ledger::default);
+    crate::functions::each(block, |body, parameters| {
+        if body.any_statement(&mut |statement| receiver_call(statement).is_some()) {
+            let mut context = FunctionContext::new(body, parameters.len(), ledger.as_mut());
+            materialize_block(body, &mut context);
+        }
+    });
+    let ledger = ledger?;
+    let introduced_locals = ledger.records.len() + ledger.omitted_records;
+    (introduced_locals > 0).then_some(Pass {
+        pass: "call_receivers",
+        rewrite_model: "assignment-receiver-snapshot-v1",
+        introduced_locals,
+        ledger,
+    })
+}
+
+struct FunctionContext<'a> {
     local_headroom: usize,
     reserved: FxHashSet<String>,
+    ledger: Option<&'a mut Ledger>,
 }
 
-impl FunctionContext {
+impl<'a> FunctionContext<'a> {
     /// Only a receiver rewrite mints a local, and rewriting never creates a
-    /// receiver call in the same function. The name snapshot precedes nested
-    /// closure rewrites, so it is taken eagerly, but only when it can be used.
-    fn new(block: &mut Block, parameter_count: usize) -> Self {
+    /// receiver call in the same function. The name snapshot precedes the
+    /// rewrites of the functions below.
+    fn new(block: &mut Block, parameter_count: usize, ledger: Option<&'a mut Ledger>) -> Self {
         let mut reserved = FxHashSet::default();
-        let mut local_headroom = 0;
-        if block.any_statement(&mut |statement| receiver_call(statement).is_some()) {
-            crate::rehoist_constants::collect_reserved_identifiers(block, &mut reserved);
-            let declared = count_declared_locals(block);
-            local_headroom = MAX_ACTIVE_LOCALS.saturating_sub(parameter_count + declared);
-        }
-        Self { local_headroom, reserved }
+        crate::rehoist_constants::collect_reserved_identifiers(block, &mut reserved);
+        let local_headroom = MAX_ACTIVE_LOCALS.saturating_sub(parameter_count + count_declared_locals(block));
+        Self { local_headroom, reserved, ledger }
     }
 
     fn fresh_receiver(&mut self, hint: Option<String>) -> Option<RcLocal> {
@@ -80,7 +97,7 @@ fn count_declared_locals(block: &Block) -> usize {
         .sum()
 }
 
-fn materialize_block(block: &mut Block, context: &mut FunctionContext) {
+fn materialize_block(block: &mut Block, context: &mut FunctionContext<'_>) {
     let mut index = 0;
     while index < block.0.len() {
         materialize_nested_in_statement(&mut block.0[index], context);
@@ -95,6 +112,9 @@ fn materialize_block(block: &mut Block, context: &mut FunctionContext) {
         };
         let call = take_receiver_call(&mut block.0[index], &local)
             .expect("receiver shape was checked immediately before mutation");
+        if let Some(ledger) = &mut context.ledger {
+            ledger.record(&local, Role::EvaluationSnapshot);
+        }
         let mut declaration = Assign::new(vec![LValue::Local(local)], vec![call]);
         declaration.prefix = true;
         block.0.insert(index, declaration.into());
@@ -102,21 +122,7 @@ fn materialize_block(block: &mut Block, context: &mut FunctionContext) {
     }
 }
 
-fn materialize_nested_in_statement(statement: &mut Statement, context: &mut FunctionContext) {
-    let mut functions = Vec::new();
-    statement.post_traverse_rvalues(&mut |value| -> Option<()> {
-        if let RValue::Closure(closure) = value {
-            functions.push(closure.function.clone());
-        }
-        None
-    });
-    for function in functions {
-        let mut function = function.lock();
-        let parameter_count = function.parameters.len();
-        let mut nested_context = FunctionContext::new(&mut function.body, parameter_count);
-        materialize_block(&mut function.body, &mut nested_context);
-    }
-
+fn materialize_nested_in_statement(statement: &mut Statement, context: &mut FunctionContext<'_>) {
     match statement {
         Statement::If(node) => {
             materialize_block(&mut node.then_block.lock(), context);
@@ -216,26 +222,140 @@ fn callee_name(value: &RValue) -> Option<String> {
 }
 
 fn sanitize_hint(raw: &str) -> Option<String> {
-    const KEYWORDS: &[&str] = &[
-        "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto", "if",
-        "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
-    ];
-    let mut chars = raw
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
-        .collect::<Vec<_>>();
-    if chars.is_empty() {
-        return None;
-    }
-    crate::name_spelling::lower_camel_in_place(&mut chars);
-    if chars[0].is_ascii_digit() {
-        chars.insert(0, '_');
-    }
-    let name: String = chars.into_iter().collect();
-    if name == "_" || name == "self" || KEYWORDS.contains(&name.as_str()) {
-        None
-    } else {
-        Some(name)
-    }
+    use crate::name_spelling::{IdentifierCase, sanitize_with_case};
+    sanitize_with_case(raw, IdentifierCase::LowerCamel)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{materialize_call_assignment_receivers, MAX_ACTIVE_LOCALS};
+    use crate::{
+        Assign, Block, Call, Global, Index, LValue, Literal, Local, RValue, RcLocal, Statement,
+        Table,
+    };
+
+    fn local(name: &str) -> RcLocal {
+        RcLocal::new(Local::new(Some(name.to_string())))
+    }
+
+    fn local_value(local: &RcLocal) -> RValue {
+        RValue::Local(local.clone())
+    }
+
+    fn string(value: &str) -> RValue {
+        RValue::Literal(Literal::String(value.as_bytes().to_vec()))
+    }
+
+    #[test]
+    fn restores_named_local_for_call_rooted_property_assignment() {
+        let theme = local("theme");
+        let image_label = local("imageLabel");
+        let call = Call::new(
+            RValue::Index(Index::new(local_value(&theme), string("titleText"))),
+            vec![RValue::Table(Table::default())],
+        );
+        let mut block = Block(vec![Assign::new(
+            vec![LValue::Index(Index::new(
+                RValue::Call(call),
+                string("Parent"),
+            ))],
+            vec![local_value(&image_label)],
+        )
+        .into()]);
+
+        let pass = super::materialize_with_report(&mut block, true).unwrap();
+        assert_eq!(pass.introduced_locals, 1);
+        let Statement::Assign(decl) = &block.0[0] else { panic!() };
+        let LValue::Local(binding) = &decl.left[0] else { panic!() };
+        assert_eq!(pass.ledger.records[0].binding_id, format!("b{}", binding.stable_id()));
+        assert_eq!(
+            block.to_string(),
+            "local titleText = theme.titleText({})\ntitleText.Parent = imageLabel"
+        );
+        let once = block.to_string();
+        assert!(super::materialize_with_report(&mut block, true).is_none());
+        assert_eq!(block.to_string(), once);
+    }
+
+    #[test]
+    fn keeps_metatable_configuration_inline() {
+        let object = local("object");
+        let receiver = Call::new(RValue::Global(Global::from("getmetatable")), vec![local_value(&object)]);
+        let mut block = Block(vec![Assign::new(
+            vec![LValue::Index(Index::new(RValue::Select(crate::Select::Call(receiver)), string("__index")))],
+            vec![local_value(&object)],
+        )
+        .into()]);
+        let before = block.to_string();
+
+        materialize_call_assignment_receivers(&mut block);
+
+        assert_eq!(block.to_string(), before);
+        assert_eq!(before, "getmetatable(object).__index = object");
+    }
+
+    #[test]
+    fn names_receiver_after_the_produced_value() {
+        let create_label = local("createLabel");
+        let peek = local("peek");
+        let data = local("data");
+        let label = Call::new(local_value(&create_label), vec![string("Title")]);
+        let state = Call::new(local_value(&peek), vec![RValue::Index(Index::new(local_value(&data), string("PlayerData")))]);
+        let mut block = Block(vec![
+            Assign::new(
+                vec![LValue::Index(Index::new(RValue::Call(label), string("TextSize")))],
+                vec![RValue::Literal(Literal::Number(12.0))],
+            )
+            .into(),
+            Assign::new(
+                vec![LValue::Index(Index::new(RValue::Call(state), string("Coins")))],
+                vec![RValue::Literal(Literal::Number(0.0))],
+            )
+            .into(),
+        ]);
+
+        materialize_call_assignment_receivers(&mut block);
+
+        assert_eq!(
+            block.to_string(),
+            "local label = createLabel(\"Title\")\nlabel.TextSize = 12\nlocal playerData = peek(data.PlayerData)\nplayerData.Coins = 0"
+        );
+    }
+
+    #[test]
+    fn does_not_add_receiver_local_without_register_headroom() {
+        let mut statements = (0..MAX_ACTIVE_LOCALS)
+            .map(|index| {
+                let local = local(&format!("value{index}"));
+                let mut declaration = Assign::new(
+                    vec![LValue::Local(local)],
+                    vec![RValue::Literal(Literal::Number(index as f64))],
+                );
+                declaration.prefix = true;
+                declaration.into()
+            })
+            .collect::<Vec<_>>();
+        statements.push(
+            Assign::new(
+                vec![LValue::Index(Index::new(
+                    Call::new(RValue::Global(Global::from("makeInstance")), vec![]).into(),
+                    string("Parent"),
+                ))],
+                vec![RValue::Literal(Literal::Nil)],
+            )
+            .into(),
+        );
+        let mut block = Block(statements);
+
+        materialize_call_assignment_receivers(&mut block);
+
+        assert_eq!(block.0.len(), MAX_ACTIVE_LOCALS + 1);
+        let Statement::Assign(assign) = block.0.last().unwrap() else {
+            panic!()
+        };
+        let LValue::Index(index) = &assign.left[0] else {
+            panic!()
+        };
+        assert!(matches!(index.left.as_ref(), RValue::Call(_)));
+    }
+}

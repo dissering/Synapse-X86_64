@@ -102,14 +102,29 @@ function radius(value: unknown): number {
 /** Accepts whatever settings.bin or an older backend handed over. */
 export function normalizeTheme(value: unknown): ThemeSettings {
 	const record = value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+	const backgroundPath = typeof record.backgroundPath === 'string' ? record.backgroundPath : '';
+	// Pre-v3 files had no surface sliders; they auto-faded the shell and
+	// panels while a background was set, so keep that look as the default.
+	const legacyForm = backgroundPath ? 40 : 100;
+	const legacyPanel = backgroundPath ? 60 : 100;
+	const opacity = (key: string, fallback: number) =>
+		record[key] === undefined ? fallback : percent(record[key], fallback);
 	return {
-		backgroundPath: typeof record.backgroundPath === 'string' ? record.backgroundPath : '',
+		backgroundPath,
 		backgroundOpacity: percent(record.backgroundOpacity, DEFAULT_THEME_SETTINGS.backgroundOpacity),
 		dimColor: hexColor(record.dimColor, DEFAULT_THEME_SETTINGS.dimColor),
 		dimOpacity: percent(record.dimOpacity, DEFAULT_THEME_SETTINGS.dimOpacity),
 		accentColor: hexColor(record.accentColor, DEFAULT_THEME_SETTINGS.accentColor),
 		textColor: hexColor(record.textColor, DEFAULT_THEME_SETTINGS.textColor),
-		cornerRadius: radius(record.cornerRadius)
+		cornerRadius: radius(record.cornerRadius),
+		formOpacity: opacity('formOpacity', legacyForm),
+		topbarOpacity: opacity('topbarOpacity', legacyPanel),
+		panelOpacity: opacity('panelOpacity', legacyPanel),
+		buttonOpacity: opacity('buttonOpacity', 100),
+		listOpacity: opacity('listOpacity', 100),
+		tabOpacity: opacity('tabOpacity', 100),
+		inputOpacity: opacity('inputOpacity', 100),
+		editorOpacity: opacity('editorOpacity', 100)
 	};
 }
 
@@ -136,9 +151,22 @@ export function backgroundKind(path: string): BackgroundKind {
 
 function withAlpha(value: string, alpha: number): string {
 	if (alpha >= 1) return value;
+	if (alpha < 0) alpha = 0;
+	const hex = /^#([0-9a-f]{6})$/i.exec(value.trim());
+	if (hex) {
+		const number = Number.parseInt(hex[1], 16);
+		const red = (number >> 16) & 0xff;
+		const green = (number >> 8) & 0xff;
+		const blue = number & 0xff;
+		return `rgba(${red}, ${green}, ${blue}, ${alpha.toFixed(3)})`;
+	}
 	const match = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(value);
 	if (!match) return value;
 	return `rgba(${match[1]}, ${match[2]}, ${match[3]}, ${alpha.toFixed(3)})`;
+}
+
+function alphaPercent(value: number): number {
+	return Math.min(100, Math.max(0, value)) / 100;
 }
 
 /** Moves a #rrggbb colour towards white (positive) or black (negative). */
@@ -182,15 +210,6 @@ class ThemeStore {
 		return this.user.backgroundPath.length > 0;
 	}
 
-	/** Panels stay legible over media, so they never go fully transparent. */
-	get panelAlpha(): number {
-		return this.hasBackground ? 0.6 : 1;
-	}
-
-	get shellAlpha(): number {
-		return this.hasBackground ? 0.4 : 1;
-	}
-
 	/** Writes the user theme onto :root as CSS custom properties. */
 	apply() {
 		if (typeof document === 'undefined') return;
@@ -199,8 +218,14 @@ class ThemeStore {
 		root.setProperty('--theme-accent', user.accentColor);
 		root.setProperty('--theme-text', user.textColor);
 		root.setProperty('--theme-radius', `${user.cornerRadius}px`);
-		root.setProperty('--theme-panel-alpha', String(this.panelAlpha));
-		root.setProperty('--theme-shell-alpha', String(this.shellAlpha));
+		root.setProperty('--theme-panel-alpha', String(alphaPercent(user.panelOpacity)));
+		root.setProperty('--theme-shell-alpha', String(alphaPercent(user.formOpacity)));
+		root.setProperty('--theme-topbar-alpha', String(alphaPercent(user.topbarOpacity)));
+		root.setProperty('--theme-button-alpha', String(alphaPercent(user.buttonOpacity)));
+		root.setProperty('--theme-list-alpha', String(alphaPercent(user.listOpacity)));
+		root.setProperty('--theme-editor-opacity', String(alphaPercent(user.editorOpacity)));
+		root.setProperty('--theme-tab-alpha', String(alphaPercent(user.tabOpacity)));
+		root.setProperty('--theme-input-alpha', String(alphaPercent(user.inputOpacity)));
 		if (user.accentColor !== DEFAULT_THEME_SETTINGS.accentColor) {
 			root.setProperty('--button-hover', user.accentColor);
 			root.setProperty('--button-press', shadeHex(user.accentColor, -0.25));
@@ -274,12 +299,28 @@ class ThemeStore {
 			variables['--button-press'] = shadeHex(user.accentColor, -0.25);
 		}
 
-		const panelAlpha = this.panelAlpha;
-		const shellAlpha = this.shellAlpha;
-		variables['--form-bg'] = withAlpha(variables['--form-bg'], shellAlpha);
-		variables['--topbar-bg'] = withAlpha(variables['--topbar-bg'], panelAlpha);
+		const formAlpha = alphaPercent(user.formOpacity);
+		const topbarAlpha = alphaPercent(user.topbarOpacity);
+		const panelAlpha = alphaPercent(user.panelOpacity);
+		const buttonAlpha = alphaPercent(user.buttonOpacity);
+		const listAlpha = alphaPercent(user.listOpacity);
+		const tabAlpha = alphaPercent(user.tabOpacity);
+		const inputAlpha = alphaPercent(user.inputOpacity);
+		variables['--form-bg'] = withAlpha(variables['--form-bg'], formAlpha);
+		variables['--topbar-bg'] = withAlpha(variables['--topbar-bg'], topbarAlpha);
 		variables['--panel-bg'] = withAlpha(variables['--panel-bg'], panelAlpha);
 		variables['--main-panel-bg'] = withAlpha(variables['--main-panel-bg'], panelAlpha);
+		variables['--button-bg'] = withAlpha(variables['--button-bg'], buttonAlpha);
+		variables['--list-bg'] = withAlpha(variables['--list-bg'], listAlpha);
+		variables['--tab-bg'] = withAlpha(variables['--tab-bg'], tabAlpha);
+		variables['--tab-item-bg'] = withAlpha('#6f6f6f', tabAlpha);
+		variables['--tab-item-selected'] = withAlpha('#818181', tabAlpha);
+		variables['--tab-item-hover'] = withAlpha('#787878', tabAlpha);
+		variables['--tab-add-color'] = withAlpha('#454545', tabAlpha);
+		variables['--combo-bg'] = withAlpha(variables['--combo-bg'], inputAlpha);
+		variables['--textbox-bg'] = withAlpha(variables['--textbox-bg'], inputAlpha);
+		variables['--rich-bg'] = withAlpha(variables['--rich-bg'], inputAlpha);
+		variables['--editor-opacity'] = String(alphaPercent(user.editorOpacity));
 		return variables;
 	}
 

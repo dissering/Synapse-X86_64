@@ -52,7 +52,7 @@ pub(crate) fn pattern(function: &Function) -> Option<RValue> {
     let params = function.parameters.iter().cloned().collect();
     let mut budget = MAX_NODES;
     // The helper's own locals are registers no closure of its body shares.
-    let result = return_tree(&function.body.0, Some(&params), &mut budget, 0, &|_| false)?;
+    let result = return_tree(&function.body.0, Some(&params), &mut budget, 0, Some(&|_| false))?;
     // Reconstruction requires an argument for every parameter. An unused
     // parameter cannot bind from this pattern, so this is not a callable
     // candidate and must not veto the optional loop-synthesis pass either.
@@ -72,7 +72,7 @@ fn return_tree(
     params: Option<&FxHashSet<RcLocal>>,
     budget: &mut usize,
     depth: usize,
-    captured: &dyn Fn(&RcLocal) -> bool,
+    captured: Option<&dyn Fn(&RcLocal) -> bool>,
 ) -> Option<RValue> {
     if depth > 8 {
         return None;
@@ -105,7 +105,7 @@ fn return_tree(
             let destination = Statement::Return(crate::Return::new(vec![result.clone()]));
             // A let is substituted exactly once and only at an evaluation slot
             // it can reach. This preserves metamethod order and skipped arms.
-            if !crate::evaluation_order::can_sink(&destination, local, &assign.right[0], &|read: &RcLocal| captured(read)) {
+            if captured.is_some_and(|captured| !crate::evaluation_order::can_sink(&destination, local, &assign.right[0], &|read: &RcLocal| captured(read))) {
                 return None;
             }
             fn substitute(value: &mut RValue, local: &RcLocal, replacement: &RValue) {
@@ -170,9 +170,14 @@ fn assigned_result(stmts: &[Statement], result: &RcLocal, params: Option<&FxHash
 /// shares (`captures`): a let does not sink past a read of one that code may
 /// change.
 pub(super) fn region(statements: &[Statement], captures: &crate::deinline_safety::CaptureSafety) -> Option<RValue> {
+    region_under(statements, Some(&|local| !captures.stable(&RValue::Local(local.clone()))))
+}
+
+/// [`region`] wherever the captures let it be one (`None`).
+pub(super) fn region_under(statements: &[Statement], captured: Option<&dyn Fn(&RcLocal) -> bool>) -> Option<RValue> {
     if statements.is_empty() || statements.len() > 8 { return None; }
     let mut budget = MAX_NODES;
-    return_tree(statements, None, &mut budget, 0, &|local| !captures.stable(&RValue::Local(local.clone())))
+    return_tree(statements, None, &mut budget, 0, captured)
 }
 
 fn allowed(value: &RValue, params: Option<&FxHashSet<RcLocal>>, budget: &mut usize) -> bool {
@@ -288,3 +293,63 @@ fn strip_not(condition: &RValue) -> (&RValue, bool) {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Block;
+
+    #[test]
+    fn unused_parameters_do_not_create_unmatchable_helper_candidates() {
+        let value = crate::RcLocal::new(crate::Local::new(Some("value".into())));
+        let unused = crate::RcLocal::new(crate::Local::new(Some("unused".into())));
+        let mut expression: RValue = value.clone().into();
+        for factor in [2.0, 3.0, 4.0] {
+            expression = crate::Binary::new(expression, Literal::Number(factor).into(), BinaryOperation::Mul).into();
+        }
+        let mut function = Function {
+            bytecode_proto_id: Some(0), name: Some("calculate".into()),
+            parameters: vec![value, unused],
+            body: Block(vec![crate::Return::new(vec![expression]).into()]),
+            ..Default::default()
+        };
+        assert!(pattern(&function).is_none());
+        function.parameters.pop();
+        assert!(pattern(&function).is_some());
+    }
+
+    #[test]
+    fn node_and_attempt_budgets_fail_closed() {
+        let safety = AttemptBudget::default();
+        for _ in 0..MAX_ATTEMPTS {
+            assert!(safety.spend_attempt());
+        }
+        assert!(!safety.spend_attempt());
+        assert!(!safety.spend_attempt());
+        let mut value = RValue::Literal(Literal::Number(1.0));
+        for _ in 0..MAX_NODES {
+            value = crate::Unary {
+                node_origin: Default::default(),
+                value: Box::new(value),
+                operation: UnaryOperation::Negate,
+            }
+            .into();
+        }
+        let mut budget = MAX_NODES;
+        assert!(!allowed(&value, None, &mut budget));
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn refuses_literals_formatted_as_environment_lookups() {
+        for number in [
+            std::f64::consts::PI,
+            -std::f64::consts::PI,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ] {
+            let mut budget = MAX_NODES;
+            assert!(!allowed(&Literal::Number(number).into(), None, &mut budget));
+        }
+    }
+}

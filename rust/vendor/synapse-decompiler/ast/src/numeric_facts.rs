@@ -46,8 +46,8 @@ fn number_result(value: &RValue, numbers: &FxHashSet<RcLocal>) -> bool {
 }
 
 #[cfg(test)]
-fn collect_reference(block: &Block, usage: &FxHashMap<RcLocal, crate::inline_temps::Usage>) -> FxHashSet<RcLocal> {
-    fn visit(block: &Block, usage: &FxHashMap<RcLocal, crate::inline_temps::Usage>, numbers: &mut FxHashSet<RcLocal>) {
+fn collect_reference(block: &Block, usage: &crate::inline_temps::Usages) -> FxHashSet<RcLocal> {
+    fn visit(block: &Block, usage: &crate::inline_temps::Usages, numbers: &mut FxHashSet<RcLocal>) {
         for statement in &block.0 {
             if let Statement::Assign(assign) = statement
                 && assign.prefix && !assign.parallel && assign.left.len() == 1 && assign.right.len() == 1
@@ -106,9 +106,9 @@ fn dependencies(value: &RValue, locals: &mut Vec<RcLocal>, remaining: &mut usize
     }
 }
 
-pub(crate) fn collect(block: &Block, usage: &FxHashMap<RcLocal, crate::inline_temps::Usage>) -> FxHashSet<RcLocal> {
-    fn candidates(block: &Block, usage: &FxHashMap<RcLocal, crate::inline_temps::Usage>, out: &mut Vec<(RcLocal, Vec<RcLocal>)>) {
-        for statement in &block.0 {
+pub(crate) fn collect(block: &Block, usage: &crate::inline_temps::Usages) -> FxHashSet<RcLocal> {
+    fn candidates(body: &Block, usage: &crate::inline_temps::Usages, out: &mut Vec<(RcLocal, Vec<RcLocal>)>) {
+        body.any_statement(&mut |statement| {
             if let Statement::Assign(assign) = statement
                 && assign.prefix && !assign.parallel && assign.left.len() == 1 && assign.right.len() == 1
                 && let LValue::Local(local) = &assign.left[0]
@@ -122,24 +122,11 @@ pub(crate) fn collect(block: &Block, usage: &FxHashMap<RcLocal, crate::inline_te
             if let Statement::NumericFor(loop_) = statement
                 && usage.get(&loop_.counter).is_some_and(|usage| usage.writes == 1)
             { out.push((loop_.counter.clone(), Vec::new())); }
-            crate::inline_temps::collect_closures_in_statement(statement, &mut |closure| {
-                candidates(&closure.function.lock().body, usage, out);
-            });
-            match statement {
-                Statement::If(branch) => {
-                    candidates(&branch.then_block.lock(), usage, out);
-                    candidates(&branch.else_block.lock(), usage, out);
-                }
-                Statement::NumericFor(loop_) => candidates(&loop_.block.lock(), usage, out),
-                Statement::GenericFor(loop_) => candidates(&loop_.block.lock(), usage, out),
-                Statement::While(loop_) => candidates(&loop_.block.lock(), usage, out),
-                Statement::Repeat(loop_) => candidates(&loop_.block.lock(), usage, out),
-                _ => {}
-            }
-        }
+            false
+        });
     }
     let mut nodes = Vec::new();
-    candidates(block, usage, &mut nodes);
+    crate::functions::each_ref(block, |body| candidates(body, usage, &mut nodes));
     let mut waiting: FxHashMap<RcLocal, Vec<usize>> = FxHashMap::default();
     let mut missing = Vec::with_capacity(nodes.len());
     let mut pending = BTreeSet::new();
@@ -167,3 +154,50 @@ pub(crate) fn collect(block: &Block, usage: &FxHashMap<RcLocal, crate::inline_te
     numbers
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Assign, Binary, Global, If, Local, Unary};
+
+    #[test]
+    fn numeric_dependency_schedule_matches_sixteen_ordered_scans() {
+        for seed in 1..120u64 {
+            let mut random = seed;
+            let mut next = || { random ^= random << 13; random ^= random >> 7; random ^= random << 17; random as usize };
+            let locals: Vec<_> = (0..80).map(|index| RcLocal::new(Local::new(Some(format!("v{index}"))))).collect();
+            let mut block = Block::default();
+            for (index, local) in locals.iter().enumerate() {
+                let read = RValue::Local(locals[next() % locals.len()].clone());
+                let value = match next() % 8 {
+                    0 => Literal::Number(index as f64).into(),
+                    1 => Literal::Number(std::f64::consts::PI).into(),
+                    2 => Unary::new(read, UnaryOperation::Length).into(),
+                    3 => Unary::new(read, UnaryOperation::Negate).into(),
+                    4 => Binary::new(read, Literal::Number(3.0).into(), BinaryOperation::Add).into(),
+                    5 => Binary::new(read, Literal::Number(2.0).into(), BinaryOperation::Equal).into(),
+                    _ => read,
+                };
+                let mut assign = Assign::new(vec![local.clone().into()], vec![value]); assign.prefix = true;
+                if next() % 4 == 0 { block.push(If::new(Global::from("flag").into(), Block(vec![assign.into()]), Block::default()).into()); }
+                else { block.push(assign.into()); }
+            }
+            let usage = crate::inline_temps::collect_usage(&block);
+            assert_eq!(collect(&block, &usage), collect_reference(&block, &usage), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn numeric_dependency_schedule_preserves_backward_round_limit() {
+        let locals: Vec<_> = (0..40).map(|_| RcLocal::default()).collect();
+        let mut block = Block::default();
+        for index in 0..locals.len() {
+            let value = locals.get(index + 1).map_or(Literal::Number(1.0).into(), |local| local.clone().into());
+            let mut assign = Assign::new(vec![locals[index].clone().into()], vec![value]); assign.prefix = true;
+            block.push(assign.into());
+        }
+        let usage = crate::inline_temps::collect_usage(&block);
+        let actual = collect(&block, &usage);
+        assert_eq!(actual.len(), 16);
+        assert_eq!(actual, collect_reference(&block, &usage));
+    }
+}

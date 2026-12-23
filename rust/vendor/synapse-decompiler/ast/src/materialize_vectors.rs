@@ -85,7 +85,9 @@ pub fn materialize_vectors(
         return Err("no local/register or upvalue headroom for the vector constructor binding");
     }
     let constructor = existing.clone().or_else(|| inventory.filter(|_| has_headroom).map(|mut inventory| {
-        crate::rehoist_constants::unique_local("createVector", &mut inventory.reserved)
+        let local = crate::rehoist_constants::unique_local("createVector", &mut inventory.reserved);
+        local.0.lock().4.vector_constructor = true;
+        local
     }));
     let mut context = Context {
         constructor,
@@ -158,6 +160,88 @@ pub(crate) fn register_bound(value: &RValue) -> usize {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Local;
+
+    #[test]
+    fn wide_record_tables_reuse_registers_and_reserve_the_constructor_name() {
+        let mut fields: Vec<_> = (0..1000)
+            .map(|i| {
+                (
+                    Some(Literal::String(format!("field{i}").into_bytes()).into()),
+                    Literal::Number(i as f64).into(),
+                )
+            })
+            .collect();
+        fields.push((
+            Some(Literal::String(b"vector".to_vec()).into()),
+            Literal::Vector(0.1, -0.0, 1.0).into(),
+        ));
+        fields.push((
+            Some(Literal::String(b"global".to_vec()).into()),
+            Global(b"createVector".to_vec()).into(),
+        ));
+        let mut body = Block(vec![
+            crate::Return::new(vec![crate::Table::new(fields).into()]).into(),
+        ]);
+        let report = materialize_vectors(&mut body).unwrap().unwrap();
+        assert_eq!(report.introduced_locals, 1);
+        let text = body.to_string();
+        assert!(
+            text.starts_with("local createVector_2 = vector.create"),
+            "{text}"
+        );
+        assert!(text.contains("createVector_2(0.1, -0, 1)"), "{text}");
+        assert!(text.contains("global = createVector"), "{text}");
+    }
+
+    #[test]
+    fn the_chunks_own_constructor_binding_is_reused() {
+        let alias = RcLocal::new(Local::new(Some("createVector".to_string())));
+        let mut declaration = Assign::new(vec![alias.into()], vec![vector_create()]);
+        declaration.prefix = true;
+        let mut body = Block(vec![
+            declaration.into(),
+            crate::Return::new(vec![Literal::Vector(1.0, 2.0, 3.0).into()]).into(),
+        ]);
+        let report = materialize_vectors(&mut body).unwrap().unwrap();
+        assert_eq!(report.introduced_locals, 0);
+        let text = body.to_string();
+        assert_eq!(text.matches("vector.create").count(), 1, "{text}");
+        assert!(text.contains("return createVector(1, 2, 3)"), "{text}");
+    }
+
+    /// 200 top-level locals (Luau's limit), then `return VECTOR`.
+    fn full_frame(mut prefix: Vec<Statement>) -> Block {
+        for i in 0..200 {
+            let mut declaration = Assign::new(
+                vec![RcLocal::new(Local::new(Some(format!("v{i}")))).into()],
+                vec![Literal::Number(i as f64).into()],
+            );
+            declaration.prefix = true;
+            prefix.push(declaration.into());
+        }
+        prefix.push(crate::Return::new(vec![Literal::Vector(0.1, -0.0, 1.0).into()]).into());
+        Block(prefix)
+    }
+
+    #[test]
+    fn without_headroom_a_load_time_constructor_is_called_in_place() {
+        let mut body = full_frame(Vec::new());
+        let report = materialize_vectors(&mut body).unwrap().unwrap();
+        assert_eq!(report.introduced_locals, 0);
+        let text = body.to_string();
+        assert!(text.contains("return vector.create(0.1, -0, 1)"), "{text}");
+        assert!(!text.contains("createVector"), "{text}");
+
+        // The script replaces `vector`: no source spelling is exact.
+        let assignment = Assign::new(vec![crate::LValue::Global(Global(b"vector".to_vec()))], vec![Literal::Nil.into()]);
+        let mut body = full_frame(vec![assignment.into()]);
+        assert!(materialize_vectors(&mut body).is_err());
+    }
+}
 
 /// The chunk's own `local X = vector.create`, which every constant can name
 /// instead of a second binding: a top-level declaration no constant comes

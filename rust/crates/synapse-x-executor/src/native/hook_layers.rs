@@ -574,7 +574,7 @@ fn current_closure(lua_state: usize) -> Option<usize> {
 fn upvalue_id(closure: usize) -> Option<u64> {
     let mut cell = [0u8; TVALUE_STRIDE];
     if !read_raw(closure + C_UPREFS, &mut cell) { return None; }
-    if u32::from_le_bytes(cell[12..16].try_into().ok()?) != TAG_NUMBER { return None; }
+    if u32::from_le_bytes(cell[12..16].try_into().ok()?) & TAG_MASK != TAG_NUMBER { return None; }
     let value = f64::from_bits(u64::from_le_bytes(cell[..8].try_into().ok()?));
     (value >= 0.0 && value <= u64::MAX as f64).then_some(value as u64)
 }
@@ -771,8 +771,13 @@ fn create_proxy(lua_state: usize, backends: Backends, dispatch: u64,
 fn create_native_proxy(lua_state: usize, dispatch: u64,
     environment: Option<usize>) -> Result<usize, usize> {
     let name = c"hook proxy";
+    // The proxy reads its upvalue back by subtracting the layer base, so the
+    // stored id carries the base bits in front of the raw table key.
+    let Some(layer_id) = LAYER_DISPATCH_BASE.checked_add(dispatch) else {
+        return Err(raise(lua_state, "hookfunction could not create the proxy closure"));
+    };
     let Some(proxy) = build_c_closure(lua_state, synapse_hook_proxy_forward, name,
-        &[cell_number(dispatch as f64)]) else {
+        &[cell_number(layer_id as f64)]) else {
         return Err(raise(lua_state, "hookfunction could not create the proxy closure"));
     };
     // The wrapper ran pcall(setfenv, proxy, env); writing the closure's own
@@ -790,8 +795,13 @@ fn create_metamethod(lua_state: usize, backends: Backends, dispatch: u64,
     method: &[u8; TVALUE_STRIDE]) -> Result<usize, usize> {
     if backends.meta_factory == 0 {
         let name = c"hook metamethod";
+        // Meta wrappers strip the meta base off the stored upvalue, matching
+        // the layer map key the table was pushed under.
+        let Some(meta_id) = META_DISPATCH_BASE.checked_add(dispatch) else {
+            return Err(raise(lua_state, "hookfunction could not create the metamethod wrapper"));
+        };
         let Some(wrapper) = build_c_closure(lua_state, synapse_hook_meta_forward, name,
-            &[cell_number(dispatch as f64), *method]) else {
+            &[cell_number(meta_id as f64), *method]) else {
             return Err(raise(lua_state, "hookfunction could not create the metamethod wrapper"));
         };
         keep(lua_state, wrapper);
@@ -854,6 +864,7 @@ fn layer_is_active(target: usize, order: u64) -> bool {
 }
 
 fn api_hookfunction(lua_state: usize, metamethod: bool) -> usize {
+    crate::logging::trace::info(&format!("hook api: enter metamethod={metamethod}"));
     let target = function_at(lua_state, 1);
     let replacement = function_at(lua_state, 2);
     let method = raw_at(lua_state, 3).filter(|cell| tag_of(cell) != TAG_NIL);
@@ -914,8 +925,10 @@ fn api_hookfunction(lua_state: usize, metamethod: bool) -> usize {
         None
     };
     let dispatch = with_hooks(HookTable::reserve_dispatch).unwrap_or(0);
+    crate::logging::trace::info(&format!("hook api: target={target:#x} replacement={replacement:#x} c={} dispatch={dispatch}", is_lclosure(target)));
     let installed = match (metamethod, method) {
         (true, Some(method)) if read_u8(target + CLOSURE_IS_C) == Some(1) => {
+            crate::logging::trace::info("hook api: creating metamethod wrapper");
             match create_metamethod(lua_state, backends, dispatch, &method) {
                 Ok(wrapper) => wrapper,
                 Err(address) => return address,
@@ -923,20 +936,24 @@ fn api_hookfunction(lua_state: usize, metamethod: bool) -> usize {
         },
         _ => replacement,
     };
+    crate::logging::trace::info("hook api: installing target");
     let native_original = match install_target(lua_state, target, installed, backends) {
         Ok(original) => original,
         Err(address) => return address,
     };
+    crate::logging::trace::info(&format!("hook api: installed original={native_original:#x}"));
     if !state_exists {
         write_alias(lua_state, backends.original_aliases, native_original, target);
     }
     let counter = with_hooks(HookTable::next_counter).unwrap_or(0);
     let mut entropy = SplitMix::new(counter ^ (target as u64).rotate_left(17));
     let handle = format_handle(counter, &mut || entropy.next_u16());
+    crate::logging::trace::info("hook api: creating proxy");
     let proxy = match create_proxy(lua_state, backends, dispatch, target_environment) {
         Ok(proxy) => proxy,
         Err(address) => return address,
     };
+    crate::logging::trace::info(&format!("hook api: proxy={proxy:#x}"));
     with_hooks(|table| {
         table.push_layer(target, native_original, target_environment, replacement,
             installed, proxy, handle.clone(), dispatch)
@@ -950,6 +967,7 @@ fn api_hookfunction(lua_state: usize, metamethod: bool) -> usize {
         let _ = call_backend(lua_state, backends.preserve_info, &[cell_function(target)]);
         if let Some(base) = read_ptr(lua_state + LS_BASE) { let _ = write_ptr(lua_state + LS_TOP, base); }
     }
+    crate::logging::trace::info("hook api: pushing results");
     let count = push_function(lua_state, proxy);
     count + push_text(lua_state, &handle)
 }
@@ -1410,9 +1428,11 @@ mod tests {
 
     #[test]
     fn dispatch_ids_stay_inside_their_ranges() {
-        assert!(LAYER_DISPATCH_BASE > u64::from(u32::MAX));
-        assert!(META_DISPATCH_BASE > LAYER_DISPATCH_BASE);
-        assert!((META_DISPATCH_BASE - LAYER_DISPATCH_BASE) >= (1u64 << 32));
+        let layer = std::hint::black_box(LAYER_DISPATCH_BASE);
+        let meta = std::hint::black_box(META_DISPATCH_BASE);
+        assert!(layer > u64::from(u32::MAX));
+        assert!(meta > layer);
+        assert!(meta - layer >= (1u64 << 32));
     }
 
     #[test]

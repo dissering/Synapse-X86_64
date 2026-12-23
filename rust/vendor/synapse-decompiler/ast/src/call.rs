@@ -18,6 +18,9 @@ pub struct Call {
     /// fetch the callee first, so observable argument/callee snapshots must stay
     /// explicit. Not part of equality; rebuilt calls start without it.
     pub callee_after_arguments: bool,
+    /// The first argument came from a register below the call frame.
+    /// A source declaration can survive here even without a line table.
+    pub first_argument_saved: bool,
     /// Actual input FASTCALL builtin id and encoded fallback CALL result count C.
     /// Keep native dispatch/result arity distinct from ordinary CALL and FASTPCALL.
     pub builtin_fastcall: Option<(u8, u8)>,
@@ -71,6 +74,7 @@ impl Call {
             arguments,
             reconstruction_event: 0,
             callee_after_arguments: false,
+            first_argument_saved: false,
             builtin_fastcall: None,
             group_callee: false,
             rebuilt: None,
@@ -90,6 +94,7 @@ impl Call {
             arguments,
             reconstruction_event: self.reconstruction_event,
             callee_after_arguments: self.callee_after_arguments,
+            first_argument_saved: self.first_argument_saved,
             builtin_fastcall: self.builtin_fastcall,
             group_callee: self.group_callee,
             rebuilt: self.rebuilt,
@@ -97,10 +102,18 @@ impl Call {
         }
     }
 
-    pub(crate) fn reconstructed(mut self, producer: crate::call_origins::Kind) -> Self {
+    /// Reintroduce a call only after the bytecode matcher has committed a
+    /// unique helper binding. Registration alone must not create an event.
+    pub fn inferred_helper(binding: RcLocal, prototype: usize, arguments: Vec<RValue>) -> Self {
+        crate::call_origins::register_callee(binding.stable_id(), Some(prototype));
+        Self::new(binding.into(), arguments).reconstructed(crate::call_origins::Kind::StatementDeinline)
+    }
+
+    pub fn reconstructed(mut self, producer: crate::call_origins::Kind) -> Self {
         self.rebuilt = Some(producer);
         if crate::call_origins::enabled() {
             self.node_origin = crate::node_origins::Origin::synthesized(match producer {
+            crate::call_origins::Kind::Inlined => "inlined",
             crate::call_origins::Kind::StatementDeinline => "statement_deinline",
             crate::call_origins::Kind::ExpressionDeinline => "expression_deinline",
             crate::call_origins::Kind::ArithmeticDeinline => "arithmetic_deinline",
@@ -113,8 +126,10 @@ impl Call {
         self
     }
 
-    /// An equivalent call a de-inliner inferred: what the formatter marks
-    /// with a site comment and counts on its helper's definition line.
+    /// A call where the bytecode has the function's code in place of it: what
+    /// the formatter marks with a site comment and counts on its helper's
+    /// definition line. However sure the call is, hooking the function will not
+    /// catch it there, and the comment says so.
     pub fn is_inferred(&self) -> bool {
         self.rebuilt.is_some_and(crate::call_origins::Kind::is_inference)
     }
@@ -131,11 +146,11 @@ has_side_effects!(Call);
 // }
 
 impl Traverse for Call {
-    fn visit_rvalues<'a>(&'a self, visit: &mut dyn FnMut(&'a crate::RValue) -> bool) -> bool {
+    fn visit_rvalues<'a, F: FnMut(&'a crate::RValue) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
         visit(&self.value) && self.arguments.iter().all(visit)
     }
 
-    fn visit_rvalues_mut<'a>(&'a mut self, visit: &mut dyn FnMut(&'a mut crate::RValue) -> bool) -> bool {
+    fn visit_rvalues_mut<'a, F: FnMut(&'a mut crate::RValue) -> bool + ?Sized>(&'a mut self, visit: &mut F) -> bool {
         visit(&mut self.value) && self.arguments.iter_mut().all(visit)
     }
 
@@ -153,7 +168,7 @@ impl Traverse for Call {
 }
 
 impl LocalRw for Call {
-    fn visit_local_reads<'a>(&'a self, visit: &mut dyn FnMut(&'a RcLocal) -> bool) -> bool {
+    fn visit_local_reads<'a, F: FnMut(&'a RcLocal) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
         self.value.visit_local_reads(visit)
             && self.arguments.iter().all(|value| value.visit_local_reads(visit))
     }
@@ -162,7 +177,7 @@ impl LocalRw for Call {
         crate::local::collect_reads(self)
     }
 
-    fn visit_local_reads_mut<'a>(&'a mut self, visit: &mut dyn FnMut(&'a mut RcLocal) -> bool) -> bool {
+    fn visit_local_reads_mut<'a, F: FnMut(&'a mut RcLocal) -> bool + ?Sized>(&'a mut self, visit: &mut F) -> bool {
         self.value.visit_local_reads_mut(visit)
             && self.arguments.iter_mut().all(|value| value.visit_local_reads_mut(visit))
     }
@@ -184,7 +199,8 @@ impl fmt::Display for Call {
             emission_map: None,
             layout_budget: None,
             compact_annotations: false,
-            inferred_calls: Default::default(),
+            output_plan: Default::default(),
+            next_line: None,
         }
         .format_call(self)
     }
@@ -214,11 +230,11 @@ impl MethodCall {
 has_side_effects!(MethodCall);
 
 impl Traverse for MethodCall {
-    fn visit_rvalues<'a>(&'a self, visit: &mut dyn FnMut(&'a crate::RValue) -> bool) -> bool {
+    fn visit_rvalues<'a, F: FnMut(&'a crate::RValue) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
         visit(&self.value) && self.arguments.iter().all(visit)
     }
 
-    fn visit_rvalues_mut<'a>(&'a mut self, visit: &mut dyn FnMut(&'a mut crate::RValue) -> bool) -> bool {
+    fn visit_rvalues_mut<'a, F: FnMut(&'a mut crate::RValue) -> bool + ?Sized>(&'a mut self, visit: &mut F) -> bool {
         visit(&mut self.value) && self.arguments.iter_mut().all(visit)
     }
 
@@ -236,7 +252,7 @@ impl Traverse for MethodCall {
 }
 
 impl LocalRw for MethodCall {
-    fn visit_local_reads<'a>(&'a self, visit: &mut dyn FnMut(&'a RcLocal) -> bool) -> bool {
+    fn visit_local_reads<'a, F: FnMut(&'a RcLocal) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
         self.value.visit_local_reads(visit)
             && self.arguments.iter().all(|value| value.visit_local_reads(visit))
     }
@@ -245,7 +261,7 @@ impl LocalRw for MethodCall {
         crate::local::collect_reads(self)
     }
 
-    fn visit_local_reads_mut<'a>(&'a mut self, visit: &mut dyn FnMut(&'a mut RcLocal) -> bool) -> bool {
+    fn visit_local_reads_mut<'a, F: FnMut(&'a mut RcLocal) -> bool + ?Sized>(&'a mut self, visit: &mut F) -> bool {
         self.value.visit_local_reads_mut(visit)
             && self.arguments.iter_mut().all(|value| value.visit_local_reads_mut(visit))
     }
@@ -267,7 +283,8 @@ impl fmt::Display for MethodCall {
             emission_map: None,
             layout_budget: None,
             compact_annotations: false,
-            inferred_calls: Default::default(),
+            output_plan: Default::default(),
+            next_line: None,
         }
         .format_method_call(self)
     }

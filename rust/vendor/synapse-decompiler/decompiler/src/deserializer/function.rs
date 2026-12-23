@@ -253,9 +253,13 @@ impl Function {
         let (input, line_info_delta) = match has_line_info {
             0 => (input, None),
             _ => {
-                let (input, line_info_delta) =
-                    parse_list_len(input, le_u8, instruction_count)?;
-                (input, Some(line_info_delta))
+                let Some((line_info_delta, input)) = input.split_at_checked(instruction_count) else {
+                    return Err(nom::Err::Failure(nom::error::Error::new(
+                        input,
+                        nom::error::ErrorKind::Count,
+                    )));
+                };
+                (input, Some(line_info_delta.to_vec()))
             }
         };
         let (input, abs_line_info_delta) = match has_line_info {
@@ -376,3 +380,135 @@ impl Function {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{Function, FunctionTypeInfo, TypedLocal};
+
+    #[test]
+    fn parses_type_info_block() {
+        // typeinfo: function sig size=5, 1 upvalue, 2 locals
+        // sig: FUNCTION, 3 params: number, string?, tagged#2
+        let raw = [
+            5u8, 1, 2, // sizes
+            super::LBC_TYPE_FUNCTION, 3, super::LBC_TYPE_NUMBER,
+            super::LBC_TYPE_STRING | super::LBC_TYPE_OPTIONAL_BIT,
+            super::LBC_TYPE_TAGGED_USERDATA_BASE + 2,
+            super::LBC_TYPE_TABLE, // upvalue
+            super::LBC_TYPE_VECTOR, 4, 10, 5, // local: vector in r4, pc 10..15
+            super::LBC_TYPE_BUFFER, 7, 0x80, 0x01, 3, // local: buffer in r7, pc 128..131
+        ];
+        let info = FunctionTypeInfo::parse(&raw).expect("typeinfo");
+        assert_eq!(
+            info.parameter_types,
+            vec![
+                super::LBC_TYPE_NUMBER,
+                super::LBC_TYPE_STRING | super::LBC_TYPE_OPTIONAL_BIT,
+                super::LBC_TYPE_TAGGED_USERDATA_BASE + 2
+            ]
+        );
+        assert_eq!(info.upvalue_types, vec![super::LBC_TYPE_TABLE]);
+        assert_eq!(
+            info.local_types,
+            vec![
+                TypedLocal { type_tag: super::LBC_TYPE_VECTOR, register: 4, start_pc: 10, end_pc: 15 },
+                TypedLocal { type_tag: super::LBC_TYPE_BUFFER, register: 7, start_pc: 128, end_pc: 131 },
+            ]
+        );
+        // Empty block and truncated block.
+        assert!(FunctionTypeInfo::parse(&[]).is_none());
+        assert!(FunctionTypeInfo::parse(&[5, 0, 0, super::LBC_TYPE_FUNCTION, 3]).is_none());
+        // A local count no blob can hold is refused before anything is
+        // allocated for it (2^55 records would abort the process).
+        let mut huge = vec![0, 0];
+        huge.extend(leb128(1 << 55));
+        huge.extend([0; 8]);
+        assert!(FunctionTypeInfo::parse(&huge).is_none());
+        let mut sizes = vec![];
+        sizes.extend(leb128(usize::MAX));
+        sizes.extend([0, 0]);
+        assert!(FunctionTypeInfo::parse(&sizes).is_none());
+    }
+
+    fn leb128(mut value: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                return out;
+            }
+        }
+    }
+
+    #[test]
+    fn parses_debug_locals_and_ordered_upvalue_names() {
+        let mut bytes = vec![3, 0, 2, 0, 0];
+        bytes.extend(leb128(0)); // type info
+        bytes.extend(leb128(1)); // instruction count
+        bytes.extend(0u32.to_le_bytes()); // NOP
+        bytes.extend(leb128(0)); // constants
+        bytes.extend(leb128(0)); // child protos
+        bytes.extend(leb128(12)); // line defined
+        bytes.extend(leb128(1)); // function debug name
+        bytes.push(0); // no line info
+        bytes.push(1); // has debug info
+        bytes.extend(leb128(1)); // local count
+        bytes.extend(leb128(2)); // local name
+        bytes.extend(leb128(0)); // start pc
+        bytes.extend(leb128(1)); // end pc
+        bytes.push(2); // register
+        bytes.extend(leb128(2)); // upvalue count
+        bytes.extend(leb128(3));
+        bytes.extend(leb128(4));
+
+        let (rest, function) = Function::parse(&bytes, 1, 9).expect("function must parse");
+        assert!(rest.is_empty());
+        assert_eq!(function.debug_locals.len(), 1);
+        let local = &function.debug_locals[0];
+        assert_eq!(local.name_index, 2);
+        assert_eq!(local.start_pc, 0);
+        assert_eq!(local.end_pc, 1);
+        assert_eq!(local.register, 2);
+        assert_eq!(function.debug_upvalue_name_indices, vec![3, 4]);
+    }
+
+    #[test]
+    fn rejects_empty_instruction_stream() {
+        let mut bytes = vec![1, 0, 0, 0, 0];
+        bytes.extend(leb128(0)); // type info
+        bytes.extend(leb128(0)); // instruction count
+
+        assert!(Function::parse(&bytes, 1, 9).is_err());
+    }
+
+    #[test]
+    fn rejects_truncated_aux_instruction() {
+        // GETGLOBAL has a two-word encoding, but only its opcode word is present.
+        assert!(Function::parse_instructions([7].into_iter(), 1).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_opcode_without_panicking() {
+        assert!(Function::parse_instructions([96].into_iter(), 1).is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_line_gap() {
+        let mut bytes = vec![1, 0, 0, 0, 0];
+        bytes.extend(leb128(0)); // type info
+        bytes.extend(leb128(1)); // instruction count
+        bytes.extend(0u32.to_le_bytes()); // NOP
+        bytes.extend(leb128(0)); // constants
+        bytes.extend(leb128(0)); // child protos
+        bytes.extend(leb128(0)); // line defined
+        bytes.extend(leb128(0)); // function name
+        bytes.push(1); // has line info
+        bytes.push(u8::MAX); // invalid shift amount
+
+        assert!(Function::parse(&bytes, 1, 9).is_err());
+    }
+}

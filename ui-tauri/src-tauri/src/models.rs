@@ -17,6 +17,15 @@ pub struct ThemeSettings {
     pub text_color: String,
     /// Panel corner radius in pixels; 0 keeps the square WinForms look.
     pub corner_radius: u16,
+    /// Surface opacities, 0-100: 100 is opaque and 0 is clear.
+    pub form_opacity: u8,
+    pub topbar_opacity: u8,
+    pub panel_opacity: u8,
+    pub button_opacity: u8,
+    pub list_opacity: u8,
+    pub tab_opacity: u8,
+    pub input_opacity: u8,
+    pub editor_opacity: u8,
 }
 
 impl Default for ThemeSettings {
@@ -29,6 +38,14 @@ impl Default for ThemeSettings {
             accent_color: "#2c3e4e".to_string(),
             text_color: "#ffffff".to_string(),
             corner_radius: 0,
+            form_opacity: 100,
+            topbar_opacity: 100,
+            panel_opacity: 100,
+            button_opacity: 100,
+            list_opacity: 100,
+            tab_opacity: 100,
+            input_opacity: 100,
+            editor_opacity: 100,
         }
     }
 }

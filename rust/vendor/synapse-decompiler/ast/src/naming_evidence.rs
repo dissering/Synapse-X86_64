@@ -103,3 +103,51 @@ impl Collector {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retains_losing_candidates_and_invalidation() {
+        let mut c = Collector::default();
+        c.register(0x1234, 7);
+        c.record(0x1234, "component", 80, "field", Location::caller());
+        c.record(0x1234, "instance", 41, "type_guard", Location::caller());
+        c.invalidate(0x1234, "conflicting_classes");
+        let r = c.finish(|_| Some(("component".into(), 80)));
+        assert_eq!(r.bindings[0].id, 7);
+        assert_eq!(r.bindings[0].candidates.len(), 2);
+        assert_eq!(r.bindings[0].invalidations, ["conflicting_classes"]);
+    }
+
+    #[test]
+    fn candidate_budget_is_order_independent_and_does_not_truncate_a_name() {
+        let site = Location::caller();
+        let build = |reverse| {
+            let mut c = Collector::default();
+            c.register(1, 9);
+            for i in 0..30 {
+                let n = if reverse { 29 - i } else { i };
+                c.record(1, &format!("role{n}"), n, "role", site);
+            }
+            c.record(1, &"x".repeat(257), 255, "role", site);
+            c.finish(|_| None)
+        };
+        let (a, b) = (build(false), build(true));
+        assert_eq!(a.bindings[0].candidates, b.bindings[0].candidates);
+        assert_eq!(a.bindings[0].candidates.len(), CANDIDATE_LIMIT);
+        assert!(a.bindings[0].truncated);
+        assert_eq!(a.omitted_attempts, 7);
+    }
+
+    #[test]
+    fn binding_budget_uses_stable_identity() {
+        let mut c = Collector::default();
+        for id in (0..BINDING_LIMIT + 3).rev() { c.register(id, id as u64); }
+        let r = c.finish(|_| None);
+        assert!(r.binding_budget_exhausted);
+        assert_eq!(r.bindings.len(), BINDING_LIMIT);
+        assert_eq!(r.bindings[0].id, 0);
+        assert_eq!(r.bindings.last().unwrap().id, BINDING_LIMIT as u64 - 1);
+    }
+}

@@ -350,15 +350,26 @@ pub fn count(name: &'static str, amount: u64) {
 /// declarations, types and implicit storage references are not value nodes.
 /// Child closure bodies are visited once only when the caller owns them.
 pub fn count_nodes(body: &Block, include_closures: bool) -> Nodes {
+    count_nodes_expanded(body, include_closures, |_| None)
+}
+
+/// Count a deferred block as its statements without materializing or
+/// cloning them. Replacements are expanded once per marker.
+pub fn count_nodes_expanded<'a>(
+    body: &Block,
+    include_closures: bool,
+    expansion: impl Fn(&Statement) -> Option<&'a [Statement]>,
+) -> Nodes {
     #[cfg(feature = "phase-allocation-trace")]
     let _allocations = allocation::Suppress::new();
-    struct Census {
+    struct Census<F> {
+        expansion: F,
         nodes: Nodes,
         include_closures: bool,
         closures: BTreeSet<usize>,
         blocks: BTreeSet<usize>,
     }
-    impl Census {
+    impl<'a, F: Fn(&Statement) -> Option<&'a [Statement]>> Census<F> {
         fn room(&mut self, depth: usize) -> bool {
             if depth > DEPTH_LIMIT || self.nodes.statements + self.nodes.values >= NODE_LIMIT as u64
             {
@@ -377,24 +388,33 @@ pub fn count_nodes(body: &Block, include_closures: bool) -> Nodes {
                 self.nodes.incomplete = true;
                 return;
             }
-            for statement in &body.0 {
+            for marker in &body.0 {
                 if !self.room(depth) {
                     break;
                 }
-                self.nodes.statements += 1;
-                for value in crate::deinline::stmt_rvalues(statement) {
-                    self.value(value, depth + 1);
-                }
-                match statement {
-                    Statement::If(node) => {
-                        self.locked_block(&node.then_block, depth + 1);
-                        self.locked_block(&node.else_block, depth + 1);
+                let statements = match (self.expansion)(marker) {
+                    Some(replacement) => replacement,
+                    None => std::slice::from_ref(marker),
+                };
+                for statement in statements {
+                    if !self.room(depth) {
+                        break;
                     }
-                    Statement::While(node) => self.locked_block(&node.block, depth + 1),
-                    Statement::Repeat(node) => self.locked_block(&node.block, depth + 1),
-                    Statement::NumericFor(node) => self.locked_block(&node.block, depth + 1),
-                    Statement::GenericFor(node) => self.locked_block(&node.block, depth + 1),
-                    _ => {}
+                    self.nodes.statements += 1;
+                    for value in crate::deinline::stmt_rvalues(statement) {
+                        self.value(value, depth + 1);
+                    }
+                    match statement {
+                        Statement::If(node) => {
+                            self.locked_block(&node.then_block, depth + 1);
+                            self.locked_block(&node.else_block, depth + 1);
+                        }
+                        Statement::While(node) => self.locked_block(&node.block, depth + 1),
+                        Statement::Repeat(node) => self.locked_block(&node.block, depth + 1),
+                        Statement::NumericFor(node) => self.locked_block(&node.block, depth + 1),
+                        Statement::GenericFor(node) => self.locked_block(&node.block, depth + 1),
+                        _ => {}
+                    }
                 }
             }
             self.blocks.remove(&address);
@@ -432,6 +452,7 @@ pub fn count_nodes(body: &Block, include_closures: bool) -> Nodes {
     let mut census = Census {
         nodes: Nodes::default(),
         include_closures,
+        expansion,
         closures: BTreeSet::new(),
         blocks: BTreeSet::new(),
     };
@@ -439,3 +460,228 @@ pub fn count_nodes(body: &Block, include_closures: bool) -> Nodes {
     census.nodes
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "phase-allocation-trace")]
+    #[test]
+    fn nested_allocation_events_subtract_children_once() {
+        let mut state = State { context: Some(context("allocations")), ..State::default() };
+        let now = Instant::now();
+        let parent = state.begin("parent", now).unwrap();
+        allocation::allocated(11);
+        let child = state.begin("child", now).unwrap();
+        allocation::allocated(17);
+        allocation::reallocated(17, 31);
+        let child = state.finish(child, now).unwrap();
+        allocation::deallocated(31);
+        let parent = state.finish(parent, now).unwrap();
+        assert_eq!(child.allocation_inclusive, allocation::Counts {
+            allocation_calls: 1, reallocation_calls: 1, requested_bytes: 48,
+            reallocated_old_bytes: 17, ..allocation::Counts::default()
+        });
+        assert_eq!(child.allocation_exclusive, child.allocation_inclusive);
+        assert_eq!(parent.allocation_exclusive, allocation::Counts {
+            allocation_calls: 1, deallocation_calls: 1, requested_bytes: 11,
+            deallocated_bytes: 31, ..allocation::Counts::default()
+        });
+        let mut reconstructed = parent.allocation_exclusive;
+        reconstructed.add(child.allocation_inclusive);
+        assert_eq!(parent.allocation_inclusive, reconstructed);
+    }
+
+    #[cfg(feature = "phase-allocation-trace")]
+    #[test]
+    fn profiler_census_stack_and_report_allocations_are_suppressed() {
+        let mut state = State { context: Some(context("bookkeeping")), ..State::default() };
+        let body = Block::from(vec![crate::Return::new(vec![crate::Literal::from("payload").into()]).into()]);
+        let mut report = Report::default();
+        let now = Instant::now();
+        let before = allocation::snapshot();
+        let token = state.begin("census", now).unwrap();
+        let nodes = count_nodes(&body, false);
+        let completed = state.finish(token, now).unwrap();
+        assert_eq!(completed.allocation_inclusive, allocation::Counts::default());
+        report.add(completed, Some(nodes), Some(nodes));
+        assert_eq!(allocation::snapshot(), before);
+        // Profiler data destruction is excluded by the exporting caller too.
+        let _suppressed = allocation::Suppress::new();
+        drop(report);
+        drop(state);
+    }
+
+    #[cfg(feature = "phase-allocation-trace")]
+    #[test]
+    fn allocation_events_stay_on_the_executing_thread() {
+        let mut state = State { context: Some(context("waiting-parent")), ..State::default() };
+        let now = Instant::now();
+        let parent = state.begin("parent", now).unwrap();
+        allocation::allocated(5);
+        let child = {
+            let _suppressed = allocation::Suppress::new();
+            let worker = std::thread::spawn(|| {
+                let mut state = {
+                    let _suppressed = allocation::Suppress::new();
+                    State { context: Some(context("worker")), ..State::default() }
+                };
+                let token = state.begin("worker", Instant::now()).unwrap();
+                allocation::allocated(19);
+                state.finish(token, Instant::now()).unwrap().allocation_inclusive
+            });
+            worker.join().unwrap()
+        };
+        let parent = state.finish(parent, now).unwrap();
+        assert_eq!(child.requested_bytes, 19);
+        assert_eq!(parent.allocation_inclusive.requested_bytes, 5);
+        assert_eq!(parent.allocation_exclusive, parent.allocation_inclusive);
+    }
+
+    #[cfg(feature = "phase-allocation-trace")]
+    #[test]
+    fn allocation_context_and_span_restore_after_unwind() {
+        let _outer_context = enter(Some(context("allocation-outer")));
+        let _outer = Span::new("allocation-outer");
+        let before = allocation::snapshot();
+        {
+            // Unwinding itself allocates; exclude that runtime work here so
+            // the assertion isolates profiler restoration and bookkeeping.
+            let _suppressed = allocation::Suppress::new();
+            let _ = std::panic::catch_unwind(|| {
+                let _inner_context = enter(Some(context("allocation-inner")));
+                let _inner = Span::new("allocation-inner");
+                panic!("allocation context probe");
+            });
+        }
+        assert_eq!(allocation::snapshot(), before);
+        STATE.with(|state| {
+            let state = state.borrow();
+            assert_eq!(state.context.as_ref().unwrap().script.as_ref(), "allocation-outer");
+            assert_eq!(state.stack.len(), usize::from(enabled()));
+        });
+        allocation::allocated(13);
+        assert_eq!(allocation::snapshot().difference(before).requested_bytes, 13);
+    }
+    fn context(name: &str) -> Context {
+        Context {
+            script: name.into(),
+            prototype: None,
+        }
+    }
+
+    #[test]
+    fn nested_thread_wall_time_subtracts_children_once() {
+        let mut state = State {
+            context: Some(context("file")),
+            ..State::default()
+        };
+        let start = Instant::now();
+        let parent = state.begin("parent", start).unwrap();
+        let child = state
+            .begin("child", start + Duration::from_nanos(3))
+            .unwrap();
+        let child = state
+            .finish(child, start + Duration::from_nanos(8))
+            .unwrap();
+        let parent = state
+            .finish(parent, start + Duration::from_nanos(12))
+            .unwrap();
+        assert_eq!((child.inclusive, child.exclusive), (5, 5));
+        assert_eq!((parent.inclusive, parent.exclusive), (12, 7));
+        assert!(!parent.misnested);
+    }
+
+    #[test]
+    fn context_restores_after_unwind_and_does_not_cross_threads() {
+        let outer = enter(Some(context("outer")));
+        let _ = std::panic::catch_unwind(|| {
+            let _inner = enter(Some(context("inner")));
+            panic!("probe");
+        });
+        STATE.with(|s| {
+            assert_eq!(
+                s.borrow().context.as_ref().unwrap().script.as_ref(),
+                "outer"
+            )
+        });
+        std::thread::spawn(|| STATE.with(|s| assert!(s.borrow().context.is_none())))
+            .join()
+            .unwrap();
+        drop(outer);
+        STATE.with(|s| assert!(s.borrow().context.is_none()));
+    }
+
+    #[test]
+    fn an_out_of_order_span_is_reported() {
+        let mut state = State {
+            context: Some(context("file")),
+            ..State::default()
+        };
+        let start = Instant::now();
+        let outer = state.begin("outer", start).unwrap();
+        let inner = state.begin("inner", start).unwrap();
+        let outer = state.finish(outer, start).unwrap();
+        let inner = state.finish(inner, start).unwrap();
+        assert!(outer.misnested);
+        assert!(!inner.misnested);
+        #[cfg(feature = "phase-allocation-trace")]
+        {
+            assert!(outer.allocation_inclusive.incomplete);
+            assert!(inner.allocation_inclusive.incomplete);
+        }
+    }
+
+    #[test]
+    fn node_census_respects_function_ownership_without_retaining_locals() {
+        let local = crate::RcLocal::default();
+        let mut function = crate::Function::default();
+        function
+            .body
+            .push(crate::Return::new(vec![local.clone().into()]).into());
+        let closure = crate::Closure {
+            node_origin: Default::default(),
+            function: by_address::ByAddress(triomphe::Arc::new(Mutex::new(function))),
+            upvalues: vec![],
+        };
+        let body = Block::from(vec![crate::Return::new(vec![closure.into()]).into()]);
+        let owners = triomphe::Arc::count(&local.0 .0);
+        assert_eq!(count_nodes(&body, false).statements, 1);
+        assert_eq!(count_nodes(&body, true).statements, 2);
+        assert_eq!(triomphe::Arc::count(&local.0 .0), owners);
+    }
+
+    #[test]
+    fn row_budget_preserves_existing_aggregates_and_reports_drops() {
+        let mut report = Report::default();
+        let mut state = State {
+            context: Some(context("file")),
+            ..State::default()
+        };
+        let now = Instant::now();
+        for pass in ["a", "b", "a"] {
+            let token = state.begin(pass, now).unwrap();
+            report.add_bounded(state.finish(token, now).unwrap(), None, None, 1);
+        }
+        assert_eq!(report.rows_len(), 1);
+        assert_eq!(report.rows.values().next().unwrap().calls, 2);
+        assert_eq!(report.dropped_records, 1);
+    }
+
+    #[test]
+    fn census_depth_and_unavailable_lock_are_explicitly_partial() {
+        let mut value: RValue = crate::Literal::Boolean(true).into();
+        for _ in 0..300 {
+            value = crate::Unary::new(value, crate::UnaryOperation::Not).into();
+        }
+        let body = Block::from(vec![crate::Return::new(vec![value]).into()]);
+        assert!(count_nodes(&body, true).incomplete);
+        let node = crate::If::new(
+            crate::Literal::Boolean(true).into(),
+            Block::default(),
+            Block::default(),
+        );
+        let block = node.then_block.clone();
+        let _guard = block.lock();
+        assert!(count_nodes(&Block::from(vec![node.into()]), true).incomplete);
+    }
+}

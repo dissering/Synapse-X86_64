@@ -4,7 +4,7 @@
                                                                              
                                                                              
 
-#![allow(non_snake_case)]
+#![allow(non_snake_case, clippy::items_after_test_module)]
 
 mod communication;
 mod logging;
@@ -579,9 +579,8 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
         native::os::register()?;
         native::metamethod_guard::register()?;
         // Callback tracking reads the Instance metatable during init, so the
-        // raw metatable natives and their wrappers must exist before it runs.
+        // raw metatable natives must exist before it runs.
         native::metatable::register()?;
-        run_chunk(runtime_wrapper_bytecode("metamethod.WRAPPER")?, "synx_metamethod_wrappers")?;
         native::fflag::register()?;
         native::fflag::apply_performance_defaults();
         run_chunk(runtime_wrapper_bytecode("fflag.WRAPPER")?, "synx_fflag_wrappers")?;
@@ -638,7 +637,7 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
     // The native saveinstance serializer installs exactly where the Lua
     // vendor block used to end the post-http section.
     native::saveinstance::install()?;
-    logging::trace::info("Synapse v2.7 decompiler installed");
+    logging::trace::info("Synapse Decompiler v3 installed");
         }
         if stage == 11 {
     native::closure::register()?;
@@ -648,6 +647,7 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
     run_chunk(runtime_wrapper_bytecode("identity.WRAPPER")?, "synx_identity_wrappers")?;
     native::hook::register()?;
     native::hook_layers::register()?;
+    run_chunk(runtime_wrapper_bytecode("metamethod.WRAPPER")?, "synx_metamethod_wrappers")?;
     run_chunk(runtime_wrapper_bytecode("signal.WRAPPER")?, "synx_signal_wrappers")?;
         }
         if stage == 12 {

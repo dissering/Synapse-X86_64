@@ -32,6 +32,7 @@ pub struct Report {
 
 struct Inventory {
     nodes: usize,
+    node_limit: usize,
     selects: usize,
     collect_names: bool,
     names: FxHashSet<String>,
@@ -44,7 +45,7 @@ struct Inventory {
 impl Inventory {
     fn tick(&mut self, depth: usize) -> Result<(), &'static str> {
         self.nodes += 1;
-        if self.nodes > NODE_LIMIT || depth > DEPTH_LIMIT {
+        if self.nodes > self.node_limit || depth > DEPTH_LIMIT {
             Err("tree_budget")
         } else {
             Ok(())
@@ -71,7 +72,7 @@ impl Inventory {
     fn value(&mut self, value: &RValue, depth: usize) -> Result<(), &'static str> {
         self.tick(depth)?;
         match value {
-            RValue::IfExpression(_) => self.selects += 1,
+            RValue::IfExpression(node) if !numeric_choice(node) => self.selects += 1,
             RValue::Local(local) => self.local(local),
             RValue::Global(global) => {
                 if let Ok(name) = std::str::from_utf8(&global.0) {
@@ -80,7 +81,7 @@ impl Inventory {
             }
             RValue::Closure(closure) => {
                 if let Some(captured) = &mut self.captured {
-                    if closure.upvalues.len() > NODE_LIMIT.saturating_sub(self.nodes) {
+                    if closure.upvalues.len() > self.node_limit.saturating_sub(self.nodes) {
                         return Err("tree_budget");
                     }
                     self.nodes += closure.upvalues.len();
@@ -92,7 +93,7 @@ impl Inventory {
                 let id = (&*closure.function.0 as *const _) as usize;
                 if self.functions.insert(id) {
                     let function = closure.function.lock();
-                    if function.parameters.len() > NODE_LIMIT.saturating_sub(self.nodes) {
+                    if function.parameters.len() > self.node_limit.saturating_sub(self.nodes) {
                         return Err("tree_budget");
                     }
                     self.nodes += function.parameters.len();
@@ -113,7 +114,7 @@ impl Inventory {
             }
             _ => 3,
         };
-        if width > NODE_LIMIT.saturating_sub(self.nodes) {
+        if width > self.node_limit.saturating_sub(self.nodes) {
             return Err("tree_budget");
         }
         let mut result = Ok(());
@@ -126,7 +127,7 @@ impl Inventory {
 
     fn block(&mut self, block: &Block, depth: usize) -> Result<(), &'static str> {
         self.tick(depth)?;
-        if block.0.len() > NODE_LIMIT.saturating_sub(self.nodes) { return Err("tree_budget"); }
+        if block.0.len() > self.node_limit.saturating_sub(self.nodes) { return Err("tree_budget"); }
         if !self.found && self.probe.is_some_and(|probe| probe(block)) {
             self.found = true;
         }
@@ -142,7 +143,7 @@ impl Inventory {
                 }
                 _ => 3,
             };
-            if width > NODE_LIMIT.saturating_sub(self.nodes) {
+            if width > self.node_limit.saturating_sub(self.nodes) {
                 return Err("tree_budget");
             }
             match statement {
@@ -171,12 +172,16 @@ impl Inventory {
                 }
                 _ => {}
             }
+            let before = self.selects;
             let mut result = Ok(());
             statement.visit_rvalues(&mut |value| {
                 result = self.value(value, depth + 1);
                 result.is_ok()
             });
             result?;
+            if self.selects > before && standalone_choice(statement) {
+                self.selects -= 1;
+            }
             match statement {
                 Statement::If(node) => {
                     self.block(&node.then_block.lock(), depth + 1)?;
@@ -203,6 +208,7 @@ pub fn lower_existing_conditionals(block: &mut Block) -> Report {
     };
     let mut inventory = Inventory {
         nodes: 0,
+        node_limit: NODE_LIMIT,
         selects: 0,
         collect_names: false,
         names: FxHashSet::default(),
@@ -254,6 +260,7 @@ pub(crate) struct RewriteInventory {
 pub(crate) fn validate_local_rewrite_tree(block: &Block) -> Result<(), &'static str> {
     Inventory {
         nodes: 0,
+        node_limit: NODE_LIMIT,
         selects: 0,
         collect_names: false,
         names: FxHashSet::default(),
@@ -270,8 +277,17 @@ pub(crate) fn prepare_local_rewrite(
     block: &Block,
     probe: fn(&Block) -> bool,
 ) -> Result<Option<RewriteInventory>, &'static str> {
+    prepare_local_rewrite_with_limit(block, probe, NODE_LIMIT)
+}
+
+pub(crate) fn prepare_local_rewrite_with_limit(
+    block: &Block,
+    probe: fn(&Block) -> bool,
+    node_limit: usize,
+) -> Result<Option<RewriteInventory>, &'static str> {
     let mut inventory = Inventory {
         nodes: 0,
+        node_limit,
         selects: 0,
         collect_names: false,
         names: FxHashSet::default(),
@@ -475,10 +491,10 @@ impl State {
                 Statement::GenericFor(node) => self.block(&mut node.block.lock(), frame),
                 _ => {}
             }
-            let has_select = statement.rvalues().iter().any(|value| contains(value))
+            let has_select = !statement.visit_rvalues(&mut |value| !contains(value))
                 || matches!(&statement, Statement::Assign(assign) if assign.left.iter().any(|left|
                     matches!(left, LValue::Index(index) if contains(&index.left) || contains(&index.right))));
-            if !has_select {
+            if !has_select || standalone_choice(&statement) {
                 output.push(statement);
                 continue;
             }
@@ -510,9 +526,225 @@ impl State {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn choose() -> RValue {
+        crate::IfExpression::new(
+            Literal::Boolean(true).into(),
+            Literal::Nil.into(),
+            Literal::Boolean(false).into(),
+        )
+        .into()
+    }
+
+    fn sourced_choice() -> RValue {
+        let mut choice = crate::IfExpression::new(
+            crate::Global::from("enabled").into(),
+            crate::Call::new(crate::Global::from("compute").into(), vec![]).into(),
+            Literal::Boolean(false).into(),
+        );
+        choice.node_origin.1 = crate::source_lines::SourceLines::at(33);
+        choice.into()
+    }
+
+    #[test]
+    fn a_constructor_can_locate_an_unmarked_choice_only_in_a_direct_declaration() {
+        use crate::source_lines::SourceLines;
+        for case in ["single", "no_lines", "multiline", "argument", "update", "callee"] {
+            let (dest,input,flag) = (RcLocal::default(), RcLocal::default(), RcLocal::default());
+            let mut table = crate::Table::new(vec![(None, input.clone().into())]);
+            table.1.1 = match case {
+                "no_lines" => SourceLines::default(),
+                "multiline" => SourceLines::of([33, 34]),
+                _ => SourceLines::at(33),
+            };
+            let test = if case == "callee" { crate::Global::from("ready").into() } else { flag.into() };
+            let mut slot = crate::IfExpression::new(test, table.into(), input.into()).into();
+            if case == "argument" { slot = crate::Call::new(crate::Global::from("f").into(), vec![slot]).into(); }
+            let statement = assign(&dest, slot, case != "update");
+            assert_eq!(standalone_choice(&statement), case == "single", "{case}");
+        }
+    }
+
+    #[test]
+    fn direct_scalar_slots_survive_when_another_statement_needs_a_snapshot() {
+        let local = RcLocal::new(Local::new(Some("result".into())));
+        let call = |arg| crate::Call::new(crate::Global::from("consume").into(), vec![arg]);
+        let mut block = Block(vec![
+            assign(&local, sourced_choice(), true),
+            assign(&local, sourced_choice(), false),
+            call(sourced_choice()).into(),
+            call(choose()).into(),
+            crate::Return::new(vec![sourced_choice()]).into(),
+        ]);
+        let report = lower_existing_conditionals(&mut block);
+        assert_eq!(report.input_selects, 1);
+        assert_eq!(report.lowered_selects, 1);
+        // The unsourced call still snapshots its global callee before
+        // evaluating its argument and stores the result of the choice.
+        assert_eq!(report.introduced_locals, 2);
+        let records = &report.introduced_bindings.records;
+        assert!(matches!(records[0].role, Role::EvaluationSnapshot));
+        assert!(matches!(records[1].role, Role::ScalarSelectResult));
+        assert_eq!(block.to_string().matches("if enabled then compute() else false").count(), 4);
+    }
+
+    #[test]
+    fn a_source_line_alone_cannot_skip_operand_order_and_self_reference_checks() {
+        let local = RcLocal::default();
+        let RValue::IfExpression(mut own) = sourced_choice() else { panic!() };
+        *own.else_value = local.clone().into();
+        assert!(!standalone_choice(&assign(&local, own.into(), true)));
+        let receiver = crate::MethodCall::new(sourced_choice(), "run".into(), vec![]);
+        assert!(!standalone_choice(&receiver.into()));
+        let value = crate::Binary::new(local.clone().into(), sourced_choice(), BinaryOperation::Add);
+        assert!(!standalone_choice(&crate::Return::new(vec![value.into()]).into()));
+        let two = crate::Call::new(local.into(), vec![sourced_choice(), sourced_choice()]);
+        assert!(!standalone_choice(&two.into()));
+    }
+
+    #[test]
+    fn refusal_does_not_publish_partial_branches_or_locals() {
+        let value = crate::IfExpression::new(
+            choose(),
+            choose(),
+            crate::Table::new(vec![(None, choose())]).into(),
+        )
+        .into();
+        let mut block = Block(vec![crate::Return::new(vec![value]).into()]);
+        let before = block.to_string();
+        let report = lower_existing_conditionals(&mut block);
+        assert_eq!(block.to_string(), before);
+        assert_eq!(report.lowered_selects, 0);
+        assert_eq!(report.introduced_locals, 0);
+        assert!(report.introduced_bindings.records.is_empty());
+        assert_eq!(report.introduced_bindings.omitted_records, 0);
+        assert_eq!(report.refused_statements["table_constructor_order"], 1);
+    }
+
+    #[test]
+    fn tree_budget_is_atomic_and_does_not_claim_coverage() {
+        let mut value = choose();
+        for _ in 0..140 {
+            value = Unary::new(value, UnaryOperation::Not).into();
+        }
+        let mut block = Block(vec![crate::Return::new(vec![value]).into()]);
+        let before = block.to_string();
+        let report = lower_existing_conditionals(&mut block);
+        assert!(report.budget_exhausted);
+        assert_eq!(report.lowered_selects, 0);
+        assert_eq!(block.to_string(), before);
+    }
+
+    #[test]
+    fn a_numeric_choice_at_a_call_site_needs_no_new_statement() {
+        let flag = RcLocal::new(Local::new(Some("enabled".into())));
+        let arg = crate::IfExpression::new(flag.into(), Literal::Number(1.0).into(), Literal::Number(0.0).into());
+        let call = crate::Call::new(crate::Global::from("write").into(), vec![arg.into()]);
+        let mut body = Block(vec![call.into()]);
+        let report = lower_existing_conditionals(&mut body);
+        assert_eq!(report.introduced_locals, 0);
+        assert_eq!(body.to_string(),"write(if enabled then 1 else 0)");
+    }
+
+    /// Lowering a select out of a call's argument rewrites the call, which
+    /// stays the call a de-inliner rebuilt: its site comment, its helper's
+    /// count and `--stats-json` all read `rebuilt`.
+    #[test]
+    fn a_lowered_call_keeps_its_rebuilt_attribute() {
+        let helper = RcLocal::new(Local::new(Some("helper".into())));
+        let call = crate::Call::new(helper.clone().into(), vec![choose()])
+            .reconstructed(crate::call_origins::Kind::StatementDeinline);
+        let mut block = Block(vec![call.into()]);
+        let report = lower_existing_conditionals(&mut block);
+        assert_eq!(report.lowered_selects, 1);
+        let Some(Statement::Call(lowered)) = block.0.last() else { panic!("{block}") };
+        assert_eq!(lowered.rebuilt, Some(crate::call_origins::Kind::StatementDeinline));
+        assert!(block.to_string().ends_with("helper(selectedValue1) -- inferred equivalent call"), "{block}");
+    }
+
+    #[test]
+    fn scratch_register_pressure_refuses_even_with_local_headroom() {
+        let mut block = Block(
+            (0..160)
+                .map(|i| {
+                    assign(
+                        &RcLocal::new(Local::new(Some(format!("local{i}")))),
+                        Literal::Nil.into(),
+                        true,
+                    )
+                })
+                .collect(),
+        );
+        let mut arguments = vec![Literal::Nil.into(); 90];
+        arguments.push(choose());
+        block
+            .0
+            .push(crate::Call::new(crate::Global::from("consume").into(), arguments).into());
+        let before = block.to_string();
+        let report = lower_existing_conditionals(&mut block);
+        assert_eq!(report.refused_statements["local_budget"], 1);
+        assert_eq!(block.to_string(), before);
+    }
+}
+
+/// A local choosing between two finite numbers already occupies one
+/// scalar slot and neither arm can read a cell. Preserve the expression
+/// at its original evaluation point, e.g. WriteUInt8(if enabled then 1 else 0).
+fn numeric_choice(node: &crate::IfExpression) -> bool {
+    matches!(&*node.condition, RValue::Local(_))
+        && matches!(&*node.then_value, RValue::Literal(Literal::Number(n)) if n.is_finite())
+        && matches!(&*node.else_value, RValue::Literal(Literal::Number(n)) if n.is_finite())
+}
 
 fn contains(value: &RValue) -> bool {
-    matches!(value, RValue::IfExpression(_)) || value.rvalues().into_iter().any(contains)
+    matches!(value, RValue::IfExpression(node) if !numeric_choice(node))
+        || !value.visit_rvalues(&mut |child| !contains(child))
+}
+
+/// A single scalar choice already in its result slot has no other operand
+/// to move. A call evaluates each argument in its own slot, including a
+/// final if-expression with a call or vararg in one arm. Keep the original
+/// syntax and order. For a binary operand, a method receiver or a nested
+/// choice, let the normal pass reason about register reuse and snapshots.
+fn standalone_choice(statement: &Statement) -> bool {
+    let single = |value: &RValue| {
+        let RValue::IfExpression(node) = value else { return false };
+        let mut lines = node.node_origin.1;
+        // A join can discard the wrapper's line but keep that of its
+        // constructor. Do not introduce another cell merely to choose
+        // between the table and a local already in a scalar declaration.
+        if !lines.known() && matches!(statement, Statement::Assign(a)
+            if a.prefix && matches!(&a.right[..], [RValue::IfExpression(_)]))
+            && matches!(&*node.condition, RValue::Local(_))
+            && matches!((&*node.then_value, &*node.else_value),
+                (RValue::Table(_), RValue::Local(_)) | (RValue::Local(_), RValue::Table(_)))
+        {
+            lines = crate::source_lines::value(value);
+        }
+        lines.known() && lines.first() == lines.last() && !numeric_choice(node)
+            && node.visit_rvalues(&mut |child| !contains(child))
+    };
+    let argument = |callee: &RValue, arguments: &[RValue]| {
+        let mut candidates = arguments.iter().filter(|value| contains(value));
+        candidates.next().is_some_and(single) && candidates.next().is_none() && !contains(callee)
+    };
+    let values = match statement {
+        Statement::Assign(node) if !node.compound && !node.parallel
+            && matches!(&node.left[..], [LValue::Local(_)]) && !node.reads_own_target() => &node.right,
+        Statement::Return(node) => &node.values,
+        Statement::Call(call) => return argument(&call.value, &call.arguments),
+        Statement::MethodCall(call) => return argument(&call.value, &call.arguments),
+        _ => return false,
+    };
+    match &values[..] {
+        [RValue::Call(call) | RValue::Select(Select::Call(call))] => argument(&call.value, &call.arguments),
+        [RValue::MethodCall(call) | RValue::Select(Select::MethodCall(call))] => argument(&call.value, &call.arguments),
+        [value] => single(value),
+        _ => false,
+    }
 }
 
 fn has_continue(block: &Block) -> bool {
@@ -619,8 +851,18 @@ impl Attempt<'_> {
         }
         match value {
             RValue::IfExpression(node) => {
-                let (mut prefix, condition) = self.value(&node.condition)?;
+                let (mut prefix, mut condition) = self.value(&node.condition)?;
+                // `(p or script):WaitForChild(name)` needs no statement.
+                if condition == *node.then_value
+                    && !contains(&node.else_value)
+                    && let Some(selected) = crate::select_value::select_value(&mut condition, *node.then_value.clone(), *node.else_value.clone())
+                    && !contains(&selected)
+                {
+                    self.lowered += 1;
+                    return Ok((prefix, selected));
+                }
                 let local = self.fresh(Role::ScalarSelectResult)?;
+                local.0.lock().4.lowered = true;
                 let (mut yes, yes_value) = self.value(&node.then_value)?;
                 let (mut no, no_value) = self.value(&node.else_value)?;
                 // One destination adjusts each branch to one result, including

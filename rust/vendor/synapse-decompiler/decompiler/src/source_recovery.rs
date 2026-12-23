@@ -59,17 +59,70 @@ pub(crate) fn naming_report(report: ast::refine_names::Report, legacy: ast::nami
     })
 }
 
+/// Keep only committed synthetic locals from the function bodies actually
+/// selected for printing. A later coalescing can remove a temp or attach
+/// real storage ancestry, in which case the synthetic ID is not its origin.
+fn condition_evaluations(
+    traces: &[Box<cfg::provenance::FunctionTrace>],
+    locals: &BTreeMap<u64, RcLocal>,
+) -> Option<ast::local_producers::Pass> {
+    use ast::local_producers::{Ledger, Pass, Role};
+    let mut ledger = Ledger::default();
+    let ids = traces.iter().flat_map(|trace| trace.condition_evaluations.iter().copied()).collect::<BTreeSet<_>>();
+    for id in ids {
+        let Some(local) = locals.get(&id) else { continue };
+        let metadata = local.0.lock();
+        if metadata.3.is_none() && metadata.2.is_empty() {
+            ledger.record(local, Role::ConditionEvaluation);
+        }
+    }
+    let introduced_locals = ledger.records.len() + ledger.omitted_records;
+    (introduced_locals != 0).then_some(Pass {
+        pass: "condition_evaluations",
+        rewrite_model: "retained-condition-evaluation-v1",
+        introduced_locals,
+        ledger,
+    })
+}
+
 pub(crate) fn provenance_report(
     traces: Vec<Box<cfg::provenance::FunctionTrace>>,
+    redirected_inputs: &BTreeMap<u64, u64>,
     body: &mut ast::Block,
     emission_map: ast::emission_map::EmissionMap,
-    local_producers: Vec<ast::local_producers::Pass>,
+    mut local_producers: Vec<ast::local_producers::Pass>,
     call_origins: ast::call_origins::Report,
-) -> Value {
+    input: &dyn Fn(usize, usize) -> usize,
+) -> (Value, Option<Value>) {
     let id = |id| format!("b{id}");
     let ids = |items: &[u64]| items.iter().map(|&item| id(item)).collect::<Vec<_>>();
     let mut locals = BTreeMap::new();
     collect(body, &mut locals, &mut BTreeSet::new());
+    let conditions = condition_evaluations(&traces, &locals).map(|pass| {
+        let report = json!({"model": pass.rewrite_model, "introduced_locals": pass.introduced_locals,
+            "introduced_bindings": pass.ledger});
+        local_producers.push(pass);
+        report
+    });
+    // Only diagnostic IDs change, after emission. An unmatched identity
+    // remains visible in unknown_origins and marks the lineage incomplete.
+    if !redirected_inputs.is_empty() {
+        for local in locals.values() {
+            if let Some(lineage) = &mut local.0.lock().3 {
+                let mut changed = false;
+                for origin in &mut lineage.definitions {
+                    if let Some(&new) = redirected_inputs.get(origin) {
+                        *origin = new;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    lineage.definitions.sort_unstable();
+                    lineage.definitions.dedup();
+                }
+            }
+        }
+    }
     let value_provenance = crate::value_provenance::report(&traces, &locals, &emission_map, &local_producers);
     let mut emitted_by_origin: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut emitted = Vec::new();
@@ -93,7 +146,13 @@ pub(crate) fn provenance_report(
         });
         json!({"start": position(span.start), "end": position(span.end)})
     };
-    let (search_regions, search_truncated) = ast::reconstruction_search::report();
+    let (mut search_regions, search_truncated) = ast::reconstruction_search::report();
+    for region in &mut search_regions {
+        region.start_pc = input(region.caller_prototype, region.start_pc);
+        region.end_pc_exclusive = input(region.caller_prototype, region.end_pc_exclusive);
+    }
+    // A call put back in place of a copy took its instructions.
+    search_regions.retain(|region| region.start_pc < region.end_pc_exclusive);
     let reconstructed_calls = json!({
         "schema_version": 2, "model": "committed-call-reconstruction-events-v2",
         "event_limit": ast::call_origins::EVENT_LIMIT,
@@ -135,42 +194,45 @@ pub(crate) fn provenance_report(
         "opaque_regions": emission_map.opaque_regions.into_iter().map(|item| json!({
             "reason": item.reason, "span": span(item.span),
         })).collect::<Vec<_>>(),
-        "limitations": "Implicit method receiver declarations have no identifier token. Interpolation sub-rendering and display fallbacks are explicit opaque regions. An absent token is not evidence of dead code, inlining or synthesis. An annotation's text is not promoted to a verified source/proof claim.",
+        "limitations": "Implicit method receiver declarations have no identifier token. Display fallbacks are explicit opaque regions. An absent token is not evidence of dead code, inlining or synthesis. An annotation's text is not promoted to a verified source/proof claim.",
     });
-    let bindings_without_tokens = locals.keys().filter(|id| !emitted_ids.contains(id)).count();
-    for (binding, local) in locals {
-        let local = local.0.lock();
-        if let Some(lineage) = &local.3 {
-            for &origin in &lineage.definitions { emitted_by_origin.entry(origin).or_default().push(binding); }
-            let missing = lineage.definitions.iter().filter(|origin| !known_origins.contains(origin)).copied().collect::<Vec<_>>();
-            incomplete += usize::from(lineage.incomplete || !missing.is_empty());
-            emitted.push(json!({"binding_id": id(binding), "name": local.0, "lineage": ids(&lineage.definitions),
-                "incomplete": lineage.incomplete || !missing.is_empty(), "unknown_origins": ids(&missing),
-                "has_conditional_result_ancestry": lineage.definitions.iter().any(|origin| select_origins.contains(origin)),
-                "recorded_source_origins": local.2.iter().map(|b| origin_json(&b.origin)).collect::<Vec<_>>(),
-            }));
-        } else {
-            unlocated += 1;
-            emitted.push(json!({"binding_id": id(binding), "name": local.0, "lineage": [],
-                "incomplete": true, "reason": "unattributed_or_synthesized_after_ssa"}));
-        }
-    }
-    // Only explicit committed introductions authorize a synthesis label. Keep
-    // input storage ancestry and its missing/incomplete flags unchanged.
+    // Only a committed introduction explains a missing input identity.
+    // Retain the original unlocated count and leave the SSA ancestry empty.
     let mut producer_bindings = BTreeMap::new();
     let mut producer_omissions = 0;
     for pass in &local_producers {
         producer_omissions += pass.ledger.omitted_records;
         for (record, producer) in pass.ledger.records.iter().enumerate() {
-            producer_bindings.insert(producer.binding_id.clone(), json!({"pass": pass.pass, "record": record}));
-        }
-    }
-    for binding in &mut emitted {
-        if let Some(producer) = producer_bindings.get(binding["binding_id"].as_str().unwrap()) {
-            binding["emitter_introduction"] = producer.clone();
+            producer_bindings.insert(producer.binding_id.as_str(), (pass.pass, record));
         }
     }
     let producer_count = producer_bindings.len();
+    let mut unlocated_with_emitter_record = 0usize;
+    let bindings_without_tokens = locals.keys().filter(|id| !emitted_ids.contains(id)).count();
+    for (binding, local) in locals {
+        let local = local.0.lock();
+        let key = id(binding);
+        let producer = producer_bindings.get(key.as_str());
+        let mut row = if let Some(lineage) = &local.3 {
+            for &origin in &lineage.definitions { emitted_by_origin.entry(origin).or_default().push(binding); }
+            let missing = lineage.definitions.iter().filter(|origin| !known_origins.contains(origin)).copied().collect::<Vec<_>>();
+            incomplete += usize::from(lineage.incomplete || !missing.is_empty());
+            json!({"binding_id": key, "name": local.0, "lineage": ids(&lineage.definitions),
+                "incomplete": lineage.incomplete || !missing.is_empty(), "unknown_origins": ids(&missing),
+                "has_conditional_result_ancestry": lineage.definitions.iter().any(|origin| select_origins.contains(origin)),
+                "recorded_source_origins": local.2.iter().map(|b| origin_json(&b.origin)).collect::<Vec<_>>(),
+            })
+        } else {
+            unlocated += 1;
+            unlocated_with_emitter_record += usize::from(producer.is_some());
+            json!({"binding_id": key, "name": local.0, "lineage": [],
+                "incomplete": true, "reason": "unattributed_or_synthesized_after_ssa"})
+        };
+        if let Some((pass, record)) = producer {
+            row["emitter_introduction"] = json!({"pass": pass, "record": record});
+        }
+        emitted.push(row);
+    }
     let mapping = |origin| emitted_by_origin.get(&origin).map(|bindings| ids(bindings)).unwrap_or_default();
     let mut source_sites = 0;
     let mut source_sites_with_pc = 0;
@@ -222,13 +284,15 @@ pub(crate) fn provenance_report(
             "post_destruct_bindings": ids(&trace.post_destruct_bindings),
         })
     }).collect::<Vec<_>>();
-    json!({"schema_version": 1, "model": "ssa-storage-lineage-v1",
+    let report = json!({"schema_version": 1, "model": "ssa-storage-lineage-v1",
         "limits": {"records_per_function": cfg::provenance::RECORD_LIMIT, "ancestry_per_binding": ast::BindingLineage::LIMIT},
         "origin_granularity": "input instruction clusters per lifted statement and SSA definition write slot; exact final identifier spans link to binding storage ancestry, not nested value producer PCs",
         "contract": "Diagnostic ancestry only. Storage coalescing is not value/source-binding equality. No close, ownership, purity or totality certificate is created or transferred by this trace.",
         "summary": {"functions": functions.len(), "lifted_statements": source_sites, "statements_with_pc": source_sites_with_pc,
             "definitions": definition_count, "definitions_with_final_binding_ancestry": mapped_definitions,
             "final_bindings": emitted.len(), "unlocated_final_bindings": unlocated, "incomplete_lineages": incomplete,
+            "unlocated_with_emitter_record": unlocated_with_emitter_record,
+            "unlocated_without_emitter_record": unlocated - unlocated_with_emitter_record,
             "conditional_result_records": select_count, "dropped_records": dropped_records,
             "identifier_spans": token_count, "annotation_spans": annotation_count,
             "opaque_output_regions": opaque_count, "omitted_output_occurrences": omitted_count,
@@ -245,7 +309,8 @@ pub(crate) fn provenance_report(
         "call_reconstruction": reconstructed_calls,
         "value_provenance": value_provenance,
         "limitations": "Exact final value identity is invalidated by uninstrumented rewrites. Input nested values and committed SSA inline events remain recorded; output regions carry bounded dependency ancestry or explicit unknown. No ancestry is an effect, source-identity, capture or lifetime proof.",
-    })
+    });
+    (report, conditions)
 }
 
 fn collect(
@@ -409,4 +474,29 @@ pub(crate) fn audit(
     let mapped_count = records.iter().filter(|r| r["status"] == "mapped").count();
     json!({"schema_version": 1, "recorded_names": records.len(), "mapped_names": mapped_count,
         "unmapped_names": records.len() - mapped_count, "records": records, "bindings": emitted_bindings})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_surviving_condition_bindings_without_input_ancestry_are_reported() {
+        let kept = RcLocal::default();
+        let removed = RcLocal::default();
+        let merged = RcLocal::default();
+        merged.record_definition_lineage();
+        let locals = BTreeMap::from([
+            (kept.stable_id(), kept.clone()),
+            (merged.stable_id(), merged.clone()),
+        ]);
+        let mut t = Box::new(cfg::provenance::FunctionTrace::new(0, "root:p0".into()));
+        t.condition_evaluation(&merged);
+        t.condition_evaluation(&removed);
+        t.condition_evaluation(&kept);
+        let pass = condition_evaluations(&[t], &locals).unwrap();
+        assert_eq!(pass.introduced_locals, 1);
+        assert_eq!(pass.ledger.records[0].binding_id, format!("b{}", kept.stable_id()));
+        assert!(condition_evaluations(&[], &locals).is_none());
+    }
 }

@@ -81,7 +81,11 @@ fn prove_result(
                 }
                 continue;
             }
+            // `return x` closes the cell of `x` and then reads the register,
+            // which still holds what the cell held. Nothing stood between:
+            // anything else that uses the register refuses below first.
             if state == CellState::Closed
+                && !matches!(statement, Statement::Return(_))
                 && statement
                     .values()
                     .iter()
@@ -236,3 +240,255 @@ pub(super) fn apply_local_map(function: &mut Function, local_map: &FxHashMap<RcL
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::{BlockEdge, BranchType};
+    use ast::{
+        Assign, Close, Closure, ForPrepKind, GenericForInit, GenericForNext, Global, If, LValue,
+        Literal, RValue, VmProfileId,
+    };
+
+    fn fixture() -> (Function, RcLocal, [NodeIndex; 5], ForOrigin) {
+        let mut function = Function::new(0);
+        let nodes = [
+            function.new_block(),
+            function.new_block(),
+            function.new_block(),
+            function.new_block(),
+            function.new_block(),
+        ];
+        let [init, body, tail, header, exit] = nodes;
+        function.set_entry(init);
+        for (node, pc) in nodes.into_iter().zip([0, 10, 20, 30, 40]) {
+            function.set_block_pc_range(node, pc, pc);
+        }
+        let origin = ForOrigin {
+            prep_pc: 0,
+            body_pc: 10,
+            step_pc: 30,
+            follow_pc: 40,
+            prep_kind: ForPrepKind::Generic,
+            base_register: 0,
+            result_count: 1,
+            aux: 1,
+            bytecode_version: 6,
+            vm_profile: VmProfileId::Luau,
+            explicit_nil_args: false,
+        };
+        let (generator, state, control, result) = (
+            RcLocal::default(),
+            RcLocal::default(),
+            RcLocal::default(),
+            RcLocal::default(),
+        );
+        let mut prep = GenericForInit::new_with_origin(
+            generator.clone(),
+            state.clone(),
+            control.clone(),
+            origin,
+        );
+        prep.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(prep.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new_with_origin(
+                vec![result.clone()],
+                generator.into(),
+                state,
+                control,
+                origin,
+            )
+            .into(),
+        );
+        function.block_mut(body).unwrap().push(
+            Assign::new(vec![LValue::Local(RcLocal::default())], vec![
+                Closure {
+                    node_origin: Default::default(),
+                    function: Default::default(),
+                    upvalues: vec![Upvalue::Ref(result.clone())],
+                }
+                .into(),
+            ])
+            .into(),
+        );
+        function.block_mut(tail).unwrap().push(
+            Close {
+                locals: vec![result.clone()],
+            }
+            .into(),
+        );
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(ast::Return::new(vec![]).into());
+        function.set_edges(init, vec![(
+            header,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+        function.set_edges(header, vec![
+            (body, BlockEdge::new(BranchType::Then)),
+            (exit, BlockEdge::new(BranchType::Else)),
+        ]);
+        function.set_edges(body, vec![(
+            tail,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+        function.set_edges(tail, vec![(
+            header,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+        (function, result, nodes, origin)
+    }
+
+    fn certify(function: &mut Function, result: &RcLocal, origin: ForOrigin) -> bool {
+        let locals = function
+            .blocks()
+            .flat_map(|(_, block)| block.iter())
+            .flat_map(|statement| statement.values())
+            .cloned()
+            .map(|local| (local.clone(), local))
+            .collect();
+        record(function, &locals);
+        function
+            .iteration_capture_proofs
+            .get(result)
+            .is_some_and(|ids| ids.contains(&origin.id()))
+    }
+
+    #[test]
+    fn closes_every_backedge_and_break() {
+        let (mut function, result, [_, _, tail, header, exit], origin) = fixture();
+        function.block_mut(tail).unwrap().push(
+            If::new(
+                Global::from("again").into(),
+                Default::default(),
+                Default::default(),
+            )
+            .into(),
+        );
+        function.set_edges(tail, vec![
+            (header, BlockEdge::new(BranchType::Then)),
+            (exit, BlockEdge::new(BranchType::Else)),
+        ]);
+        assert!(certify(&mut function, &result, origin));
+    }
+
+    #[test]
+    fn refuses_missing_wrong_or_premature_close() {
+        for mode in 0..4 {
+            let (mut function, result, [_, body, tail, _, _], origin) = fixture();
+            match mode {
+                0 => function.block_mut(tail).unwrap().clear(),
+                1 => {
+                    *function.block_mut(tail).unwrap() = ast::Block::from(vec![
+                        Close {
+                            locals: vec![RcLocal::default()],
+                        }
+                        .into(),
+                    ])
+                }
+                2 => {
+                    function.block_mut(tail).unwrap().clear();
+                    function.block_mut(body).unwrap().insert(
+                        0,
+                        Close {
+                            locals: vec![result.clone()],
+                        }
+                        .into(),
+                    );
+                }
+                _ => function.block_mut(tail).unwrap().push(
+                    Assign::new(vec![LValue::Local(result.clone())], vec![
+                        Literal::Number(2.0).into(),
+                    ])
+                    .into(),
+                ),
+            }
+            assert!(!certify(&mut function, &result, origin), "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn refuses_continue_and_break_bypassing_close() {
+        for is_break in [false, true] {
+            let (mut function, result, [_, body, tail, header, exit], origin) = fixture();
+            function.block_mut(body).unwrap().push(
+                If::new(
+                    Global::from("skip").into(),
+                    Default::default(),
+                    Default::default(),
+                )
+                .into(),
+            );
+            function.set_edges(body, vec![
+                (tail, BlockEdge::new(BranchType::Then)),
+                (
+                    if is_break { exit } else { header },
+                    BlockEdge::new(BranchType::Else),
+                ),
+            ]);
+            assert!(!certify(&mut function, &result, origin));
+        }
+    }
+
+    #[test]
+    fn return_closes_the_captured_cell() {
+        let (mut function, result, [_, body, _, _, _], origin) = fixture();
+        function
+            .block_mut(body)
+            .unwrap()
+            .push(ast::Return::new(vec![]).into());
+        function.set_edges(body, vec![]);
+        assert!(certify(&mut function, &result, origin));
+    }
+
+    #[test]
+    fn local_maps_preserve_and_intersect_capture_certificates() {
+        let (mut function, result, _, origin) = fixture();
+        assert!(certify(&mut function, &result, origin));
+        let renamed = RcLocal::default();
+        super::apply_local_map(
+            &mut function,
+            &[(result, renamed.clone())].into_iter().collect(),
+        );
+        assert!(function.iteration_capture_proofs[&renamed].contains(&origin.id()));
+        let unproven = RcLocal::default();
+        function
+            .iteration_capture_proofs
+            .insert(unproven.clone(), FxHashSet::default());
+        super::apply_local_map(
+            &mut function,
+            &[(unproven, renamed.clone())].into_iter().collect(),
+        );
+        assert!(function.iteration_capture_proofs[&renamed].is_empty());
+    }
+
+    #[test]
+    fn certificate_survives_ssa_construction_and_destruction() {
+        let (mut function, _, [_, _, _, header, _], origin) = fixture();
+        let (_, _, incoming, passed) = crate::ssa::construct(&mut function, &vec![]);
+        assert!(incoming.is_empty());
+        assert!(
+            !function
+                .blocks()
+                .any(|(_, block)| block.iter().any(|s| matches!(s, Statement::Close(_))))
+        );
+        let groups = passed
+            .into_iter()
+            .flat_map(|group| {
+                let root = RcLocal::default();
+                group.into_iter().map(move |local| (local, root.clone()))
+            })
+            .collect();
+        crate::ssa::Destructor::new(&mut function, groups, FxHashSet::default()).destruct();
+        let next = function
+            .block(header)
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_generic_for_next()
+            .unwrap();
+        let result = next.res_locals[0].as_local().unwrap();
+        assert!(function.iteration_capture_proofs[result].contains(&origin.id()));
+    }
+}

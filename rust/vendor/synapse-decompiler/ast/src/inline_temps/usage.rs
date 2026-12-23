@@ -193,3 +193,38 @@ impl SubtreeUsage {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn successor_deletions_do_not_rescan_dead_descendant_runs() {
+        for count in [64, 256, 1024, 4096] {
+            let mut entries = Occurrences::One(Occurrence { scope: 0, reads: 1, writes: 1 });
+            for scope in 1..count { entries.add(Occurrence { scope, reads: 1, writes: 1 }); }
+            entries.finish();
+            SUCCESSOR_STEPS.with(|steps| steps.set(0));
+            for start in (1..count).rev() {
+                assert!(entries.single_use(Scope { start, end: count }));
+                entries.remove(Scope { start, end: count });
+                assert!(!entries.single_use(Scope { start, end: count }));
+            }
+            for _ in 0..count { assert!(entries.single_use(Scope { start: 0, end: count })); }
+            assert!(SUCCESSOR_STEPS.with(|steps| steps.get()) < count * 5);
+        }
+    }
+
+    #[test]
+    fn bounded_queries_preserve_split_reads_writes_and_parent_occurrences() {
+        let mut entries = Occurrences::One(Occurrence { scope: 1, reads: 0, writes: 1 });
+        entries.add(Occurrence { scope: 3, reads: 1, writes: 0 });
+        entries.add(Occurrence { scope: 1, reads: 1, writes: 0 });
+        entries.add(Occurrence { scope: 5, reads: 0, writes: 1 });
+        entries.finish();
+        assert!(entries.single_use(Scope { start: 1, end: 3 }));
+        assert!(!entries.single_use(Scope { start: 1, end: 4 }));
+        entries.remove(Scope { start: 1, end: 3 });
+        assert!(entries.single_use(Scope { start: 0, end: 6 }));
+        assert!(!entries.single_use(Scope { start: 4, end: 6 }));
+    }
+}

@@ -21,11 +21,29 @@
 //! (upvalues by pointer identity, globals, method/field names, literals,
 //! operators, node kinds) to match exactly.
 
+mod alignment;
+mod canonical;
 mod constant_copies;
+mod guard_splits;
+mod hosted;
+pub mod guarded;
+pub(crate) mod kept_constants;
+mod local_pairs;
 mod local_queries;
+mod order;
+mod required;
 pub mod evidence;
+mod fallback;
+mod collapsed;
+mod compared;
 pub(crate) mod fold;
 mod statement_values;
+mod text;
+mod window_lines;
+mod windows;
+use order::Order;
+use hosted::MatchedRegion;
+use window_lines::LineFilter;
 pub(crate) use statement_values::{visit_stmt_rvalues, visit_stmt_rvalues_mut};
 
 use parking_lot::Mutex;
@@ -286,6 +304,10 @@ struct Target {
     /// of a constant argument away, so a copy may keep no trace of it; Tier B
     /// then tries `true` and `false` for it.
     truth_params: Vec<RcLocal>,
+    /// Those of them the pattern tests the type of ([`try_site_constant`]).
+    type_tested: std::cell::OnceCell<TypeTested>,
+    // Properties of the immutable pattern, reused across site windows.
+    shape: alignment::Facts,
     /// The [`Target::truth_params`] whose value is read too (`parent or
     /// root`, `if timeout then x.Value = timeout end`): an optional argument,
     /// left out rather than `false` where the copy says it was false.
@@ -293,6 +315,8 @@ struct Target {
     /// [`try_truth`]'s specializations of `pat`, built on first use: `None`
     /// where too little of the body is left.
     specializations: std::cell::RefCell<FxHashMap<(usize, InferredTruth), Option<std::rc::Rc<Vec<Statement>>>>>,
+    /// [`through_parameter_locals`], built on first use.
+    through: std::cell::OnceCell<Option<Vec<Statement>>>,
     /// A Value target with a path that falls off the end of the body instead
     /// of returning one value (`if c then return x end`). Exact only where the
     /// result is one nil-initialized local (`local r; if c then r = x end`):
@@ -337,10 +361,10 @@ struct Target {
     /// `returnsOne`, read off its declaration before any rewrite): its call
     /// may stand where all of a value's results are taken (`return f(x)`).
     single_valued: bool,
-    /// The value `V` of a value helper whose whole body is `return V`, when
-    /// its copies may be rebuilt wherever the caller evaluates them
+    /// A value helper whose whole body is `return V` and for which
+    /// copies may be rebuilt wherever the caller evaluates them
     /// ([`match_hosted_value`]).
-    hosted: Option<RValue>,
+    hosted: bool,
     /// For a discard target: the outer local every leaf of the value helper
     /// returns (`return ignoreList`). Its copy leaves the value there, which
     /// the statement after it may read first ([`host_returned_cell`]).
@@ -349,6 +373,8 @@ struct Target {
     /// parameter its pattern was specialized for, and the constant its
     /// calls pass there.
     inferred: Option<(RcLocal, InferredTruth)>,
+    /// For [`InferredTruth::Compared`]: the constant.
+    compared: Option<Literal>,
     /// The helper's own locals declared once as a function literal that
     /// DUPCLOSURE shares, and only ever called, there and in its own body
     /// (`local function DeepCopy(t) ... DeepCopy(v) ... end; return
@@ -395,16 +421,11 @@ struct Target {
     /// For a fold variant: its pattern has a select a constant truth decides
     /// ([`parameter_select`]), whose copies load no constant.
     folds_truth: bool,
+    /// For a collapsed variant ([`collapsed`]): the parameters its folded
+    /// declarations read, which only a constant argument folds away.
+    constant_params: Vec<RcLocal>,
     captures: std::rc::Rc<crate::deinline_safety::CaptureSafety>,
     search: std::rc::Rc<crate::deinline_safety::SearchBudget>,
-    /// `canon(&self.pat)`, built on first use: every caller mutates its
-    /// copy (specialization, folds), so each one gets a clone.
-    canon_pat: std::cell::OnceCell<Vec<Statement>>,
-    /// [`try_site_constant`]'s `tested`: the truth parameters the pattern
-    /// tests by type, in parameter order. `None` (empty) for most helpers.
-    tested_params: std::cell::OnceCell<Vec<RcLocal>>,
-    /// [`try_site_constant`]'s `own`: every literal the pattern holds.
-    own_literals: std::cell::OnceCell<Vec<Literal>>,
 }
 
 /// What line info says of the inlined copies in one de-inline run (plan
@@ -415,9 +436,25 @@ struct Target {
 pub(crate) struct Evidence {
     copies: std::rc::Rc<evidence::Copies>,
     protos: std::cell::RefCell<FxHashMap<FnPtr, Option<usize>>>,
+    /// The helpers whose code each function's holds ([`evidence::Copies::present`]).
+    held: FxHashMap<usize, Vec<usize>>,
 }
 
 impl Evidence {
+    fn new(copies: std::rc::Rc<evidence::Copies>) -> Self {
+        let mut held: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+        for &(caller, helper) in &copies.present {
+            held.entry(caller as usize).or_default().push(helper as usize);
+        }
+        Self { copies, protos: Default::default(), held }
+    }
+
+    /// The helpers whose code `function`'s holds; `None` where its prototype
+    /// is unknown.
+    fn held(&self, function: Option<FnPtr>) -> Option<&[usize]> {
+        Some(self.held.get(&self.caller(function)?).map_or(&[], Vec::as_slice))
+    }
+
     /// The prototype of `function` (`None`: the chunk's main one), once the
     /// scan entered it.
     fn caller(&self, function: Option<FnPtr>) -> Option<usize> {
@@ -465,8 +502,7 @@ impl Evidence {
 #[derive(Default, Clone)]
 pub(crate) struct Bindings {
     pub(crate) params: FxHashMap<RcLocal, RValue>,
-    locals: FxHashMap<RcLocal, RcLocal>,
-    locals_rev: FxHashMap<RcLocal, RcLocal>,
+    locals: local_pairs::LocalPairs,
     /// For Value targets: the single caller local that every `return X` in the
     /// pattern maps to (i.e. the inlined result local `RESULT`).
     result: Option<RcLocal>,
@@ -501,6 +537,8 @@ pub(crate) struct Bindings {
     /// Those of them given `nil`: left out of the call when last, as a call
     /// leaves out an argument.
     left_out: Vec<RcLocal>,
+    /// Some code of the pattern stands for what Luau folded it into.
+    folded: bool,
 }
 
 impl Bindings {
@@ -534,9 +572,25 @@ pub(crate) struct MatchCtx<'a> {
     /// helpers its calls may fold through. `None`: a literal matches only
     /// the same literal.
     pub(crate) fold: Option<&'a fold::PureHelpers>,
+    /// The statement matcher's: a parameter may be bound to a function
+    /// literal, whose place it proves ([`finish_unified`]), and to the text
+    /// Luau folded it into ([`text`]).
+    pub(crate) statement: bool,
 }
 
 impl Target {
+    fn returned_expression(&self) -> Option<&RValue> {
+        let [Statement::Return(ret)] = &self.pat[..] else { return None };
+        let [value] = &ret.values[..] else { return None };
+        Some(value)
+    }
+
+    /// Borrow the value used to build the eligibility decision. The
+    /// matcher and the evidence counter must see the same expression.
+    fn hosted_value(&self) -> Option<&RValue> {
+        if self.hosted { self.returned_expression() } else { None }
+    }
+
     /// Whether `binder` holds a shared literal no code but calls sees
     /// ([`Target::private_closures`]). The pattern of a helper returning
     /// several values ends in its results, not in the `return` reading them
@@ -553,12 +607,8 @@ impl Target {
             locals: &self.locals,
             captures: Some(&self.captures),
             fold: self.fold.as_deref(),
+            statement: true,
         }
-    }
-
-    /// [`Target::canon_pat`]: the pattern's canonical copy, built once.
-    fn canon_pat(&self) -> Vec<Statement> {
-        self.canon_pat.get_or_init(|| canon(&self.pat)).clone()
     }
 
     /// [`Target::leading`]: the parameters whose arguments may run code
@@ -603,6 +653,11 @@ impl Target {
         self.inferred.is_some()
     }
 
+    /// Whether the assignment phase is for it.
+    fn waits_for_assign_phase(&self) -> bool {
+        !self.evidence && (self.kind == TKind::Value || self.late())
+    }
+
     /// [`Target::free_cells`].
     fn free_cells(&self) -> &[RcLocal] {
         self.free_cells.get_or_init(|| {
@@ -636,10 +691,9 @@ struct Progress {
     /// `overwrite` the copy it starts with), so every active target is tried
     /// anew in these bodies, focused or not.
     revisit: FxHashSet<Option<FnPtr>>,
-    /// Each body's priority key per target
-    /// ([`crate::reconstruction_search::priority_keys`]), read once per
-    /// iteration however many blocks it has.
-    priorities: FxHashMap<Option<FnPtr>, Option<std::rc::Rc<Vec<bool>>>>,
+    /// What each target is in each body ([`BodyTargets`]), worked out once
+    /// per iteration however many blocks it has.
+    body_targets: FxHashMap<Option<FnPtr>, std::rc::Rc<BodyTargets>>,
     /// Where a target's own matcher found a site, by block, position and
     /// target ([`Rescan`]).
     found: FxHashSet<(usize, usize, usize)>,
@@ -663,12 +717,169 @@ struct Progress {
     /// The module's line evidence, where the scan records the prototype of
     /// each body it enters.
     lines: Option<std::rc::Rc<Evidence>>,
+    /// The targets by the prototype of their helper, and those without one.
+    by_proto: FxHashMap<usize, Vec<usize>>,
+    without_proto: Vec<usize>,
+    /// The functions with a target tried in them or in one they create; the
+    /// others are passed by. `None`: unknown.
+    loud: Option<crate::functions::Marked>,
+    /// The helpers line info shows in no function ([`SetAside`]).
+    aside: Option<std::rc::Rc<SetAside>>,
+    /// Some rewritten code creates a function.
+    moved_functions: bool,
+    /// A site was refused after the declarations in it may have been moved.
+    reordered: bool,
     /// In a probe: the matches of each evidence helper (by binder) in each
-    /// function body, with the helper's prototype.
-    probed: FxHashMap<(Option<FnPtr>, RcLocal), (usize, Option<usize>)>,
+    /// function body, with the helper's prototype and whether each is on the
+    /// helper's own lines.
+    probed: FxHashMap<(Option<FnPtr>, RcLocal), (usize, Option<usize>, bool)>,
     /// In a probe: the calls of each evidence helper already rebuilt in
     /// each function body.
     rebuilt: FxHashMap<(Option<FnPtr>, RcLocal), usize>,
+}
+
+impl Progress {
+    /// Counts a match of a probe.
+    fn probe(&mut self, function: Option<FnPtr>, hit: &Hit) {
+        let counted = self.probed.entry((function, hit.f_local.clone())).or_insert((0, hit.proto, true));
+        counted.0 += hit.shaped;
+        counted.2 &= hit.by_lines;
+        if crate::env_flag!("MEDAL_TRACE_EVIDENCE") {
+            let args: Vec<String> = hit.args.iter().map(|arg| arg.to_string()).collect();
+            eprintln!("PROBE helper={} {} shaped={} by_lines={} ({})", hit.f_local, hit.mode, hit.shaped, hit.by_lines, args.join(", "));
+        }
+    }
+
+    /// Whether line info shows no copy in `function`: no target has a role there.
+    fn none_shown(&self, function: Option<FnPtr>) -> bool {
+        self.without_proto.is_empty() && self.lines.as_ref().is_some_and(|lines| lines.held(function).is_some_and(<[usize]>::is_empty))
+    }
+}
+
+/// What one iteration does with a target in one function body.
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    /// Tried at every position.
+    Tried,
+    /// Consulted only where a tried one matches.
+    Rival,
+    /// Cannot match: line info shows none of its code in the body, or the
+    /// round leaves it out.
+    Out,
+}
+
+/// The [`Role`] of each target in one function body, and its priority key
+/// ([`crate::reconstruction_search::priority_keys`]).
+struct BodyTargets {
+    roles: Vec<Role>,
+    keys: Option<Vec<bool>>,
+    any_tried: bool,
+    continuations: bool,
+}
+
+impl BodyTargets {
+    fn new(targets: &[Target], current_func: Option<FnPtr>, newly: &Progress) -> Self {
+        let revisit = newly.revisit.contains(&current_func);
+        // Evidence targets (E1) are tried only in evidence rounds, where they
+        // come first and every other target is a rival: in a probe, in every
+        // function holding copies of their helper; then only where the counts
+        // agreed, the other ones still rivals as in the probe.
+        let role = |target: &Target| match &newly.evidence {
+            EvidenceRound::Off if target.evidence => Role::Out,
+            EvidenceRound::Off if revisit || target.focused => Role::Tried,
+            EvidenceRound::Off => Role::Rival,
+            _ if !target.evidence => Role::Rival,
+            EvidenceRound::Probe if copies_here(target, current_func, newly) > 0 => Role::Tried,
+            EvidenceRound::Admit(admitted) if admitted.contains(&(current_func, target.f_local.clone())) => Role::Tried,
+            EvidenceRound::Admit(_) if copies_here(target, current_func, newly) > 0 => Role::Rival,
+            _ => Role::Out,
+        };
+        let mut roles = vec![Role::Out; targets.len()];
+        match newly.lines.as_ref().and_then(|lines| lines.held(current_func)) {
+            // Where line info shows none of the helper's code, a match
+            // is code written out, not a copy (honesty, part b).
+            Some(held) => {
+                for &i in held.iter().filter_map(|helper| newly.by_proto.get(helper)).flatten().chain(&newly.without_proto) {
+                    roles[i] = role(&targets[i]);
+                }
+            }
+            None => roles.iter_mut().zip(targets).for_each(|(known, target)| *known = role(target)),
+        }
+        let any_tried = roles.contains(&Role::Tried);
+        let keys = any_tried
+            .then(|| {
+                let tried: Vec<usize> = (0..targets.len()).filter(|&i| roles[i] == Role::Tried).collect();
+                let helpers: Vec<usize> = tried.iter().map(|&i| targets[i].func_ptr as usize).collect();
+                let known = crate::reconstruction_search::priority_keys(current_func.map(|p| p as usize), &helpers)?;
+                let mut keys = vec![false; targets.len()];
+                tried.iter().zip(known).for_each(|(&i, key)| keys[i] = key);
+                Some(keys)
+            })
+            .flatten();
+        let continuations = any_tried && targets.iter().any(|t| t.cps_loop_return);
+        Self { roles, keys, any_tried, continuations }
+    }
+
+    /// Those of one body, worked out once per iteration.
+    fn of(targets: &[Target], current_func: Option<FnPtr>, newly: &mut Progress) -> std::rc::Rc<Self> {
+        if let Some(body_targets) = newly.body_targets.get(&current_func) {
+            return body_targets.clone();
+        }
+        let body_targets = std::rc::Rc::new(Self::new(targets, current_func, newly));
+        newly.body_targets.insert(current_func, body_targets.clone());
+        body_targets
+    }
+
+    /// The targets of `active` to try, in `reconstruction_search::prioritize`
+    /// order (a stable partition by the body's keys), and their rivals.
+    #[cfg(test)]
+    fn prioritize(&self, active: &[usize]) -> (Vec<usize>, Vec<usize>) {
+        let with = |role: Role| active.iter().copied().filter(move |&i| self.roles[i] == role);
+        let tried = match &self.keys {
+            Some(keys) => with(Role::Tried).filter(|&i| keys[i]).chain(with(Role::Tried).filter(|&i| !keys[i])).collect(),
+            None => with(Role::Tried).collect(),
+        };
+        (tried, with(Role::Rival).collect())
+    }
+}
+
+/// The lines `node` carries outside its blocks.
+fn statement_lines(node: &Statement) -> crate::source_lines::SourceLines {
+    if !crate::source_lines::compound(node) {
+        return crate::source_lines::statement(node);
+    }
+    let mut lines = crate::source_lines::SourceLines::default();
+    node.visit_rvalues(&mut |item| {
+        lines.merge(crate::source_lines::value(item));
+        true
+    });
+    lines
+}
+
+/// The copies of an evidence target's helper this round may count in a body.
+/// A fold variant only where its helper's copies there refer to number
+/// constants, which its equations need, or where a constant truth may decide
+/// a select of its pattern.
+fn copies_here(target: &Target, current_func: Option<FnPtr>, newly: &Progress) -> u32 {
+    match &newly.lines {
+        Some(lines) if target.fold.is_none()
+            || target.folds_truth
+            || target.proto.zip(lines.caller(current_func)).is_some_and(|(proto, caller)| lines.copies.constants_in_copies(Some(caller), proto)) =>
+        {
+            // A nested round tries a helper only where copies of it sit in
+            // others' copies: elsewhere the tree is as the last probe saw it.
+            match &newly.evidence_nested {
+                None => lines.copies(current_func, target.proto),
+                Some(pending) if lines.caller(current_func).zip(target.proto)
+                    .is_some_and(|(caller, helper)| pending.contains(&(caller as u32, helper as u32))) =>
+                {
+                    lines.copies_at_any_depth(current_func, target.proto)
+                }
+                Some(_) => 0,
+            }
+        }
+        _ => 0,
+    }
 }
 
 /// The rounds in which helpers below the readability floor are matched
@@ -695,7 +906,7 @@ fn admitted_pairs(progress: &Progress) -> FxHashSet<(Option<FnPtr>, RcLocal)> {
     let pairs: Vec<_> = progress.probed.iter().collect();
     let counts: Vec<evidence::Probed> = pairs
         .iter()
-        .map(|&(key, &(hits, proto))| {
+        .map(|&(key, &(hits, proto, by_lines))| {
             let caller = lines.caller(key.0);
             evidence::Probed {
                 caller,
@@ -703,6 +914,7 @@ fn admitted_pairs(progress: &Progress) -> FxHashSet<(Option<FnPtr>, RcLocal)> {
                 hits,
                 rebuilt: progress.rebuilt.get(key).copied().unwrap_or(0),
                 folded_left: proto.map_or(0, |helper| evidence::folded_left(&lines.copies, caller, helper)),
+                by_lines,
             }
         })
         .collect();
@@ -725,8 +937,8 @@ fn admitted_pairs(progress: &Progress) -> FxHashSet<(Option<FnPtr>, RcLocal)> {
         }
         if crate::env_flag!("MEDAL_TRACE_EVIDENCE") {
             eprintln!(
-                "EVIDENCE caller=p{:?} helper={} proto=p{:?} hits={} rebuilt={} copies={copies}+{nested} folded_left={} admit={admit}",
-                count.caller, binder, count.helper, count.hits, count.rebuilt, count.folded_left
+                "EVIDENCE caller=p{:?} helper={} proto=p{:?} hits={} rebuilt={} copies={copies}+{nested} folded_left={} by_lines={} admit={admit}",
+                count.caller, binder, count.helper, count.hits, count.rebuilt, count.folded_left, count.by_lines
             );
         }
         if admit {
@@ -745,11 +957,20 @@ pub(crate) fn count_rebuilt_calls(
     function: Option<FnPtr>,
     out: &mut FxHashMap<(Option<FnPtr>, RcLocal), usize>,
 ) {
-    fn visit(value: &RValue, binders: &FxHashSet<RcLocal>, function: Option<FnPtr>, out: &mut FxHashMap<(Option<FnPtr>, RcLocal), usize>) {
+    count_rebuilt_by(stmts, &|binder| binders.contains(binder), function, out);
+}
+
+fn count_rebuilt_by(
+    stmts: &[Statement],
+    binders: &impl Fn(&RcLocal) -> bool,
+    function: Option<FnPtr>,
+    out: &mut FxHashMap<(Option<FnPtr>, RcLocal), usize>,
+) {
+    fn visit(value: &RValue, binders: &impl Fn(&RcLocal) -> bool, function: Option<FnPtr>, out: &mut FxHashMap<(Option<FnPtr>, RcLocal), usize>) {
         if let RValue::Call(call) | RValue::Select(Select::Call(call)) = value
             && call.rebuilt.is_some()
             && let RValue::Local(callee) = call.value.as_ref()
-            && binders.contains(callee)
+            && binders(callee)
         {
             *out.entry((function, callee.clone())).or_default() += 1;
         }
@@ -765,7 +986,7 @@ pub(crate) fn count_rebuilt_calls(
         if let Statement::Call(call) = statement
             && call.rebuilt.is_some()
             && let RValue::Local(callee) = call.value.as_ref()
-            && binders.contains(callee)
+            && binders(callee)
         {
             *out.entry((function, callee.clone())).or_default() += 1;
         }
@@ -871,21 +1092,60 @@ fn holds_rebuilt_call(stmts: &[Statement], callee: &RcLocal) -> bool {
 /// window whose nodes carry lines, none of them the helper's, is code
 /// written out (`a + (b - a) * t` beside a copy of `lerp`).
 fn written_elsewhere(window: &[Statement], helper: crate::source_lines::SourceLines) -> bool {
-    use crate::source_lines::{SourceLines, statement, value};
+    helper.known() && helper_overlap(window, helper) == Some(false)
+}
+
+fn helper_overlap(window: &[Statement], helper: crate::source_lines::SourceLines) -> Option<bool> {
+    use crate::source_lines::SourceLines;
     // Whether a node of `stmts` carries the helper's lines; `known`: any lines.
     fn walk(stmts: &[Statement], helper: SourceLines, known: &mut bool) -> bool {
         stmts.iter().any(|node| {
-            let mut lines = statement(node);
-            node.visit_rvalues(&mut |item| {
-                lines.merge(value(item));
-                true
-            });
+            let lines = statement_lines(node);
             *known |= lines.known();
-            lines.overlaps(helper) || nested_blocks(node).iter().any(|block| walk(&block.lock().0, helper, known))
+            lines.overlaps(helper) || nested_blocks(node).any(|block| walk(&block.lock().0, helper, known))
         })
     }
     let mut known = false;
-    helper.known() && !walk(window, helper, &mut known) && known
+    let overlap = walk(window, helper, &mut known);
+    known.then_some(overlap)
+}
+
+/// Whether line info shows every statement of `window` with lines, one at
+/// least, among the helper's own (`helper`).
+fn on_helper_lines(window: &[Statement], helper: crate::source_lines::SourceLines) -> bool {
+    let mut known = window.iter().map(statement_lines).filter(|lines| lines.known()).peekable();
+    known.peek().is_some() && known.all(|lines| lines.overlaps(helper))
+}
+
+/// Whether line info shows `value` outside the helper's lines.
+fn off_helper_lines(value: &RValue, helper: crate::source_lines::SourceLines) -> bool {
+    crate::node_origins::value(value).is_some_and(|origin| origin.1.known() && helper.known() && !origin.1.overlaps(helper))
+}
+
+/// Whether line info shows `value` among the helper's own lines. A select
+/// the structurer made of a branch has no line itself: the operations it
+/// chooses between with one must show it then.
+fn value_on_helper_lines(value: &RValue, helper: crate::source_lines::SourceLines) -> bool {
+    fn shown(value: &RValue, helper: crate::source_lines::SourceLines) -> Option<bool> {
+        if let Some(origin) = crate::node_origins::value(value).filter(|origin| origin.1.known()) {
+            return Some(origin.1.overlaps(helper));
+        }
+        let select = match value {
+            RValue::Binary(binary) => matches!(binary.operation, BinaryOperation::And | BinaryOperation::Or),
+            RValue::Unary(unary) => unary.operation == UnaryOperation::Not,
+            RValue::IfExpression(_) => true,
+            _ => false,
+        };
+        let mut found = None;
+        if select {
+            value.visit_rvalues(&mut |operand| {
+                found = shown(operand, helper).or(found);
+                found != Some(false)
+            });
+        }
+        found
+    }
+    shown(value, helper) == Some(true)
 }
 
 /// The stores a helper's body opens with into a table parameter
@@ -896,47 +1156,7 @@ fn written_elsewhere(window: &[Statement], helper: crate::source_lines::SourceLi
 /// rebuilt, [`refold_entry_stores`] folds them back. The keys taken out of
 /// each table.
 fn unfold_helper_entry_stores(body: &mut Block) -> FxHashMap<RcLocal, FxHashSet<Vec<u8>>> {
-    fn each_block(stmts: &[Statement], visit: &mut impl FnMut(&[Statement])) {
-        visit(stmts);
-        for statement in stmts {
-            for block in nested_blocks(statement) {
-                each_block(&block.lock().0, visit);
-            }
-            statement.traverse_rvalues_ref(&mut |value| {
-                if let RValue::Closure(closure) = value {
-                    each_block(&closure.function.0.lock().body.0, visit);
-                }
-            });
-        }
-    }
-    let field_store = |statement: &Statement| match statement {
-        Statement::Assign(store) if !store.prefix && store.left.len() == 1 && store.right.len() == 1 => match &store.left[0] {
-            LValue::Index(index) => match (index.left.as_ref(), index.right.as_ref()) {
-                (RValue::Local(base), RValue::Literal(Literal::String(key))) => Some((base.clone(), key.clone())),
-                _ => None,
-            },
-            _ => None,
-        },
-        _ => None,
-    };
-    let mut keys: FxHashSet<Vec<u8>> = FxHashSet::default();
-    each_block(&body.0, &mut |stmts| {
-        for statement in stmts {
-            if let Statement::Assign(declaration) = statement
-                && declaration.prefix
-                && let [RValue::Closure(closure)] = declaration.right.as_slice()
-            {
-                let function = closure.function.0.lock();
-                let mut leading = function.body.0.iter().map_while(|statement| field_store(statement));
-                if let Some((base, key)) = leading.next()
-                    && function.parameters.contains(&base)
-                {
-                    keys.insert(key);
-                    keys.extend(leading.take_while(|(other, _)| *other == base).map(|(_, key)| key));
-                }
-            }
-        }
-    });
+    let keys = helper_entry_keys(body);
     let mut unfolded = FxHashMap::default();
     if keys.is_empty() {
         return unfolded;
@@ -977,6 +1197,40 @@ fn unfold_helper_entry_stores(body: &mut Block) -> FxHashMap<RcLocal, FxHashSet<
     unfolded
 }
 
+/// The fields helpers store into a parameter first thing.
+fn helper_entry_keys(body: &Block) -> FxHashSet<Vec<u8>> {
+    let field_store = |statement: &Statement| match statement {
+        Statement::Assign(store) if !store.prefix && store.left.len() == 1 && store.right.len() == 1 => match &store.left[0] {
+            LValue::Index(index) => match (index.left.as_ref(), index.right.as_ref()) {
+                (RValue::Local(base), RValue::Literal(Literal::String(key))) => Some((base.clone(), key.clone())),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut keys: FxHashSet<Vec<u8>> = FxHashSet::default();
+    crate::functions::each_creating(body, |body, _| {
+        body.any_statement(&mut |statement| {
+            if let Statement::Assign(declaration) = statement
+                && declaration.prefix
+                && let [RValue::Closure(closure)] = declaration.right.as_slice()
+            {
+                let function = closure.function.0.lock();
+                let mut leading = function.body.0.iter().map_while(|statement| field_store(statement));
+                if let Some((base, key)) = leading.next()
+                    && function.parameters.contains(&base)
+                {
+                    keys.insert(key);
+                    keys.extend(leading.take_while(|(other, _)| *other == base).map(|(_, key)| key));
+                }
+            }
+            false
+        });
+    });
+    keys
+}
+
 /// The stores [`unfold_helper_entry_stores`] took out of a constructor that
 /// still follow it: entries again.
 fn refold_entry_stores(stmts: &mut Vec<Statement>, unfolded: &FxHashMap<RcLocal, FxHashSet<Vec<u8>>>) {
@@ -1015,15 +1269,15 @@ fn refold_entry_stores(stmts: &mut Vec<Statement>, unfolded: &FxHashMap<RcLocal,
 }
 
 /// The statement blocks `statement` holds, function bodies aside.
-fn nested_blocks(statement: &Statement) -> Vec<Arc<Mutex<Block>>> {
+fn nested_blocks(statement: &Statement) -> impl Iterator<Item = &Arc<Mutex<Block>>> {
     match statement {
-        Statement::If(branch) => vec![branch.then_block.clone(), branch.else_block.clone()],
-        Statement::While(node) => vec![node.block.clone()],
-        Statement::Repeat(node) => vec![node.block.clone()],
-        Statement::NumericFor(node) => vec![node.block.clone()],
-        Statement::GenericFor(node) => vec![node.block.clone()],
-        _ => Vec::new(),
-    }
+        Statement::If(branch) => [Some(&branch.then_block), Some(&branch.else_block)],
+        Statement::While(node) => [Some(&node.block), None],
+        Statement::Repeat(node) => [Some(&node.block), None],
+        Statement::NumericFor(node) => [Some(&node.block), None],
+        Statement::GenericFor(node) => [Some(&node.block), None],
+        _ => [None, None],
+    }.into_iter().flatten()
 }
 
 /// A function only ever called, all of whose calls Luau `-O2` inlined: an
@@ -1058,7 +1312,12 @@ fn collect_orphans(body: &Block, chunk: &[(RcLocal, Closure)], nested: bool) -> 
                 if let RValue::Closure(closure) = value {
                     let function = closure.function.0.lock();
                     for (index, (binder, orphan)) in function.orphans.iter().enumerate() {
-                        if function.orphans[..index].iter().any(|(_, earlier)| twins(earlier, orphan)) {
+                        if function.orphans[..index].iter().any(|(_, earlier)| twins(earlier, orphan))
+                            || !captures_in_scope(orphan, &function.body.0, &|local| {
+                                function.parameters.contains(local)
+                                    || closure.upvalues.iter().any(|(Upvalue::Copy(outer) | Upvalue::Ref(outer))| outer == local)
+                            })
+                        {
                             continue;
                         }
                         out.push((
@@ -1091,7 +1350,9 @@ fn collect_orphans(body: &Block, chunk: &[(RcLocal, Closure)], nested: bool) -> 
     let mut found: Vec<(Orphan, Closure)> = chunk
         .iter()
         .enumerate()
-        .filter(|&(index, (_, closure))| !chunk[..index].iter().any(|(_, earlier)| twins(earlier, closure)))
+        .filter(|&(index, (_, closure))| {
+            !chunk[..index].iter().any(|(_, earlier)| twins(earlier, closure)) && captures_in_scope(closure, &body.0, &|_| false)
+        })
         .map(|(_, (binder, closure))| {
             let orphan = Orphan { binder: binder.clone(), function: closure.function.0.clone(), scope: None, scope_function: None, twin: 0 };
             (orphan, closure.clone())
@@ -1118,6 +1379,25 @@ fn collect_orphans(body: &Block, chunk: &[(RcLocal, Closure)], nested: bool) -> 
         });
     }
     found.into_iter().map(|(orphan, _)| orphan).collect()
+}
+
+/// Whether a kept-aside literal may be declared at the top level of `body`,
+/// its scope, before any statement of it that reads what it captures: each
+/// capture is the scope's own from the start (`given`) or declared at that
+/// level, and one captured by value is not written after.
+fn captures_in_scope(orphan: &Closure, body: &[Statement], given: &dyn Fn(&RcLocal) -> bool) -> bool {
+    orphan.upvalues.iter().all(|upvalue| {
+        let (Upvalue::Copy(local) | Upvalue::Ref(local)) = upvalue;
+        let declares = |statement: &&Statement| matches!(statement, Statement::Assign(assign)
+            if assign.prefix && assign.left.iter().any(|left| left.as_local() == Some(local)));
+        (given(local) || body.iter().any(|statement| declares(&statement)))
+            && (matches!(upvalue, Upvalue::Ref(_)) || {
+                let mut written = FxHashSet::default();
+                body.iter().filter(|statement| !declares(statement))
+                    .for_each(|statement| collect_written(std::slice::from_ref(statement), &mut written));
+                !written.contains(local)
+            })
+    })
 }
 
 /// Two literals one function kept aside alike: the same prototype with the
@@ -1248,20 +1528,19 @@ pub fn deinline_with_orphans(body: &mut Block, chunk_orphans: &mut Vec<(RcLocal,
 /// before helper patterns and site windows are cached. A single-use closure
 /// snapshot can move to an adjacent argument only when all its captures stay fixed.
 fn normalize_stable_capture_snapshots(body: &mut Block, captures: &crate::deinline_safety::CaptureSafety) -> bool {
-    if !captures.unique_function_bodies() { return false; }
+    if !captures.unique_function_bodies() || !crate::functions::any(body, |body| stable_snapshot(&body.0, captures)) {
+        return false;
+    }
     let usage = crate::inline_temps::collect_usage(body);
     let mut aliases = FxHashMap::default();
     fn walk(body: &mut Block, captures: &crate::deinline_safety::CaptureSafety,
-        usage: &FxHashMap<RcLocal, crate::inline_temps::Usage>, aliases: &mut FxHashMap<RcLocal, RcLocal>,
+        usage: &crate::inline_temps::Usages, aliases: &mut FxHashMap<RcLocal, RcLocal>,
         visited: &mut FxHashSet<FnPtr>) -> bool {
         body.0.retain(|statement| {
             let Statement::Assign(assign) = statement else { return true };
             let ([LValue::Local(snapshot)], [RValue::Local(source)]) =
                 (assign.left.as_slice(), assign.right.as_slice()) else { return true };
-            let named = snapshot.0.0.lock().0.is_some();
-            if !assign.prefix || assign.parallel || assign.compound || snapshot == source
-                || snapshot.preserve_binding()
-                || (named && !crate::inline_temps::is_generated_temp(snapshot))
+            if !snapshot_declaration(assign, snapshot, source)
                 || !captures.uncaptured(snapshot) || captures.uncaptured(source)
                 || !captures.never_reassigned(source)
                 || !usage.get(snapshot).is_some_and(|u| u.writes == 1 && u.reads == 1 && !u.captured)
@@ -1327,38 +1606,76 @@ fn normalize_stable_capture_snapshots(body: &mut Block, captures: &crate::deinli
 /// [`deinline_with_orphans`], where `nested` says whether a function of
 /// the chunk may hold orphans of its own (else none is looked for).
 pub fn deinline_orphans_in(body: &mut Block, chunk_orphans: &mut Vec<(RcLocal, Closure)>, nested: bool) {
-    while deinline_orphans_in_with_literal_numbers(body, chunk_orphans, nested, false) {}
+    while deinline_orphans_in_with_literal_numbers(body, chunk_orphans, nested, false).again {}
+}
+
+/// What one run of the de-inliner did.
+#[derive(Default)]
+pub struct Run {
+    /// A function literal kept aside went back into the tree: its body is
+    /// scanned as any function's on the next run, with the helpers in scope
+    /// where it now stands.
+    pub again: bool,
+    /// The tree is not what it was.
+    pub changed: bool,
 }
 
 /// `literal_numbers` requires number constants to retain their literal spelling,
 /// rather than becoming optional environment reads such as `math.pi`.
 ///
-/// Whether a function literal kept aside went back into the tree: its body
-/// is scanned as any function's on the next pass, with the helpers in scope
-/// where it now stands.
 pub fn deinline_orphans_in_with_literal_numbers(body: &mut Block, chunk_orphans: &mut Vec<(RcLocal, Closure)>,
-    nested: bool, literal_numbers: bool) -> bool {
+    nested: bool, literal_numbers: bool) -> Run {
     let orphans = if nested || !chunk_orphans.is_empty() { collect_orphans(body, chunk_orphans, nested) } else { Vec::new() };
     // What line info shows of the inlined copies (E1), if the chunk has any.
     let copies = evidence::current();
+    let tidy = Tidy::of(body, literal_numbers);
+    let shown = copies.as_ref().and_then(|copies| shown_helpers(body, chunk_orphans, copies));
+    // No helper of the module has a copy a target could match, and the
+    // rewrites that need none have no candidate.
+    if orphans.is_empty()
+        && !tidy.snapshots
+        && !tidy.imports
+        && let (Some(copies), Some(shown)) = (&copies, &shown)
+        && copies.constant_copies.is_empty()
+        && !crate::functions::any(body, |body| declares_any(body, shown))
+        && !(tidy.stores && !helper_entry_keys(body).is_empty())
+    {
+        crate::telemetry::count("skipped_without_targets", 1);
+        return Run::default();
+    }
     // Every rewrite needs a target; the module-wide censuses below are only
     // worth building when some helper passes the per-declaration gates.
     if !any_structural_target(body, copies.as_deref()) && orphans.is_empty() {
         crate::telemetry::count("skipped_without_targets", 1);
-        return false;
+        return Run::default();
     }
-    let census = |body: &Block| crate::deinline_safety::CaptureSafety::new(body).with_literal_numbers(literal_numbers);
+    let kept = std::rc::Rc::new(kept_constants::take(body));
+    let run = deinline_targets(body, chunk_orphans, orphans, copies, tidy, shown, literal_numbers, &kept);
+    kept_constants::restore(body, &kept);
+    run
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deinline_targets(body: &mut Block, chunk_orphans: &mut Vec<(RcLocal, Closure)>, orphans: Vec<Orphan>,
+    copies: Option<std::rc::Rc<evidence::Copies>>, tidy: Tidy, shown: Option<FxHashSet<usize>>, literal_numbers: bool,
+    kept: &std::rc::Rc<kept_constants::Kept>) -> Run {
+    let census = |body: &Block| crate::deinline_safety::CaptureSafety::new(body)
+        .with_literal_numbers(literal_numbers).with_kept_constants(kept.clone());
     let mut captures = census(body);
     if !captures.complete() || captures.dynamic_environment() || captures.call_frames_untracked() {
         crate::telemetry::count("skipped_without_targets", 1);
-        return false;
+        return Run::default();
     }
     // Detached orphan bodies are not part of this census's capture inventory.
+    let (mut normalized, mut folded) = (false, false);
     if orphans.is_empty() {
-        if normalize_stable_capture_snapshots(body, &captures) {
+        normalized = tidy.snapshots && normalize_stable_capture_snapshots(body, &captures);
+        if normalized {
+            crate::functions::refresh(body);
             captures = census(body);
         }
-        if crate::fold_import_callees::fold_literal_number_import_callees(body, &captures) {
+        folded = (normalized || tidy.imports) && crate::fold_import_callees::fold_literal_number_import_callees(body, &captures);
+        if folded {
             captures = census(body);
         }
     }
@@ -1370,29 +1687,38 @@ pub fn deinline_orphans_in_with_literal_numbers(body: &mut Block, chunk_orphans:
     }
     // What each literal captures, so no rewrite changes whether Luau shares
     // it (`literal_sharing`).
-    let _sharing = crate::literal_sharing::enter(body, chunk_orphans);
+    let _sharing = crate::literal_sharing::enter(body, chunk_orphans, kept);
     // Helpers every call of which returns exactly one value, read off the
     // declarations before any rewrite can replace one (`local f = factory()`
     // no longer shows `f`'s body). Only their calls may move into a place
     // that takes every value (`return f()`); unknown arity keeps the local.
     let mut single_valued: FxHashSet<RcLocal> = FxHashSet::default();
-    each_closure_decl(&body.0, &mut |binder, function| {
+    let mut declarations: Vec<(RcLocal, Arc<Mutex<Function>>)> = Vec::new();
+    crate::functions::each_declared(body, |binder, function| {
         if returns_exactly_one(&function.lock().body.0) {
             single_valued.insert(binder.clone());
         }
+        declarations.push((binder.clone(), function.clone()));
     });
     for orphan in &orphans {
         if returns_exactly_one(&orphan.function.lock().body.0) {
             single_valued.insert(orphan.binder.clone());
         }
     }
+    let single_valued = std::rc::Rc::new(single_valued);
     let orphan_twins = std::rc::Rc::new(orphans.iter().map(|orphan| (orphan.binder.clone(), orphan.twin)).collect::<FxHashMap<_, _>>());
     // The entry budget census describes the unchanged first iteration too.
     // Later iterations rebuild it after rewriting; no mutable-tree facts are
     // retained across a revision, and this summary owns only numeric IDs.
     let mut initial_captures = Some(std::rc::Rc::new(captures));
     let search = std::rc::Rc::new(crate::deinline_safety::SearchBudget::default());
-    let lines = copies.map(|copies| std::rc::Rc::new(Evidence { copies, protos: Default::default() }));
+    let lines = copies.map(|copies| std::rc::Rc::new(Evidence::new(copies)));
+    if let Some(lines) = &lines {
+        crate::functions::any_function(body, |function, body| {
+            lines.protos.borrow_mut().insert(Arc::as_ptr(&function.0), body.bytecode_proto_id);
+            false
+        });
+    }
     // The evidence rounds (E1) have a budget of their own, so the targets
     // above the floor search as they would without line evidence.
     let evidence_search = std::rc::Rc::new(crate::deinline_safety::SearchBudget::default());
@@ -1411,19 +1737,18 @@ pub fn deinline_orphans_in_with_literal_numbers(body: &mut Block, chunk_orphans:
     // removes statements, so the effective count can only drop — meaning the once-
     // map can over-refuse a pathological reassigned-then-inlined binder but can
     // NEVER wrongly admit one.
-    let mut write_counts: FxHashMap<RcLocal, usize> = FxHashMap::default();
+    let write_counts;
     {
         let _span = crate::telemetry::Span::new("D_WRITE_CENSUS");
-        crate::expr_deinline::collect_write_counts(&body.0, &mut write_counts);
+        write_counts = crate::expr_deinline::chunk_write_counts(body);
         crate::telemetry::count("bindings", write_counts.len() as u64);
     }
     // The module's pure helpers (plan E2), which fold variants' equations
     // may fold through: only with line evidence, which admits those.
-    let pure = lines.as_ref().map(|_| {
-        let mut declarations = Vec::new();
-        each_closure_decl(&body.0, &mut |binder, function| declarations.push((binder.clone(), function.clone())));
-        std::rc::Rc::new(fold::PureHelpers::of(&declarations, &write_counts))
-    });
+    let pure = lines.as_ref().map(|_| std::rc::Rc::new(fold::PureHelpers::of(&declarations, &write_counts)));
+    // Past this many the budget of helpers below may run out, which counts
+    // every accepted one.
+    let shown = shown.filter(|_| declarations.len() + orphans.len() <= HELPER_LIMIT);
     // What the previous iteration rewrote: it decides which targets can match
     // anew (`Target::focused`).
     let mut previous: Option<Progress> = None;
@@ -1449,7 +1774,11 @@ pub fn deinline_orphans_in_with_literal_numbers(body: &mut Block, chunk_orphans:
     // since, and the targets of the last collection.
     let mut helper_cache = HelperCache::default();
     let mut last_targets: Option<Vec<Target>> = None;
-    for _ in 0..64 {
+    let mut aside = std::rc::Rc::new(SetAside::default());
+    let mut rounds = 64;
+    let mut reordered = false;
+    while rounds > 0 {
+        rounds -= 1;
         dprof::inc(&dprof::ITERATIONS, 1);
         crate::telemetry::count("iterations", 1);
         let targets = {
@@ -1481,7 +1810,9 @@ pub fn deinline_orphans_in_with_literal_numbers(body: &mut Block, chunk_orphans:
                     if let Some(last) = last_targets.take() {
                         helper_cache.keep_targets(last);
                     }
-                    let mut targets = collect_targets(body, &write_counts, &single_valued, captures, lines.as_ref(), pure.as_ref(), &orphans, &mut helper_cache);
+                    let facts = HelperFacts { single_valued: single_valued.clone(), captures, lines: lines.clone(), pure: pure.clone() };
+                    let (mut targets, helpers) = collect_targets(body, &write_counts, &facts, shown.as_ref(), &orphans, &mut helper_cache);
+                    aside = std::rc::Rc::new(SetAside { helpers, facts: Some(facts), accepted: Default::default() });
                     crate::telemetry::count("accepted_targets", targets.len() as u64);
                     // The budget counts helpers: a value helper's discard
                     // variant shares its definition. Helpers line evidence
@@ -1499,11 +1830,11 @@ pub fn deinline_orphans_in_with_literal_numbers(body: &mut Block, chunk_orphans:
                             })
                             .count()
                     };
-                    if helpers(false) > 256 {
+                    if helpers(false) > HELPER_LIMIT {
                         crate::telemetry::count("target_budget_exhausted", 1);
                         break;
                     }
-                    if helpers(true) > 256 {
+                    if helpers(true) > HELPER_LIMIT {
                         crate::telemetry::count("evidence_target_budget_exhausted", 1);
                         targets.retain(|target| !target.evidence);
                     }
@@ -1527,7 +1858,7 @@ pub fn deinline_orphans_in_with_literal_numbers(body: &mut Block, chunk_orphans:
             }
             targets
         };
-        if targets.is_empty() {
+        if targets.is_empty() && (lines.as_ref().is_none_or(|lines| lines.copies.constant_copies.is_empty()) || !aside.any_accepted()) {
             break;
         }
         // f_local -> its targets' indices (a value helper and the variant
@@ -1547,13 +1878,23 @@ pub fn deinline_orphans_in_with_literal_numbers(body: &mut Block, chunk_orphans:
             evidence_nested: evidence_nested.clone(),
             lines: lines.clone(),
             orphan_twins: orphan_twins.clone(),
+            aside: Some(aside.clone()),
             ..Progress::default()
         };
         for (index, target) in targets.iter().enumerate() {
             if let Some(scope) = target.orphan {
                 newly.orphan_scopes.entry(scope).or_default().push(index);
             }
+            match target.proto {
+                Some(proto) => newly.by_proto.entry(proto).or_default().push(index),
+                None => newly.without_proto.push(index),
+            }
         }
+        newly.loud = crate::functions::unshared(body).then(|| crate::functions::marked_functions(body, |function| {
+            let current_func = function.map(|(handle, _)| Arc::as_ptr(&handle.0));
+            function.is_some_and(|(_, function)| !function.orphans.is_empty())
+                || !newly.none_shown(current_func) && BodyTargets::of(&targets, current_func, &mut newly).any_tried
+        }));
         let chunk_orphans_active = newly.orphan_scopes.get(&None).cloned().unwrap_or_default();
         {
             let _span = crate::telemetry::Span::new("D_SCAN");
@@ -1563,22 +1904,26 @@ pub fn deinline_orphans_in_with_literal_numbers(body: &mut Block, chunk_orphans:
                 (EvidenceRound::Off, true) => "D_SCAN_ASSIGN",
                 (EvidenceRound::Off, false) => "D_SCAN_PLAIN",
             });
-            deinline_block(
-                &mut body.0,
-                &targets,
-                &decl_map,
-                &chunk_orphans_active,
-                &[],
-                &Enclosing::function(&[]),
-                None,
-                true,
-                true,
-                false,
-                &mut newly,
-            );
+            if newly.loud.as_ref().is_none_or(|loud| !loud.is_empty()) {
+                deinline_block(
+                    &mut body.0,
+                    &targets,
+                    &decl_map,
+                    &chunk_orphans_active,
+                    None,
+                    &[],
+                    &Enclosing::function(&[]),
+                    None,
+                    true,
+                    true,
+                    false,
+                    &mut newly,
+                );
+            }
             scan_orphan_bodies(chunk_orphans, &targets, &decl_map, &chunk_orphans_active, &mut newly);
             crate::telemetry::count("converted_binders", newly.binders.len() as u64);
         }
+        reordered |= newly.reordered;
         // Fixed point is reached when an iteration rewrites NOTHING. `newly` gains a
         // binder on EVERY splice (`deinline_block` -> `newly.insert(hit.f_local)`),
         // so `newly.is_empty()` ⟺ zero sites rewritten this iteration ⟺ the AST is
@@ -1622,6 +1967,7 @@ pub fn deinline_orphans_in_with_literal_numbers(body: &mut Block, chunk_orphans:
                     }
                     break;
                 }
+                late_assign_phase(&mut assign_phase, &mut rounds, &aside);
                 evidence_round = EvidenceRound::Admit(std::rc::Rc::new(admitted));
                 unchanged_targets = Some(targets);
                 previous = Some(newly);
@@ -1631,7 +1977,7 @@ pub fn deinline_orphans_in_with_literal_numbers(body: &mut Block, chunk_orphans:
             _ => {}
         }
         if newly.binders.is_empty() {
-            if !assign_phase && targets.iter().any(|target| !target.evidence && (target.kind == TKind::Value || target.late())) {
+            if !assign_phase && targets.iter().any(Target::waits_for_assign_phase) {
                 assign_phase = true;
                 entering_assign_phase = true;
                 unchanged_targets = Some(targets);
@@ -1643,6 +1989,9 @@ pub fn deinline_orphans_in_with_literal_numbers(body: &mut Block, chunk_orphans:
             // targets reading those helpers may then match.
             if !constant_copies_done && let Some(lines) = &lines {
                 constant_copies_done = true;
+                if !lines.copies.constant_copies.is_empty() && late_assign_phase(&mut assign_phase, &mut rounds, &aside) {
+                    newly.contested.clear();
+                }
                 let rebuilt = {
                     let _span = crate::telemetry::Span::new("D_CONSTANT_COPIES");
                     constant_copies::rebuild(body, &lines.copies, &write_counts)
@@ -1669,6 +2018,9 @@ pub fn deinline_orphans_in_with_literal_numbers(body: &mut Block, chunk_orphans:
             break;
         }
         current_captures = None;
+        if newly.moved_functions {
+            crate::functions::refresh(body);
+        }
         converted.extend(newly.binders.iter().cloned());
         helper_cache.forget_rewritten(&newly.bodies);
         last_targets = Some(targets);
@@ -1679,6 +2031,9 @@ pub fn deinline_orphans_in_with_literal_numbers(body: &mut Block, chunk_orphans:
         crate::reconstruction_stats::refuse_site("search_budget_exhausted");
     }
     let materialized = !orphans.is_empty() && materialize_orphans(body, chunk_orphans, &orphans, &converted);
+    if materialized {
+        crate::functions::refresh(body);
+    }
     if !unfolded.is_empty() {
         refold_entry_stores(&mut body.0, &unfolded);
     }
@@ -1686,15 +2041,23 @@ pub fn deinline_orphans_in_with_literal_numbers(body: &mut Block, chunk_orphans:
         {
             let _t = dprof::T::new(&dprof::COLLAPSE_US);
             let _span = crate::telemetry::Span::new("D_COLLAPSE_RESULTS");
-            // The collapse reads the final tree's registers and stable values.
-            let captures = current_captures
-                .unwrap_or_else(|| std::rc::Rc::new(census(body)));
-            let facts = Collapse { single_valued: &single_valued, captures: &captures, function: None };
-            collapse_value_results(&mut body.0, &facts, &FxHashSet::default());
+            let holders = crate::functions::unshared(body).then(|| crate::functions::marked(body, |body| body.any_statement(&mut |statement|
+                matches!(statement, Statement::Assign(assign) if value_call_decl(assign).is_some()))));
+            if holders.as_ref().is_none_or(|holders| !holders.is_empty()) {
+                // Detached helpers are absent from the matching census. Once
+                // restored, they may write a caller cell before a following
+                // read. Never fold across that read using the earlier facts.
+                let captures = current_captures
+                    .filter(|_| !materialized && unfolded.is_empty() && !reordered)
+                    .unwrap_or_else(|| std::rc::Rc::new(census(body)));
+                let facts = Collapse { single_valued: &single_valued, captures: &captures, function: None, holders: holders.as_ref() };
+                collapse_value_results(&mut body.0, &facts, &FxHashSet::default());
+                crate::functions::refresh(body);
+            }
         }
     }
     dprof::dump();
-    materialized
+    Run { again: materialized, changed: normalized || folded || materialized || reordered || !unfolded.is_empty() || !converted.is_empty() }
 }
 
 // ===================================================================
@@ -1721,26 +2084,15 @@ fn is_match_trivia(s: &Statement) -> bool {
 /// `rest` (the statements following some statement) is exactly one unconditional
 /// void `return`, ignoring trivia — so control never continues past it and the
 /// statement before it sits in tail-control position (see `deinline_block`).
-/// For each statement, whether the ones after it are a lone void `return`,
-/// trivia aside: one backward pass.
-fn void_return_tails(stmts: &[Statement]) -> Vec<bool> {
-    #[derive(Clone, Copy, PartialEq)]
-    enum Suffix {
-        Nothing,
-        VoidReturn,
-        Other,
-    }
-    let mut tails = vec![false; stmts.len()];
-    let mut after = Suffix::Nothing;
-    for (j, statement) in stmts.iter().enumerate().rev() {
-        tails[j] = after == Suffix::VoidReturn;
-        after = match (statement, after) {
-            (statement, after) if is_match_trivia(statement) => after,
-            (Statement::Return(ret), Suffix::Nothing) if ret.values.is_empty() => Suffix::VoidReturn,
-            _ => Suffix::Other,
-        };
-    }
-    tails
+/// Only the previous non-trivia statement and the trivia up to the
+/// return can have this suffix. Also return the last statement for loops.
+fn void_return_tails(stmts: &[Statement]) -> (Option<usize>, std::ops::Range<usize>) {
+    let mut effective = stmts.iter().enumerate().rev().filter(|(_, s)| !is_match_trivia(s));
+    let Some((end, last)) = effective.next() else { return (None, 0..0) };
+    let tails = if matches!(last, Statement::Return(ret) if ret.values.is_empty()) {
+        effective.next().map_or(0, |(at, _)| at)..end
+    } else { 0..0 };
+    (Some(end), tails)
 }
 
 /// `void_return_tails` for one suffix, scanning it whole.
@@ -1844,6 +2196,8 @@ struct Collapse<'a> {
     single_valued: &'a FxHashSet<RcLocal>,
     captures: &'a crate::deinline_safety::CaptureSafety,
     function: Option<usize>,
+    /// The functions with a call to collapse ([`value_call_decl`]); `None`: unknown.
+    holders: Option<&'a crate::functions::Marked>,
 }
 
 impl Collapse<'_> {
@@ -1886,6 +2240,9 @@ fn collapse_value_results(stmts: &mut Vec<Statement>, facts: &Collapse, live_out
         });
     }
 
+    if !stmts.iter().any(|statement| matches!(statement, Statement::Assign(assign) if value_call_decl(assign).is_some())) {
+        return;
+    }
     let taken = std::mem::take(stmts);
     let n = taken.len();
     // One linear pass recording, per local, the greatest top-level index that reads
@@ -1897,22 +2254,19 @@ fn collapse_value_results(stmts: &mut Vec<Statement>, facts: &Collapse, live_out
     // at/after j" ⟺ `last_read[v]` is absent or `< j`. (The bounded `== 1`
     // read-count below stays an exact scan — a max-index cannot express "exactly
     // one".)
-    let mut last_read: FxHashMap<RcLocal, usize> = FxHashMap::default();
-    let mut last_write: FxHashMap<RcLocal, usize> = FxHashMap::default();
-    // Reuse the two scratch sets across statements (drain, don't reallocate),
-    // mirroring `build_last_occ`. `k` ascends, and within a statement every drained
-    // local is stored with the same `k`, so drain order is irrelevant.
-    let mut rd: FxHashSet<RcLocal> = FxHashSet::default();
-    let mut wr: FxHashSet<RcLocal> = FxHashSet::default();
-    for (k, s) in taken.iter().enumerate() {
-        collect_reads(std::slice::from_ref(s), &mut rd);
-        for v in rd.drain() {
-            last_read.insert(v, k);
-        }
-        collect_written(std::slice::from_ref(s), &mut wr);
-        for v in wr.drain() {
-            last_write.insert(v, k);
-        }
+    // One-past positions make a missing access zero. Both bounds see the
+    // same traversal of nested blocks, assignment addresses and closures.
+    #[derive(Default)]
+    struct Last { read_end: usize, write_end: usize }
+    let mut last: FxHashMap<u64, Last> = FxHashMap::default();
+    for (k, statement) in taken.iter().enumerate() {
+        local_queries::visit::<true, true>(std::slice::from_ref(statement), &mut |kind, v| {
+            let position = last.entry(v.stable_id()).or_default();
+            match kind {
+                local_queries::Access::Read => position.read_end = k + 1,
+                local_queries::Access::Write => position.write_end = k + 1,
+            }
+        });
     }
     // From the end, so that a value moved into the statement after it lets
     // the one before move in as well (`local a = f(); local b = g(); h(a,
@@ -1930,12 +2284,12 @@ fn collapse_value_results(stmts: &mut Vec<Statement>, facts: &Collapse, live_out
             && let Statement::Assign(a) = &statement
             && let Some((v, call)) = value_call_decl(a)
             && count_local_reads(std::slice::from_ref(next), &v) == 1
-            && last_read.get(&v).is_none_or(|k| k <= covers)
             && !live_out.contains(&v)
+            && !crate::set_list::kept_apart(next)
             // `v`'s declaration is about to be removed, so `v` must not be
             // *written* anywhere we keep either — a later `v = ...` (e.g. inside
             // the collapsed `if`) would otherwise be left with no declaration.
-            && last_write.get(&v).is_none_or(|&k| k < i + 1)
+            && last.get(&v.stable_id()).is_none_or(|pos| pos.read_end <= *covers + 1 && pos.write_end <= i + 1)
             && let Some(collapsed) = collapse_use(next, &v, call, facts)
         {
             // The rebuilt call now lives inside `collapsed`, still carrying
@@ -2011,10 +2365,7 @@ fn collapse_use(s: &Statement, v: &RcLocal, call: &RValue, facts: &Collapse) -> 
         Statement::Return(r)
             if r.values.len() == 1 && is_v(&r.values[0]) && exactly_one =>
         {
-            Some(Statement::Return(Return {
-                node_origin: Default::default(),
-                values: vec![call.clone()],
-            }))
+            Some(Statement::Return(Return::new(vec![call.clone()])))
         }
         // A bare `Local`/`Global` target is always safe; an INDEXED target
         // (`t[k]`, `t.field`) only when its address reads the same before and
@@ -2155,80 +2506,12 @@ pub(crate) fn returns_exactly_one(body: &[Statement]) -> bool {
 }
 
 pub(crate) fn count_local_reads(stmts: &[Statement], v: &RcLocal) -> usize {
-    stmts
-        .iter()
-        .map(|s| {
-            let mut n = s.values_read().iter().filter(|r| **r == v).count();
-            match s {
-                Statement::If(f) => {
-                    n += count_local_reads(&f.then_block.lock().0, v);
-                    n += count_local_reads(&f.else_block.lock().0, v);
-                }
-                Statement::While(w) => n += count_local_reads(&w.block.lock().0, v),
-                Statement::Repeat(r) => n += count_local_reads(&r.block.lock().0, v),
-                Statement::NumericFor(nf) => n += count_local_reads(&nf.block.lock().0, v),
-                Statement::GenericFor(gf) => n += count_local_reads(&gf.block.lock().0, v),
-                _ => {}
-            }
-            visit_stmt_rvalues(s, &mut |rv| {
-                n += rvalue_closure_reads(rv, v);
-                true
-            });
-            n
-        })
-        .sum()
+    local_queries::count_reads(stmts, v, usize::MAX)
 }
 
-/// Reads of `v` captured inside closure bodies within `rv` (the non-closure reads
-/// are already counted via `values_read`).
-fn rvalue_closure_reads(rv: &RValue, v: &RcLocal) -> usize {
-    match rv {
-        RValue::Closure(c) => count_local_reads(&c.function.0.lock().body.0, v),
-        RValue::Call(c) => {
-            rvalue_closure_reads(&c.value, v)
-                + c.arguments
-                    .iter()
-                    .map(|a| rvalue_closure_reads(a, v))
-                    .sum::<usize>()
-        }
-        RValue::MethodCall(m) => {
-            rvalue_closure_reads(&m.value, v)
-                + m.arguments
-                    .iter()
-                    .map(|a| rvalue_closure_reads(a, v))
-                    .sum::<usize>()
-        }
-        RValue::Index(ix) => rvalue_closure_reads(&ix.left, v) + rvalue_closure_reads(&ix.right, v),
-        RValue::Unary(u) => rvalue_closure_reads(&u.value, v),
-        RValue::Binary(b) => rvalue_closure_reads(&b.left, v) + rvalue_closure_reads(&b.right, v),
-        RValue::Table(t) => t
-            .0
-            .iter()
-            .map(|(k, val)| {
-                k.as_ref().map_or(0, |k| rvalue_closure_reads(k, v)) + rvalue_closure_reads(val, v)
-            })
-            .sum(),
-        RValue::Select(Select::Call(c)) => {
-            rvalue_closure_reads(&c.value, v)
-                + c.arguments
-                    .iter()
-                    .map(|a| rvalue_closure_reads(a, v))
-                    .sum::<usize>()
-        }
-        RValue::Select(Select::MethodCall(m)) => {
-            rvalue_closure_reads(&m.value, v)
-                + m.arguments
-                    .iter()
-                    .map(|a| rvalue_closure_reads(a, v))
-                    .sum::<usize>()
-        }
-        RValue::IfExpression(e) => {
-            rvalue_closure_reads(&e.condition, v)
-                + rvalue_closure_reads(&e.then_value, v)
-                + rvalue_closure_reads(&e.else_value, v)
-        }
-        _ => 0,
-    }
+/// [`count_local_reads`] `== 1`, stopping at a second one.
+pub(crate) fn reads_once(stmts: &[Statement], v: &RcLocal) -> bool {
+    local_queries::count_reads(stmts, v, 2) == 1
 }
 
 // ---- Tail-liveness index --------------------------------------------------
@@ -2252,88 +2535,17 @@ fn rvalue_closure_reads(rv: &RValue, v: &RcLocal) -> usize {
 /// (set-presence ⟺ count > 0), but enumerates all read locals instead of
 /// counting one.
 pub(crate) fn collect_reads(stmts: &[Statement], out: &mut FxHashSet<RcLocal>) {
-    for s in stmts {
-        s.visit_local_reads(&mut |r| {
-            out.insert(r.clone());
-            true
-        });
-        match s {
-            Statement::If(f) => {
-                collect_reads(&f.then_block.lock().0, out);
-                collect_reads(&f.else_block.lock().0, out);
-            }
-            Statement::While(w) => collect_reads(&w.block.lock().0, out),
-            Statement::Repeat(r) => collect_reads(&r.block.lock().0, out),
-            Statement::NumericFor(nf) => collect_reads(&nf.block.lock().0, out),
-            Statement::GenericFor(gf) => collect_reads(&gf.block.lock().0, out),
-            _ => {}
-        }
-        visit_stmt_rvalues(s, &mut |rv| {
-            collect_reads_in_closures(rv, out);
-            true
-        });
-    }
-}
-
-/// Reads of locals captured inside closure bodies within `rv`. Structural mirror
-/// of `rvalue_closure_reads`.
-fn collect_reads_in_closures(rv: &RValue, out: &mut FxHashSet<RcLocal>) {
-    match rv {
-        RValue::Closure(c) => collect_reads(&c.function.0.lock().body.0, out),
-        RValue::Call(c) => {
-            collect_reads_in_closures(&c.value, out);
-            for a in &c.arguments {
-                collect_reads_in_closures(a, out);
-            }
-        }
-        RValue::MethodCall(m) => {
-            collect_reads_in_closures(&m.value, out);
-            for a in &m.arguments {
-                collect_reads_in_closures(a, out);
-            }
-        }
-        RValue::Index(ix) => {
-            collect_reads_in_closures(&ix.left, out);
-            collect_reads_in_closures(&ix.right, out);
-        }
-        RValue::Unary(u) => collect_reads_in_closures(&u.value, out),
-        RValue::Binary(b) => {
-            collect_reads_in_closures(&b.left, out);
-            collect_reads_in_closures(&b.right, out);
-        }
-        RValue::Table(t) => {
-            for (k, val) in &t.0 {
-                if let Some(k) = k {
-                    collect_reads_in_closures(k, out);
-                }
-                collect_reads_in_closures(val, out);
-            }
-        }
-        RValue::Select(Select::Call(c)) => {
-            collect_reads_in_closures(&c.value, out);
-            for a in &c.arguments {
-                collect_reads_in_closures(a, out);
-            }
-        }
-        RValue::Select(Select::MethodCall(m)) => {
-            collect_reads_in_closures(&m.value, out);
-            for a in &m.arguments {
-                collect_reads_in_closures(a, out);
-            }
-        }
-        RValue::IfExpression(e) => {
-            collect_reads_in_closures(&e.condition, out);
-            collect_reads_in_closures(&e.then_value, out);
-            collect_reads_in_closures(&e.else_value, out);
-        }
-        _ => {}
-    }
+    local_queries::visit::<true, false>(stmts, &mut |_, local| { out.insert(local.clone()); });
 }
 
 /// The locals a `repeat` condition reads, which its body's locals may be.
 fn condition_reads(condition: &RValue) -> FxHashSet<RcLocal> {
     let mut reads = FxHashSet::default();
-    collect_reads(&[Statement::Return(Return::new(vec![condition.clone()]))], &mut reads);
+    condition.visit_local_reads(&mut |local| {
+        reads.insert(local.clone());
+        true
+    });
+    local_queries::visit_closures::<true, false>(condition, &mut |_, local| { reads.insert(local.clone()); });
     reads
 }
 
@@ -2363,7 +2575,7 @@ struct Enclosing<'a> {
     parent: Option<&'a Enclosing<'a>>,
     /// A function body's parameters.
     params: &'a [RcLocal],
-    /// The condition of the `if` this block is the `then` arm of.
+    /// The condition of the `if` this block is an arm of.
     guard: Option<&'a RValue>,
 }
 
@@ -2431,11 +2643,13 @@ impl<'a> Enclosing<'a> {
 }
 
 /// The tail liveness of a block's locals ([`tail_has_live`]): the index of
-/// its own statements, built on first use and dropped by the driver after
-/// each splice, and where the block sits.
+/// its own statements, built on first use and kept up by the driver with each
+/// splice, and where the block sits.
 #[derive(Default)]
 struct Liveness<'a> {
-    index: Option<FxHashMap<RcLocal, usize>>,
+    /// How far from the end of the block each local last occurs, which a
+    /// splice above leaves as it is.
+    index: Option<FxHashMap<u64, usize>>,
     around: Option<&'a Enclosing<'a>>,
     declared_outside: std::cell::OnceCell<FxHashMap<RcLocal, usize>>,
 }
@@ -2443,6 +2657,14 @@ struct Liveness<'a> {
 impl<'a> Liveness<'a> {
     fn new(around: &'a Enclosing<'a>) -> Self {
         Self { around: Some(around), ..Self::default() }
+    }
+
+    /// `stmts[start..start + added]` replaced `removed` statements at `start`.
+    fn spliced(&mut self, stmts: &[Statement], start: usize, removed: usize, added: usize) {
+        let Some(index) = &mut self.index else { return };
+        let after = stmts.len() - start - added;
+        index.retain(|_, from_end| *from_end <= after || *from_end > after + removed);
+        record_last_occ(stmts, start..start + added, index);
     }
 
     /// Whether `local` is read after the block: one the block declares only
@@ -2458,30 +2680,38 @@ impl<'a> Liveness<'a> {
 }
 
 /// Map each local to the greatest top-level index `k` (in `from..stmts.len()`)
-/// whose statement reads-or-writes it. The read half mirrors `count_local_reads`
+/// whose statement reads-or-writes it, counted from the end of `stmts`. The read half mirrors `count_local_reads`
 /// and the write half reuses `collect_written`, so membership is identical to the
 /// per-statement predicate `any_local_live` tests. Rebuilt from the cursor on the
 /// rare accept; because the cursor only advances, occurrences below `from` are
 /// never queried (every future query uses `tail_start >= from`), so dropping them
 /// is sound.
-fn build_last_occ(stmts: &[Statement], from: usize) -> FxHashMap<RcLocal, usize> {
-    let mut last_occ: FxHashMap<RcLocal, usize> = FxHashMap::default();
-    let mut occ: FxHashSet<RcLocal> = FxHashSet::default();
-    for (k, s) in stmts.iter().enumerate().skip(from) {
-        collect_reads(std::slice::from_ref(s), &mut occ);
-        collect_written(std::slice::from_ref(s), &mut occ);
-        for v in occ.drain() {
-            last_occ.insert(v, k); // k ascending ⇒ final stored value is the max
-        }
-    }
+fn build_last_occ(stmts: &[Statement], from: usize) -> FxHashMap<u64, usize> {
+    let mut last_occ: FxHashMap<u64, usize> = FxHashMap::default();
+    record_last_occ(stmts, from..stmts.len(), &mut last_occ);
     last_occ
+}
+
+fn record_last_occ(stmts: &[Statement], range: std::ops::Range<usize>, last_occ: &mut FxHashMap<u64, usize>) {
+    // Preserve a later occurrence outside the range. Inside it the last
+    // visit wins, even if a rotation moved that occurrence to the left.
+    let after = stmts.len() - range.end;
+    for k in range {
+        let from_end = stmts.len() - k;
+        local_queries::visit::<true, true>(&stmts[k..=k], &mut |_, local| {
+            let last = last_occ.entry(local.stable_id()).or_insert(from_end);
+            if *last > after {
+                *last = from_end;
+            }
+        });
+    }
 }
 
 /// `any_local_live(&stmts[tail_start..], set)` via the tail-liveness index, built
 /// LAZILY on first use and cached in `last_occ` (the original `any_local_live`
 /// only ran on a successful unify, so eager per-block construction would do work
 /// for the many blocks that have a target in scope but never actually match).
-/// The cache is invalidated by the driver whenever it splices, so it is always
+/// The driver keeps it up whenever it splices ([`Liveness::spliced`]), so it is always
 /// consistent with the current `stmts`. (Empty `set` ⇒ false, matching
 /// `any_local_live`, and without forcing a build.) A local dead in the rest of
 /// the block is still live when read after the block
@@ -2501,7 +2731,9 @@ fn tail_has_live(
     // first query after each splice establishes `from`), so occurrences below
     // `from` are never inspected — see `build_last_occ`'s doc. Cheaper than from 0.
     let idx = last_occ.index.get_or_insert_with(|| build_last_occ(stmts, from));
-    set.iter().any(|v| idx.get(v).is_some_and(|&k| k >= tail_start)) || set.iter().any(|v| last_occ.live_after_block(v))
+    let tail = stmts.len() - tail_start;
+    set.iter().any(|v| idx.get(&v.stable_id()).is_some_and(|&from_end| from_end <= tail))
+        || set.iter().any(|v| last_occ.live_after_block(v))
 }
 
 fn collapse_in_closures(rv: &mut RValue, facts: &Collapse) {
@@ -2510,6 +2742,9 @@ fn collapse_in_closures(rv: &mut RValue, facts: &Collapse) {
     // it can never silently drop a new RValue variant — incl. `IfExpression`),
     // mirroring `expr_deinline::write_counts_in_closures`.
     if let RValue::Closure(c) = rv {
+        if facts.holders.is_some_and(|holders| !holders.holds(&c.function)) {
+            return;
+        }
         let inner = Collapse { function: Some(Arc::as_ptr(&c.function.0) as usize), ..*facts };
         collapse_value_results(&mut c.function.0.lock().body.0, &inner, &FxHashSet::default());
         return;
@@ -2574,52 +2809,13 @@ pub(crate) fn canon(stmts: &[Statement]) -> Vec<Statement> {
     canon_tail(stmts, true)
 }
 
-/// A canonical window: a run of statements shared with others (the block's
-/// canonical statements, or one window built on its own).
-#[derive(Clone, Default)]
-struct Window {
-    statements: std::rc::Rc<Vec<Statement>>,
-    range: std::ops::Range<usize>,
-}
-
-impl Window {
-    fn owned(statements: Vec<Statement>) -> Self {
-        let range = 0..statements.len();
-        Self { statements: std::rc::Rc::new(statements), range }
-    }
-}
-
-impl std::ops::Deref for Window {
-    type Target = [Statement];
-
-    fn deref(&self) -> &[Statement] {
-        &self.statements[self.range.clone()]
-    }
-}
-
-/// The tail-canon of the contiguous candidate windows of the block being
-/// scanned. A window `stmts[start..start + w]` is built once per position,
-/// however many targets ask for it (`windows`, cleared at each position).
-/// Below that, canon maps each top-level statement on its own unless a guard
-/// folds what follows it, and only an `if` takes another form as the last
-/// statement. So each statement's canonical form is built once for the
-/// whole scan (`middle`, the last `if`s in `last`), and a window of real
-/// statements ending in anything else is a run of `middle`, shared rather
-/// than copied. The window fuel adds up node counts kept as prefix sums
-/// (`nodes`). Only the void attempt-1 path and the value regions use it; the
-/// non-contiguous `match_value_prefixed` union and the rewritten windows are
-/// built where they are needed. A splice updates what it changes
-/// ([`CanonCache::spliced`]).
+/// Local costs and shape checks use the same position boundaries as
+/// the canonical forms. Node counts are prefix sums of the original
+/// statements, independent of whether matching borrows or rebuilds them.
 #[derive(Default)]
 struct CanonCache {
-    windows: FxHashMap<(usize, usize), Window>,
-    middle: Option<std::rc::Rc<Vec<Statement>>>,
-    last: Vec<Option<Window>>,
+    windows: windows::Windows,
     nodes: Vec<usize>,
-    /// Return-mode windows always end at the block's end. They used to be
-    /// rebuilt for every target, even at the same position. Their fuel is
-    /// still charged for every attempt; these caches only save tree copies.
-    returned: Option<Window>,
     returned_shape: Option<Option<usize>>,
     returned_nodes: Option<usize>,
     returned_prefix: Option<Option<std::rc::Rc<(Vec<Statement>, Vec<RValue>)>>>,
@@ -2635,7 +2831,6 @@ impl CanonCache {
     /// A new position: its windows start elsewhere.
     fn clear(&mut self) {
         self.windows.clear();
-        self.returned = None;
         self.returned_shape = None;
         self.returned_nodes = None;
         self.returned_prefix = None;
@@ -2670,46 +2865,10 @@ impl CanonCache {
     /// `start`: the canonical forms of the others stay as they are.
     fn spliced(&mut self, stmts: &[Statement], start: usize, removed: usize, added: usize) {
         self.clear();
-        match self.middle.as_mut().map(std::rc::Rc::get_mut) {
-            Some(Some(middle)) => {
-                middle.splice(
-                    start..start + removed,
-                    stmts[start..start + added].iter().map(|statement| canon_statement(statement.clone(), false)),
-                );
-            }
-            _ => self.middle = None,
-        }
-        self.last.clear();
+        self.windows.spliced(stmts, start, removed, added);
         self.nodes.truncate(start + 1);
         self.returns = None;
         self.kinds = None;
-    }
-
-    /// Every statement's canonical form as a middle one.
-    fn middle(&mut self, stmts: &[Statement]) -> &std::rc::Rc<Vec<Statement>> {
-        self.middle.get_or_insert_with(|| {
-            std::rc::Rc::new(stmts.iter().map(|statement| canon_statement(statement.clone(), false)).collect())
-        })
-    }
-
-    fn last(&mut self, stmts: &[Statement], at: usize) -> Window {
-        if self.last.is_empty() {
-            self.last.resize(stmts.len(), None);
-        }
-        self.last[at].get_or_insert_with(|| {
-            Window::owned(vec![canon_statement(stmts[at].clone(), true)])
-        }).clone()
-    }
-
-    fn returned(&mut self, stmts: &[Statement], start: usize) -> Window {
-        if let Some(window) = &self.returned {
-            return window.clone();
-        }
-        // Return-mode windows may be the first match tried near the end of
-        // a large block. Do not initialize `middle` for its unrelated prefix.
-        let window = Window::owned(canon_recurse(canon_top(&stmts[start..], true), true));
-        self.returned = Some(window.clone());
-        window
     }
 
     fn returned_shape(&mut self, window: &[Statement]) -> Option<usize> {
@@ -2729,48 +2888,13 @@ impl CanonCache {
 
     /// The node count of `stmts[start..start + w]`, what [`charge_window`]
     /// charges for building it.
-    fn nodes(&mut self, stmts: &[Statement], start: usize, w: usize) -> usize {
-        if self.nodes.is_empty() {
-            self.nodes.push(0);
+    fn nodes(nodes: &mut Vec<usize>, stmts: &[Statement], start: usize, w: usize) -> usize {
+        if nodes.is_empty() { nodes.push(0); }
+        while nodes.len() <= start + w {
+            let previous = nodes.len() - 1;
+            nodes.push(nodes[previous] + dbg_stmt_node_count(&stmts[previous]));
         }
-        while self.nodes.len() <= start + w {
-            let total = self.nodes[self.nodes.len() - 1] + dbg_stmt_node_count(&stmts[self.nodes.len() - 1]);
-            self.nodes.push(total);
-        }
-        self.nodes[start + w] - self.nodes[start]
-    }
-
-    /// `canon_recurse(canon_top(&stmts[start..start + w], true), true)`. With
-    /// no guard folding the rest of the window (`unguard`), that is each
-    /// statement's own canonical form, the last one's in tail position.
-    fn canonical(&mut self, stmts: &[Statement], start: usize, w: usize) -> Window {
-        let mut real: Vec<usize> = (start..start + w).filter(|&k| !is_match_trivia(&stmts[k])).collect();
-        // N1: a trailing void return is dropped.
-        if real.last().is_some_and(|&k| matches!(&stmts[k], Statement::Return(r) if r.values.is_empty())) {
-            real.pop();
-        }
-        let (Some(&first), Some((&tail, body))) = (real.first(), real.split_last()) else { return Window::default() };
-        let distributed = body.last().is_some_and(|&k| {
-            matches!(&stmts[k], Statement::If(f) if distributes_return(f, std::slice::from_ref(&stmts[tail])))
-        });
-        if distributed || body.iter().any(|&k| is_foldable_guard(&stmts[k])) {
-            return Window::owned(canon_recurse(canon_top(&stmts[start..start + w], true), true));
-        }
-        // A single statement needs only its tail form. Building `middle`
-        // here used to canonicalize the entire block, including all the
-        // unrelated branches, even when no multi-statement window was tried.
-        if body.is_empty() {
-            return self.last(stmts, tail);
-        }
-        let middle = self.middle(stmts).clone();
-        let contiguous = tail + 1 - first == real.len();
-        if contiguous && !matches!(stmts[tail], Statement::If(_)) {
-            return Window { statements: middle, range: first..tail + 1 };
-        }
-        let mut out = Vec::with_capacity(real.len());
-        out.extend(body.iter().map(|&k| middle[k].clone()));
-        out.push(self.last(stmts, tail)[0].clone());
-        Window::owned(out)
+        nodes[start + w] - nodes[start]
     }
 }
 
@@ -2778,7 +2902,8 @@ impl CanonCache {
 /// canonicalized, a select diamond fused, and in tail position a trailing
 /// return diamond too.
 fn canon_statement(statement: Statement, tail: bool) -> Statement {
-    let mut statement = [canon_children_owned(statement, tail)];
+    let mut statement = [statement];
+    canonical::children(&mut statement[0], tail);
     fuse_assign_diamond(&mut statement[0]);
     if tail {
         fuse_return_diamond(&mut statement);
@@ -2787,36 +2912,28 @@ fn canon_statement(statement: Statement, tail: bool) -> Statement {
     statement
 }
 
-/// Tail-canon of the contiguous window `stmts[start..start+w]`, memoized in `cache`.
-/// Equal to `canon_recurse(canon_top(&stmts[start..start+w], true), true)`;
-/// the only effect is that repeated requests pay the deep copy once.
-fn canon_window(
-    cache: &mut CanonCache,
+/// Charge the same raw nodes regardless of canonical representation.
+fn canon_window<'a>(
+    cache: &'a mut CanonCache,
     t: &Target,
-    stmts: &[Statement],
+    stmts: &'a [Statement],
     start: usize,
-    w: usize,
-) -> Window {
-    if let Some(c) = cache.windows.get(&(start, w)) {
-        return c.clone();
-    }
-    dprof::inc(&dprof::CANON_RECURSE_CALLS, 1);
-    crate::telemetry::count("canonicalize_calls", 1);
-    let _t = dprof::T::new(&dprof::CANON_RECURSE_US);
-    // An exhausted budget refuses the whole position (`try_match_at`); the
-    // empty window built in its place matches no pattern.
-    let nodes = cache.nodes(stmts, start, w);
-    if t.search.exhausted() || !t.search.spend(nodes) {
-        return Window::default();
-    }
-    let c = cache.canonical(stmts, start, w);
+    width: usize,
+) -> &'a [Statement] {
+    let mut timer = None;
+    let result = cache.windows.get(stmts, start, width, || {
+        dprof::inc(&dprof::CANON_RECURSE_CALLS, 1);
+        crate::telemetry::count("canonicalize_calls", 1);
+        timer = Some(dprof::T::new(&dprof::CANON_RECURSE_US));
+        let nodes = CanonCache::nodes(&mut cache.nodes, stmts, start, width);
+        !t.search.exhausted() && t.search.spend(nodes)
+    });
     #[cfg(debug_assertions)]
-    {
-        let whole = canon_recurse(canon_top(&stmts[start..start + w], true), true);
-        debug_assert_eq!(format!("{:?}", &*c), format!("{whole:?}"), "the window from canonical statements is its canon");
+    if timer.is_some() && !t.search.exhausted() {
+        let whole = canon(&stmts[start..start + width]);
+        debug_assert_eq!(format!("{result:?}"), format!("{whole:?}"), "cached helper window differs");
     }
-    cache.windows.insert((start, w), c.clone());
-    c
+    result
 }
 
 /// `tail` = whether this block sits in the function's tail-control position, i.e.
@@ -2884,7 +3001,15 @@ fn nest_value_return_guards(stmts: Vec<Statement>) -> Vec<Statement> {
 fn canon_top(stmts: &[Statement], tail: bool) -> Vec<Statement> {
     // N2: drop Empty placeholders (runtime no-ops), symmetrically in pattern
     // and candidate, so they never perturb the length gates.
-    let mut s: Vec<Statement> = stmts.iter().filter(|st| !is_match_trivia(st)).cloned().collect();
+    let items = if stmts.iter().any(is_match_trivia) {
+        stmts.iter().filter(|st| !is_match_trivia(st)).cloned().collect()
+    } else {
+        stmts.to_vec()
+    };
+    finish_top(items, tail)
+}
+
+fn finish_top(mut s: Vec<Statement>, tail: bool) -> Vec<Statement> {
     if tail {
         // N1: drop a trailing void return at THIS (tail) level (implicit-return no-op).
         if matches!(s.last(), Some(Statement::Return(r)) if r.values.is_empty()) {
@@ -2892,7 +3017,9 @@ fn canon_top(stmts: &[Statement], tail: bool) -> Vec<Statement> {
         }
         // N3: un-guard at THIS (tail) level — the guards' `[return]` then-blocks
         // are still intact here (we have NOT yet recursed into child blocks).
-        s = unguard(s);
+        if s[..s.len().saturating_sub(1)].iter().any(|st| matches!(st, Statement::If(_))) {
+            s = unguard(s);
+        }
     }
     s
 }
@@ -2907,6 +3034,8 @@ fn scan_orphan_bodies(
     active: &[usize],
     newly: &mut Progress,
 ) {
+    // The list of functions has none of these.
+    let loud = newly.loud.take();
     for (_, closure) in orphans {
         let fp = Arc::as_ptr(&closure.function.0);
         let active = function_scope(active, targets, fp, newly);
@@ -2920,6 +3049,7 @@ fn scan_orphan_bodies(
             targets,
             decl_map,
             &active,
+            None,
             &[],
             &Enclosing::function(&function.parameters),
             Some(fp),
@@ -2929,6 +3059,7 @@ fn scan_orphan_bodies(
             newly,
         );
     }
+    newly.loud = loud;
 }
 
 /// The targets in scope in the body of function `fp`, nested where `active`
@@ -2978,8 +3109,33 @@ fn tests_like(t: &Target, pattern: &[Statement], guard: &RValue, param: &RcLocal
             unify_rvalue(&t.ctx(), condition, guard, &mut b).is_ok() && matches!(b.params.get(param), Some(RValue::Local(_)))
         };
         matches!(statement, Statement::If(branch) if tests(&branch.condition))
-            || nested_blocks(statement).iter().any(|block| tests_like(t, &block.lock().0, guard, param))
+            || nested_blocks(statement).any(|block| tests_like(t, &block.lock().0, guard, param))
     })
+}
+
+/// Move a run of declarations to its final offset during a speculative match.
+/// The suffix after the rotation is untouched, including its liveness facts.
+fn move_declarations(
+    stmts: &mut [Statement],
+    from: usize,
+    to: usize,
+    count: usize,
+    canon: &mut CanonCache,
+    live: &mut Liveness,
+) {
+    let start = from.min(to);
+    let end = from.max(to) + count;
+    if from > to {
+        stmts[start..end].rotate_right(count);
+    } else {
+        stmts[start..end].rotate_left(count);
+    }
+    canon.spliced(stmts, start, end - start, end - start);
+    if let Some(index) = &mut live.index {
+        // This range still mentions exactly the same locals. Visiting all of
+        // them in their new order overwrites every affected last occurrence.
+        record_last_occ(stmts, start..end, index);
+    }
 }
 
 /// An [`inert_declaration`] right after `stmts[i]`, or one further: one a
@@ -3054,75 +3210,36 @@ fn is_initialized_declaration(statement: &Statement) -> bool {
         if declaration.prefix && !declaration.parallel && declaration.left.len() == 1 && declaration.right.len() == 1)
 }
 
-/// For an `if` with no `else` whose condition is `and`ed (`a and b and c`):
-/// each split into the first conditions and the `if` of the others with its
-/// block, the latter widest first (`(a, if b and c then S end)`, `(a and b,
-/// if c then S end)`).
-fn joined_guard_splits(statement: &Statement) -> Vec<(RValue, Statement)> {
-    fn conjuncts(condition: &RValue, out: &mut Vec<RValue>) {
-        match condition {
-            RValue::Binary(Binary { operation: BinaryOperation::And, left, right, .. }) => {
-                conjuncts(left, out);
-                conjuncts(right, out);
-            }
-            other => out.push(other.clone()),
-        }
-    }
-    let joined = |parts: &[RValue]| {
-        parts.iter().cloned().reduce(|left, right| Binary::new(left, right, BinaryOperation::And).into()).expect("a condition")
-    };
-    let Statement::If(node) = statement else { return Vec::new() };
-    if !matches!(node.condition, RValue::Binary(Binary { operation: BinaryOperation::And, .. })) || !node.else_block.lock().0.is_empty() {
-        return Vec::new();
-    }
-    let mut parts = Vec::new();
-    conjuncts(&node.condition, &mut parts);
-    let block = node.then_block.lock().0.clone();
-    // The others nested one per `if` too, as a helper's guards un-guard
-    // (`if p ~= nil then if not seen[p] then S end end`).
-    let nested = |parts: &[RValue]| {
-        parts.iter().rev().fold(block.clone(), |inner, part| vec![If::new(part.clone(), Block(inner), Block::default()).into()])
-    };
-    let mut splits = Vec::new();
-    for k in 1..parts.len() {
-        let outer = joined(&parts[..k]);
-        splits.push((outer.clone(), If::new(joined(&parts[k..]), Block(block.clone()), Block::default()).into()));
-        if parts.len() - k > 1 {
-            splits.push((outer, nested(&parts[k..]).remove(0)));
-        }
-    }
-    splits
-}
-
 /// Replace `if c then x = a else x = b end` with `x = <select_value(c, a, b)>`,
 /// the form SSA gives a register select when it can. Matching fuses it on both
 /// sides, so a helper and its inlined copy agree whichever of them SSA fused.
 fn fuse_assign_diamond(statement: &mut Statement) {
-    fn single_store(block: &Block) -> Option<(RcLocal, RValue)> {
+    fn single_store(block: &Block) -> Option<(&RcLocal, &RValue)> {
         let mut real = block.0.iter().filter(|s| !matches!(s, Statement::Empty(_)));
         match (real.next(), real.next()) {
             (Some(Statement::Assign(a)), None)
                 if !a.prefix && !a.parallel && !a.compound && a.left.len() == 1 && a.right.len() == 1 =>
             {
                 let LValue::Local(local) = &a.left[0] else { return None };
-                Some((local.clone(), a.right[0].clone()))
+                Some((local, &a.right[0]))
             }
             _ => None,
         }
     }
-    let Statement::If(f) = &*statement else {
+    let Statement::If(f) = statement else {
         return;
     };
-    let (Some((then_local, then_value)), Some((else_local, else_value))) =
-        (single_store(&f.then_block.lock()), single_store(&f.else_block.lock()))
-    else {
-        return;
+    // Inspect both stores and their destinations before copying even
+    // one expression. The owned condition is consumed only on success.
+    let (then_local, then_value, else_value) = {
+        let yes = f.then_block.lock();
+        let Some((a, left)) = single_store(&yes) else { return };
+        let no = f.else_block.lock();
+        let Some((b, right)) = single_store(&no) else { return };
+        if a != b { return; }
+        (a.clone(), left.clone(), right.clone())
     };
-    if then_local != else_local {
-        return;
-    }
-    let mut condition = f.condition.clone();
-    if let Some(value) = crate::select_value(&mut condition, then_value, else_value) {
+    if let Some(value) = crate::select_value(&mut f.condition, then_value, else_value) {
         *statement = Statement::Assign(Assign {
             node_origin: Default::default(),
             left: vec![LValue::Local(then_local)],
@@ -3134,19 +3251,24 @@ fn fuse_assign_diamond(statement: &mut Statement) {
     }
 }
 
-/// `local u = E; return u or b` (or `u and b`) as `return E or b`: the step SSA
+/// `local u = E; return u or b` (or `u and b`, or either stored into the
+/// result of a copy) as `return E or b`: the step SSA
 /// takes after fusing a select that read `u` twice into one that reads it
 /// once, which is how the copy Luau inlined into a caller reads. `u` must be
 /// read only there, first, and not by `E`. Nested blocks only: the top-level
 /// statement count of a window is what the length gates measure.
 fn fold_select_temp(stmts: &mut Vec<Statement>) {
-    let real: Vec<usize> = (0..stmts.len()).filter(|&i| !is_match_trivia(&stmts[i])).collect();
-    let [.., decl_at, ret_at] = real[..] else { return };
-    let (Statement::Assign(decl), Statement::Return(ret)) = (&stmts[decl_at], &stmts[ret_at]) else {
-        return;
+    let mut real = (0..stmts.len()).rev().filter(|&i| !is_match_trivia(&stmts[i]));
+    let (Some(ret_at), Some(decl_at)) = (real.next(), real.next()) else { return };
+    let Statement::Assign(decl) = &stmts[decl_at] else { return };
+    let values = match &stmts[ret_at] {
+        Statement::Return(ret) => &ret.values,
+        Statement::Assign(store) if !store.prefix && !store.parallel && !store.compound
+            && matches!(store.left.as_slice(), [LValue::Local(_)]) => &store.right,
+        _ => return,
     };
     let ([LValue::Local(temp)], [init], [RValue::Binary(select)]) =
-        (decl.left.as_slice(), decl.right.as_slice(), ret.values.as_slice())
+        (decl.left.as_slice(), decl.right.as_slice(), values.as_slice())
     else {
         return;
     };
@@ -3160,8 +3282,21 @@ fn fold_select_temp(stmts: &mut Vec<Statement>) {
     {
         return;
     }
-    let folded = Binary::new(init.clone(), select.right.as_ref().clone(), select.operation).into();
-    stmts[ret_at] = Statement::Return(Return { node_origin: Default::default(), values: vec![folded] });
+    // The fold has been accepted. Reuse both operand boxes and the
+    // return's single slot, retaining the original child origins.
+    let init = stmts[decl_at].as_assign_mut().unwrap().right.pop().unwrap();
+    let value = match &mut stmts[ret_at] {
+        Statement::Return(ret) => {
+            ret.node_origin = Default::default();
+            ret.site = Default::default();
+            &mut ret.values[0]
+        }
+        Statement::Assign(store) => &mut store.right[0],
+        _ => unreachable!(),
+    };
+    let RValue::Binary(select) = value else { unreachable!() };
+    *select.left = init;
+    select.node_origin = Default::default();
     stmts.remove(decl_at);
 }
 
@@ -3171,32 +3306,30 @@ fn fold_select_temp(stmts: &mut Vec<Statement>) {
 fn fuse_return_diamond(stmts: &mut [Statement]) {
     // One value each: a scalar, or a call adjusted to one result
     // (`return (f())`), which the select reads as an operand.
-    fn single_value(block: &Block) -> Option<RValue> {
+    fn single_value(block: &Block) -> Option<&RValue> {
         let mut real = block.0.iter().filter(|s| !matches!(s, Statement::Empty(_)));
         match (real.next(), real.next()) {
             (Some(Statement::Return(r)), None)
                 if r.values.len() == 1
                     && (is_scalar_return_value(&r.values[0]) || matches!(r.values[0], RValue::Select(_))) =>
             {
-                Some(r.values[0].clone())
+                Some(&r.values[0])
             }
             _ => None,
         }
     }
-    let Some(Statement::If(f)) = stmts.last() else {
+    let Some(Statement::If(f)) = stmts.last_mut() else {
         return;
     };
-    let (Some(then_value), Some(else_value)) =
-        (single_value(&f.then_block.lock()), single_value(&f.else_block.lock()))
-    else {
-        return;
+    let (then_value, else_value) = {
+        let yes = f.then_block.lock();
+        let Some(left) = single_value(&yes) else { return };
+        let no = f.else_block.lock();
+        let Some(right) = single_value(&no) else { return };
+        (left.clone(), right.clone())
     };
-    let mut condition = f.condition.clone();
-    if let Some(value) = crate::select_value(&mut condition, then_value, else_value) {
-        *stmts.last_mut().unwrap() = Statement::Return(Return {
-            node_origin: Default::default(),
-            values: vec![value],
-        });
+    if let Some(value) = crate::select_value(&mut f.condition, then_value, else_value) {
+        *stmts.last_mut().unwrap() = Statement::Return(Return::new(vec![value]));
     }
 }
 
@@ -3204,18 +3337,11 @@ fn fuse_return_diamond(stmts: &mut [Statement]) {
 /// A 1:1 statement map, so it never changes the count produced by `canon_top`.
 /// Tail-position only propagates to the LAST statement's branches (and never
 /// into loop bodies, where a `return` exits across iterations + the loop).
-fn canon_recurse(s: Vec<Statement>, tail: bool) -> Vec<Statement> {
+fn canon_recurse(mut s: Vec<Statement>, tail: bool) -> Vec<Statement> {
     let n = s.len();
-    // Consume the owned Vec by value: a leaf statement (Assign/Call/Return/…) is
-    // MOVED through untouched — no second deep clone — since `canon_top` already
-    // produced this owned Vec. Only the block-bearing statements are rebuilt (their
-    // child blocks are re-canon'd into fresh `Block`s; the shared original block Arc
-    // must not be mutated). This halves the per-leaf clone cost in the hot matcher.
-    let mut s: Vec<Statement> = s
-        .into_iter()
-        .enumerate()
-        .map(|(j, st)| canon_children_owned(st, tail && j + 1 == n))
-        .collect();
+    for (j, statement) in s.iter_mut().enumerate() {
+        canonical::children(statement, tail && j + 1 == n);
+    }
     // Select diamonds are matched in their `and`/`or` form, the one SSA gives
     // the copy Luau inlined into a caller where the value lands in a register
     // (`if c then return a end return b` ~ `v = c and a or b`). Post-order, so
@@ -3230,45 +3356,6 @@ fn canon_recurse(s: Vec<Statement>, tail: bool) -> Vec<Statement> {
     s
 }
 
-fn canon_children_owned(s: Statement, tail: bool) -> Statement {
-    let arm = |block: &Block| {
-        let mut stmts = canon_tail(&block.0, tail);
-        if tail {
-            fold_select_temp(&mut stmts);
-        }
-        stmts
-    };
-    match s {
-        Statement::If(f) => Statement::If(If::new(
-            f.condition,
-            Block(arm(&f.then_block.lock())),
-            Block(arm(&f.else_block.lock())),
-        )),
-        Statement::While(w) => Statement::While(While::new(
-            w.condition,
-            Block(canon_tail(&w.block.lock().0, false)),
-        )),
-        Statement::Repeat(r) => Statement::Repeat(Repeat::new(
-            r.condition,
-            Block(canon_tail(&r.block.lock().0, false)),
-        )),
-        Statement::NumericFor(nf) => Statement::NumericFor(Box::new(NumericFor {
-            block: Arc::new(Mutex::new(Block(canon_tail(&nf.block.lock().0, false)))),
-            initial: nf.initial,
-            limit: nf.limit,
-            step: nf.step,
-            counter: nf.counter,
-        })),
-        Statement::GenericFor(gf) => Statement::GenericFor(GenericFor {
-            res_locals: gf.res_locals,
-            right: gf.right,
-            block: Arc::new(Mutex::new(Block(canon_tail(&gf.block.lock().0, false)))),
-            origin: gf.origin,
-        }),
-        other => other,
-    }
-}
-
 /// `canon_top` already cloned these statements, including their expression
 /// origins. Consume that owned copy: cloning it again only repeats payload and
 /// operand allocations (Origin::clone's `cloned` flag is already set). Child
@@ -3280,6 +3367,11 @@ fn unguard(stmts: Vec<Statement>) -> Vec<Statement> {
 fn unguard_owned(mut stmts: std::vec::IntoIter<Statement>) -> Vec<Statement> {
     let mut out: Vec<Statement> = Vec::new();
     while let Some(statement) = stmts.next() {
+        // Without a continuation none of the three rewrites applies.
+        if stmts.as_slice().is_empty() {
+            out.push(statement);
+            break;
+        }
         if let Statement::If(f) = &statement {
             // A guard may do work before returning:
             // `if cond then PREFIX; return [X] end; REST`.  Re-nest the shared
@@ -3288,9 +3380,9 @@ fn unguard_owned(mut stmts: std::vec::IntoIter<Statement>) -> Vec<Statement> {
             // void return the terminal return is omitted; tail fall-through is
             // equivalent and `PREFIX` remains in the else arm.
             let guard: Option<(Vec<Statement>, Option<RValue>)> = {
-                let then = f.then_block.lock();
-                let els = f.else_block.lock();
-                if els.0.is_empty() {
+                let empty_else = f.else_block.lock().0.is_empty();
+                if empty_else {
+                    let then = f.then_block.lock();
                     match then.0.split_last() {
                         Some((Statement::Return(r), prefix)) if r.values.is_empty() => {
                             Some((prefix.to_vec(), None))
@@ -3307,21 +3399,18 @@ fn unguard_owned(mut stmts: std::vec::IntoIter<Statement>) -> Vec<Statement> {
             let open = guard.is_none() && is_open_guard(f);
             let distributes = guard.is_none() && !open && distributes_return(f, stmts.as_slice());
             if let Some((mut early_prefix, ret_val)) = guard {
-                if !stmts.as_slice().is_empty() {
-                    let Statement::If(f) = statement else { unreachable!() };
-                    let cond = f.condition;
-                    let folded = unguard_owned(stmts);
-                    if let Some(x) = ret_val {
-                        early_prefix.push(Statement::Return(Return { node_origin: Default::default(), values: vec![x] }));
-                    }
-                    out.push(Statement::If(If::new(
-                        negate_canon(cond),
-                        Block(folded),
-                        Block(early_prefix),
-                    )));
-                    return out;
+                let Statement::If(f) = statement else { unreachable!() };
+                let folded = unguard_owned(stmts);
+                if let Some(x) = ret_val {
+                    early_prefix.push(Statement::Return(Return::new(vec![x])));
                 }
-            } else if open && !stmts.as_slice().is_empty() {
+                out.push(Statement::If(If::new(
+                    negate_canon(f.condition),
+                    Block(folded),
+                    Block(early_prefix),
+                )));
+                return out;
+            } else if open {
                 let folded = unguard_owned(stmts);
                 out.extend(graft(vec![statement], folded));
                 return out;
@@ -3400,10 +3489,15 @@ fn distributes_return(f: &If, rest: &[Statement]) -> bool {
 /// The `if` half of [`distributes_return`]: two or more open ends
 /// ([`open_ends`]) and a `return` on some path.
 fn is_distributing_if(f: &If) -> bool {
-    let then = f.then_block.lock();
-    let els = f.else_block.lock();
-    matches!((open_ends(&then.0), open_ends(&els.0)), (Some(a), Some(b)) if a + b >= 2)
-        && (block_has_return(&then.0) || block_has_return(&els.0))
+    // A shared continuation can be reachable from either arm. Never
+    // inspect one arm while holding the other arm's mutex.
+    let then = open_ends(&f.then_block.lock().0);
+    let els = open_ends(&f.else_block.lock().0);
+    if !matches!((then, els), (Some(a), Some(b)) if a + b >= 2) {
+        return false;
+    }
+    let returns = block_has_return(&f.then_block.lock().0);
+    returns || block_has_return(&f.else_block.lock().0)
 }
 
 /// `stmts` with a copy of `rest` at every path that falls off its end
@@ -3431,12 +3525,9 @@ fn graft_all(mut stmts: Vec<Statement>, rest: &[Statement]) -> Vec<Statement> {
 /// whole length against the real `canon_top`.
 fn is_foldable_guard(s: &Statement) -> bool {
     if let Statement::If(f) = s {
-        let guard = {
-            let then = f.then_block.lock();
-            let els = f.else_block.lock();
-            els.0.is_empty()
-                && matches!(then.0.last(), Some(Statement::Return(r)) if r.values.len() <= 1)
-        };
+        let empty_else = f.else_block.lock().0.is_empty();
+        let guard = empty_else
+            && matches!(f.then_block.lock().0.last(), Some(Statement::Return(r)) if r.values.len() <= 1);
         guard || is_open_guard(f)
     } else {
         false
@@ -3780,8 +3871,9 @@ fn fold_site_temps(t: &Target, cand: &[Statement]) -> Option<Vec<Statement>> {
         };
         if let Some((local, value)) = temp
             && matches!(out[k + 1], Statement::Assign(_) | Statement::Call(_) | Statement::MethodCall(_) | Statement::Return(_))
-            && count_local_reads(&out[k + 1..], &local) == 1
-            && crate::evaluation_order::can_sink(&out[k + 1], &local, &value, &|read| !t.captures.uncaptured(read))
+            && reads_once(&out[k + 1..=k + 1], &local)
+            && !local_queries::reads(&out[k + 2..], &local)
+            && crate::evaluation_order::can_sink(&out[k + 1], &local, &value, &|read| !t.captures.uncaptured(read) && !t.captures.never_reassigned(read))
         {
             let mut done = false;
             out[k + 1].visit_rvalues_mut(&mut |child| {
@@ -3831,40 +3923,72 @@ const GUARDED_TAIL_LEAD: usize = 4;
 /// few statements without an `if`, the same `x` last in the block, reading
 /// nothing declared before it from `P` on): `P; if c then A else B end`,
 /// the same control before that `return x`, and the return.
-fn guarded_tail(stmts: &[Statement], i: usize) -> Option<(Vec<Statement>, Return)> {
+fn guarded_tail(stmts: &[Statement], i: usize) -> Option<(Vec<Statement>, &Return)> {
     let at = (i..stmts.len().min(i + 1 + GUARDED_TAIL_LEAD)).find(|&at| matches!(stmts[at], Statement::If(_)))?;
     let Statement::If(branch) = &stmts[at] else { return None };
     let Some(Statement::Return(last)) = stmts.last() else { return None };
     if stmts.len() < at + 3 || !branch.else_block.lock().0.is_empty() {
         return None;
     }
-    let then_block = branch.then_block.lock().0.clone();
-    let Some((Statement::Return(guard), arm)) = then_block.split_last() else { return None };
-    if guard.values.len() != last.values.len() || !guard.values.iter().zip(&last.values).all(|(a, b)| rvalue_exact_eq(a, b)) {
-        return None;
+    let arm = {
+        let then_block = branch.then_block.lock();
+        let Some((Statement::Return(guard), arm)) = then_block.split_last() else { return None };
+        if guard.values.len() != last.values.len() || !guard.values.iter().zip(&last.values).all(|(a, b)| rvalue_exact_eq(a, b)) {
+            return None;
+        }
+        arm.to_vec()
+    };
+    // Moving the two returns out of the window must leave every read
+    // in scope. Neither return can itself introduce a local.
+    if last.values.iter().any(|value| value.any_local_read(&mut |_| true)) {
+        let mut declared = FxHashSet::default();
+        collect_declared_locals(&stmts[i..stmts.len() - 1], &mut declared);
+        if last.values.iter().any(|value| value.any_local_read(&mut |read| declared.contains(read))) {
+            return None;
+        }
     }
     let rest = stmts[at + 1..stmts.len() - 1].to_vec();
-    let mut window = stmts[i..at].to_vec();
-    window.push(If::new(branch.condition.clone(), Block(arm.to_vec()), Block(rest)).into());
-    let mut declared = FxHashSet::default();
-    collect_declared_locals(&window, &mut declared);
-    if last.values.iter().any(|value| value.values_read().iter().any(|read| declared.contains(*read))) {
-        return None;
-    }
-    Some((window, last.clone()))
+    let mut window = Vec::with_capacity(at - i + 1);
+    window.extend_from_slice(&stmts[i..at]);
+    window.push(If::new(branch.condition.clone(), Block(arm), Block(rest)).into());
+    Some((window, last))
 }
 
 /// A constructor of literal keys and `stable` values (`{}`, `{ minutes =
-/// minutes }`): made anywhere, it reads what is the same there and runs
-/// nothing, a fresh table no code holds yet. No list part: its items are
-/// stored by a `SETLIST` of their own.
-fn stable_table(value: &RValue, stable: &dyn Fn(&RValue) -> bool) -> bool {
+/// minutes }`, `{ 1, 2 }`): made anywhere, it reads what is the same there
+/// and runs nothing, a fresh table no code holds yet. `named`: the helper
+/// gives it a name, by which the caller may go on filling it: a `SETLIST`
+/// after the region would store the next list items into the call's result,
+/// so it holds none.
+fn stable_table(value: &RValue, named: bool, stable: &dyn Fn(&RValue) -> bool) -> bool {
     match value {
         RValue::Table(table) => table.0.iter().all(|(key, value)| {
-            matches!(key, Some(RValue::Literal(_))) && (stable(value) || stable_table(value, stable))
+            (matches!(key, Some(RValue::Literal(_))) || key.is_none() && !named)
+                && (stable(value) || stable_table(value, false, stable))
         }),
         _ => false,
     }
+}
+
+/// Whether `stmts` store `param` into a local or return it, as it is.
+fn names_parameter(stmts: &[Statement], param: &RcLocal) -> bool {
+    fn gives(value: &RValue, param: &RcLocal) -> bool {
+        match value {
+            RValue::Local(local) => local == param,
+            RValue::Binary(binary) if matches!(binary.operation, BinaryOperation::And | BinaryOperation::Or) => {
+                gives(&binary.left, param) || gives(&binary.right, param)
+            }
+            RValue::IfExpression(select) => gives(&select.then_value, param) || gives(&select.else_value, param),
+            _ => false,
+        }
+    }
+    stmts.iter().any(|statement| match statement {
+        Statement::Assign(assign) => {
+            assign.left.iter().any(|left| left.as_local().is_some()) && assign.right.iter().any(|value| gives(value, param))
+        }
+        Statement::Return(ret) => ret.values.iter().any(|value| gives(value, param)),
+        other => nested_blocks(other).any(|block| names_parameter(&block.lock().0, param)),
+    })
 }
 
 /// The locals `local a, b` declares without values.
@@ -4019,8 +4143,9 @@ fn unify_stmt(t: &Target, p: &Statement, c: &Statement, b: &mut Bindings) -> Res
             // as `not v or v.P ~= c`, as SSA leaves a copy's): truthiness is
             // all a condition gives, and the reduction keeps it (NaN-safe).
             let reduced = pf.condition.clone().reduce_condition();
+            let site_condition = cf.condition.clone().reduce_condition();
             let mut br = b.clone();
-            let direct = unify_rvalue(&ctx, &reduced, &cf.condition.clone().reduce_condition(), &mut br)
+            let direct = unify_rvalue(&ctx, &reduced, &site_condition, &mut br)
                 .and_then(|_| unify_block(t, &pf.then_block.lock().0, &cf.then_block.lock().0, &mut br))
                 .and_then(|_| unify_block(t, &pf.else_block.lock().0, &cf.else_block.lock().0, &mut br));
             if direct.is_ok() {
@@ -4034,7 +4159,6 @@ fn unify_stmt(t: &Target, p: &Statement, c: &Statement, b: &mut Bindings) -> Res
             // arm unifies with the site's one.
             if let Some((joined, inner, others)) = guard_chain(pf) {
                 let joined = joined.reduce_condition();
-                let site_condition = cf.condition.clone().reduce_condition();
                 for (condition, then_block, else_block) in [(&site_condition, &cf.then_block, &cf.else_block), (&negated, &cf.else_block, &cf.then_block)] {
                     let mut bg = b.clone();
                     let joined_ok = unify_rvalue(&ctx, &joined, condition, &mut bg)
@@ -4085,7 +4209,12 @@ fn unify_stmt(t: &Target, p: &Statement, c: &Statement, b: &mut Bindings) -> Res
             ([pattern], [site]) if t.loop_exit_at.is_some() || b.loop_exits => unify_returned_value(&ctx, pattern, site, b),
             // A copy returning the helper's value from the caller: the same
             // value, taken the same way.
-            ([pattern], [site]) if b.returning => unify_rvalue(&ctx, pattern, site, b),
+            ([pattern], [site]) if b.returning => {
+                if t.pat.len() == 1 && returned_text(pattern, site) {
+                    return Err(());
+                }
+                unify_rvalue(&ctx, pattern, site, b)
+            }
             _ => Err(()),
         },
         (Statement::Break(_), Statement::Break(_)) => Ok(()),
@@ -4182,6 +4311,9 @@ fn unify_assignment(t: &Target, ctx: &MatchCtx, p: &Statement, ca: &Assign, pref
                 Some(_) => return Err(()), // two different result locals
                 None => b.result = Some(r.clone()),
             }
+            if t.pat.len() == 1 && returned_text(&pr.values[0], &ca.right[0]) {
+                return Err(());
+            }
             unify_returned_value(ctx, &pr.values[0], &ca.right[0], b)
         }
         _ => Err(()),
@@ -4203,6 +4335,12 @@ fn unify_returned_value(ctx: &MatchCtx, pattern: &RValue, site: &RValue, b: &mut
         | (RValue::Select(Select::MethodCall(x)), RValue::MethodCall(y)) => unify_method(ctx, x, y, b),
         (pattern, site) => unify_rvalue(ctx, pattern, site, b),
     }
+}
+
+/// Whether the site has a string where the helper returns text it makes: as
+/// the whole of a copy that is no copy to tell from any other string.
+fn returned_text(pattern: &RValue, site: &RValue) -> bool {
+    matches!(site, RValue::Literal(Literal::String(_))) && !matches!(pattern, RValue::Literal(_) | RValue::Local(_))
 }
 
 pub(crate) fn unify_lvalue(
@@ -4231,19 +4369,29 @@ pub(crate) fn unify_lvalue(
 /// An `if` whose then arm is one `if`, and so on (two at least): their
 /// conditions joined by `and`, the innermost then arm, and every else arm.
 fn guard_chain(branch: &If) -> Option<(RValue, Vec<Statement>, Vec<Vec<Statement>>)> {
-    let mut conditions = vec![branch.condition.clone()];
-    let mut others = vec![branch.else_block.lock().0.clone()];
-    let mut inner = branch.then_block.lock().0.clone();
-    while let [Statement::If(nested)] = inner.as_slice() {
-        conditions.push(nested.condition.clone());
-        others.push(nested.else_block.lock().0.clone());
-        let next = nested.then_block.lock().0.clone();
-        inner = next;
+    // A failed comparison of two ordinary branches gets here too. Walk
+    // handles first and copy only the leaves of a real chain. Release the
+    // current lock before inspecting another (possibly shared) arm.
+    let mut current = branch.then_block.clone();
+    let mut conditions = Vec::new();
+    let mut alternatives = Vec::new();
+    loop {
+        let next = {
+            let block = current.lock();
+            let [Statement::If(nested)] = block.0.as_slice() else { break };
+            if conditions.is_empty() {
+                conditions.push(branch.condition.clone());
+                alternatives.push(branch.else_block.clone());
+            }
+            conditions.push(nested.condition.clone());
+            alternatives.push(nested.else_block.clone());
+            nested.then_block.clone()
+        };
+        current = next;
     }
-    if conditions.len() < 2 {
-        return None;
-    }
-    let last = conditions.pop().unwrap();
+    let last = conditions.pop()?;
+    let inner = current.lock().0.clone();
+    let others = alternatives.into_iter().map(|block| block.lock().0.clone()).collect();
     let joined = conditions.into_iter().rev().fold(last, |right, left| RValue::Binary(Binary::new(left, right, BinaryOperation::And)));
     Some((joined, inner, others))
 }
@@ -4272,6 +4420,18 @@ pub(crate) fn unify_rvalue(
     c: &RValue,
     b: &mut Bindings,
 ) -> Result<(), ()> {
+    // `" " .. "Gift Box" .. " around"`: texts a copy concatenates at run
+    // time (a variable's constant among them), which the helper's code
+    // folds to one once its arguments are constants.
+    if matches!(c, RValue::Binary(concat) if concat.operation == BinaryOperation::Concat)
+        && let Some(text) = joined_text(c)
+    {
+        let mut joined = b.clone();
+        if unify_rvalue(ctx, p, &RValue::Literal(Literal::String(text)), &mut joined).is_ok() {
+            *b = joined;
+            return Ok(());
+        }
+    }
     if let RValue::Local(pl) = p {
         if ctx.params.contains(pl) {
             if let Some(prev) = b.params.get(pl) {
@@ -4282,13 +4442,14 @@ pub(crate) fn unify_rvalue(
                 // once) would diverge from the region's per-use construction.
                 // Single-use params never reach here (they bind below).
                 return if rvalue_exact_eq(prev, c) && !is_identity_producing(c) {
+                    // Read for its value, the constant is no mere truth.
+                    b.truths.retain(|param| param != pl);
                     Ok(())
                 } else {
                     Err(())
                 };
             }
-            // closures as arguments are refused (identity matching is unsound)
-            if matches!(c, RValue::Closure(_)) {
+            if matches!(c, RValue::Closure(_)) && !ctx.statement {
                 return Err(());
             }
             // Argument hoist-safety (side effects / value stability) is enforced
@@ -4311,10 +4472,11 @@ pub(crate) fn unify_rvalue(
     }
     // A select on a bare parameter whose copy kept one arm: Luau folded it
     // for a constant truth (`flag and A or B` as `B`; as `A or B` for a
-    // truthy one). The parameter takes that truth, the site's arm the
-    // pattern's.
-    if ctx.fold.is_some()
+    // truthy one; `if flag then A else B` as either arm). The parameter
+    // takes that truth, the site's arm the pattern's.
+    if (ctx.fold.is_some() || ctx.statement)
         && let Some((param, positive, then_arm, else_arm)) = parameter_select(p, ctx.params)
+        && (ctx.fold.is_some() || ![then_arm, else_arm].iter().any(|arm| matches!(arm, RValue::Local(local) if ctx.params.contains(local))))
         && !matches!(c, RValue::Binary(or) if or.operation == BinaryOperation::Or
             && matches!(or.left.as_ref(), RValue::Binary(and) if and.operation == BinaryOperation::And))
     {
@@ -4347,6 +4509,9 @@ pub(crate) fn unify_rvalue(
         *b = trial;
         return Ok(());
     }
+    if ctx.statement && let Some(unified) = unify_default(ctx, p, c, b) {
+        return unified;
+    }
     // A negation the copy gives as its truth (`not (a and b and not c)`
     // as `(not a or not b or c) and true or false`): both in one reduced
     // form, which keeps the truth and the order operands are read in.
@@ -4358,6 +4523,9 @@ pub(crate) fn unify_rvalue(
             return unify_rvalue(ctx, &truth.clone().reduce_condition(), &c.clone().reduce_condition(), b);
         }
         _ => {}
+    }
+    if ctx.statement && let Some(unified) = text::unify(ctx, p, c, b) {
+        return unified;
     }
     // A value computed from parameters only, where the site has a number:
     // Luau folded it for constant arguments (`1 - k` as 0.5). The site's
@@ -4413,12 +4581,39 @@ pub(crate) fn unify_rvalue(
         (RValue::Binary(a), RValue::Binary(d)) => {
             use BinaryOperation::*;
             let simple = |value: &RValue| matches!(value, RValue::Local(_) | RValue::Literal(_));
-            if a.operation == d.operation {
+            // A value reading nothing a call may change.
+            fn constant(ctx: &MatchCtx, value: &RValue) -> bool {
+                match value {
+                    RValue::Literal(_) => true,
+                    RValue::Local(local) => ctx.params.contains(local),
+                    RValue::Binary(binary) if matches!(binary.operation, And | Or) => constant(ctx, &binary.left) && constant(ctx, &binary.right),
+                    _ => false,
+                }
+            }
+            let nested = |binary: &Binary| matches!(binary.operation, And | Or)
+                && matches!(binary.right.as_ref(), RValue::Binary(right) if right.operation == binary.operation);
+            if a.operation == d.operation && nested(a) != nested(d) {
+                // `a or (b or c)` is `(a or b) or c`: the same operands in the
+                // same order, wherever the branches they come from were joined.
+                let before = b.clone();
+                if unify_rvalue(ctx, &a.left, &d.left, b).is_ok() && unify_rvalue(ctx, &a.right, &d.right, b).is_ok() {
+                    return Ok(());
+                }
+                *b = before;
+                let (mut pattern, mut site) = (p.clone(), c.clone());
+                crate::normalize_conditions::group_spine(&mut pattern);
+                crate::normalize_conditions::group_spine(&mut site);
+                let (RValue::Binary(a), RValue::Binary(d)) = (&pattern, &site) else { return Err(()) };
+                unify_rvalue(ctx, &a.left, &d.left, b)?;
+                unify_rvalue(ctx, &a.right, &d.right, b)
+            } else if a.operation == d.operation {
                 unify_rvalue(ctx, &a.left, &d.left, b)?;
                 unify_rvalue(ctx, &a.right, &d.right, b)
             } else if matches!((a.operation, d.operation), (LessThan, GreaterThan) | (GreaterThan, LessThan)
                 | (LessThanOrEqual, GreaterThanOrEqual) | (GreaterThanOrEqual, LessThanOrEqual))
-                && [&a.left, &a.right, &d.left, &d.right].into_iter().all(|operand| simple(operand))
+                && ([&a.left, &a.right, &d.left, &d.right].into_iter().all(|operand| simple(operand))
+                    || ctx.statement && [&a.left, &a.right].into_iter().any(|operand| constant(ctx, operand))
+                        && [&d.left, &d.right].into_iter().any(|operand| matches!(operand.as_ref(), RValue::Literal(_))))
             {
                 // `a < b` is `b > a`: Luau compares the same operands, and
                 // reading locals and constants has no order.
@@ -4446,6 +4641,53 @@ pub(crate) fn unify_rvalue(
         (RValue::Select(a), RValue::Select(d)) => unify_select(ctx, a, d, b),
         _ => Err(()),
     }
+}
+
+/// `p or X` or `p and X`, whose constant argument Luau folded: the copy has
+/// the one operand its truth keeps (`key or "default"` for a call leaving
+/// `key` out, `"k1" `for one passing it).
+fn unify_default(ctx: &MatchCtx, p: &RValue, c: &RValue, b: &mut Bindings) -> Option<Result<(), ()>> {
+    let RValue::Binary(binary) = p else { return None };
+    let or = match binary.operation {
+        BinaryOperation::Or => true,
+        BinaryOperation::And => false,
+        _ => return None,
+    };
+    let RValue::Local(param) = binary.left.as_ref() else { return None };
+    // An operand that is a parameter takes any value.
+    let parameter = |value: &RValue| matches!(value, RValue::Local(local) if ctx.params.contains(local));
+    if !ctx.params.contains(param) || parameter(&binary.right) || matches!(c, RValue::Binary(site) if site.operation == binary.operation) {
+        return None;
+    }
+    let truthy = match b.params.get(param) {
+        Some(value @ RValue::Literal(_)) => Some(crate::select_value::known_truthy(value)),
+        Some(_) => return Some(Err(())),
+        None => None,
+    };
+    b.folded = true;
+    // The argument itself, then the other operand.
+    let itself = |b: &mut Bindings| match c {
+        RValue::Literal(_) if crate::select_value::known_truthy(c) == or => unify_rvalue(ctx, &binary.left, c, b),
+        _ => Err(()),
+    };
+    if truthy == Some(or) {
+        return Some(itself(b));
+    }
+    let mut trial = b.clone();
+    if unify_returned_value(ctx, &binary.right, c, &mut trial).is_ok() {
+        // The operand may read the parameter too (`p and f(p)`).
+        match trial.params.get(param) {
+            Some(value @ RValue::Literal(_)) if crate::select_value::known_truthy(value) != or => {}
+            Some(_) => return Some(Err(())),
+            None => {
+                trial.params.insert(param.clone(), RValue::Literal(if or { Literal::Nil } else { Literal::Boolean(true) }));
+                trial.truths.push(param.clone());
+            }
+        }
+        *b = trial;
+        return Some(Ok(()));
+    }
+    Some(if truthy.is_none() { itself(b) } else { Err(()) })
 }
 
 /// The number a site value is for a constant-fold equation
@@ -4530,12 +4772,13 @@ fn unify_closure(
             }
             _ => return Err(()),
         };
-        unify_rvalue(
-            ctx,
-            &RValue::Local(pattern_local.clone()),
-            &RValue::Local(candidate_local.clone()),
-            bindings,
-        )?;
+        let kept = |local| ctx.captures.and_then(|captures| captures.kept_constant(local));
+        let candidate = match (kept(pattern_local), kept(candidate_local)) {
+            (None, constant) => constant.map_or_else(|| candidate_local.clone().into(), |constant| constant.clone().into()),
+            (Some(pattern), Some(candidate)) if rvalue_exact_eq(&pattern.clone().into(), &candidate.clone().into()) => continue,
+            (Some(_), _) => return Err(()),
+        };
+        unify_rvalue(ctx, &RValue::Local(pattern_local.clone()), &candidate, bindings)?;
     }
     Ok(())
 }
@@ -4562,10 +4805,26 @@ pub(crate) fn unify_call(ctx: &MatchCtx, a: &Call, d: &Call, b: &mut Bindings) -
         return Err(());
     }
     unify_rvalue(ctx, &a.value, &d.value, b)?;
+    let only_calls = ctx.captures.is_some_and(|captures| captures.constant_import(&a.value)) && calls_its_callback(&a.value);
     for (x, y) in a.arguments.iter().zip(&d.arguments) {
-        unify_rvalue(ctx, x, y, b)?;
+        match (x, y) {
+            (RValue::Closure(x), RValue::Closure(y)) if only_calls => unify_closure(ctx, x, y, true, b)?,
+            _ => unify_rvalue(ctx, x, y, b)?,
+        }
     }
     Ok(())
+}
+
+/// Whether `value` is a builtin that only runs the functions it is given
+/// (`table.sort(t, f)`), so that no code sees which object it got.
+fn calls_its_callback(value: &RValue) -> bool {
+    match value {
+        RValue::Global(global) => matches!(global.0.as_slice(), b"pcall" | b"xpcall"),
+        RValue::Index(index) => matches!((index.left.as_ref(), index.right.as_ref()),
+            (RValue::Global(library), RValue::Literal(Literal::String(member))) if matches!((library.0.as_slice(), member.as_slice()),
+                (b"table", b"sort") | (b"string", b"gsub") | (b"task", b"spawn" | b"defer" | b"delay") | (b"coroutine", b"wrap"))),
+        _ => false,
+    }
 }
 
 fn unify_method(
@@ -4624,17 +4883,7 @@ pub(crate) fn unify_local(
     b: &mut Bindings,
 ) -> Result<(), ()> {
     if ctx.locals.contains(pl) {
-        if let Some(prev) = b.locals.get(pl) {
-            return if prev == cl { Ok(()) } else { Err(()) };
-        }
-        if let Some(other) = b.locals_rev.get(cl) {
-            if other != pl {
-                return Err(()); // injectivity
-            }
-        }
-        b.locals.insert(pl.clone(), cl.clone());
-        b.locals_rev.insert(cl.clone(), pl.clone());
-        return Ok(());
+        return b.locals.bind(pl, cl);
     }
     // param-as-binder or external: identity
     if pl == cl { Ok(()) } else { Err(()) }
@@ -4716,6 +4965,17 @@ fn call_exact_eq(av: &RValue, aa: &[RValue], bv: &RValue, ba: &[RValue]) -> bool
 /// whereas `f(arg)` constructs one and passes it to all of them (an identity
 /// divergence). The condition of an `if-expr` is evaluated once, so only the
 /// produced branch's identity matters.
+/// Whether a loop of `stmts` reads `local`, as often as it runs.
+fn reads_in_loop(stmts: &[Statement], local: &RcLocal) -> bool {
+    stmts.iter().any(|statement| match statement {
+        Statement::While(_) | Statement::Repeat(_) => block_reads_local(std::slice::from_ref(statement), local),
+        Statement::NumericFor(node) => block_reads_local(&node.block.lock().0, local),
+        Statement::GenericFor(node) => block_reads_local(&node.block.lock().0, local),
+        Statement::If(node) => reads_in_loop(&node.then_block.lock().0, local) || reads_in_loop(&node.else_block.lock().0, local),
+        _ => false,
+    })
+}
+
 fn is_identity_producing(rv: &RValue) -> bool {
     match rv {
         RValue::Table(_) | RValue::Closure(_) => true,
@@ -4759,6 +5019,7 @@ fn deinline_block(
     targets: &[Target],
     decl_map: &FxHashMap<RcLocal, std::ops::Range<usize>>,
     outer_active: &[usize],
+    inherited: Option<&Order>,
     outer_continuation: &[&[Statement]],
     // Where this block sits, for the locals read after it.
     around: &Enclosing<'_>,
@@ -4781,19 +5042,40 @@ fn deinline_block(
     // runs A and then leaves the function, so a `return` inside A is a local exit
     // and the guard ⇄ nest canon (`unguard`) is sound there. `break`/`continue`
     // do NOT qualify (they leave the loop, not the function).
+    let body_targets = BodyTargets::of(targets, current_func, newly);
+    let descend = newly.loud.as_ref().is_none_or(|loud| loud.may_have_work_below(current_func));
+    // The scan visits children before replacing any enclosing windows. The
+    // marks describe this revision only. Shared and detached bodies have no
+    // marks and continue to search every expression.
+    #[cfg(debug_assertions)]
+    if !descend {
+        for stmt in stmts.iter() {
+            crate::functions::closures(stmt, &mut |c| {
+                debug_assert!(!newly.loud.as_ref().unwrap().holds(&c.function));
+            });
+        }
+    }
+    // Nothing is tried in this body: only its closures' bodies are scanned.
+    if !body_targets.any_tried {
+        if descend { scan_closures(stmts, targets, decl_map, outer_active, newly); }
+        return;
+    }
+    if stmts.is_empty() { return; }
+    let initial = match inherited {
+        Some(order) => std::borrow::Cow::Borrowed(order),
+        None => std::borrow::Cow::Owned(Order::initial(&body_targets, outer_active)),
+    };
     // Rewrites below this block and in it change what its windows hold.
     let splices_before = newly.splices;
-    let mut child_tails = void_return_tails(stmts);
-    if is_func_tail && let Some(last) = child_tails.last_mut() {
-        *last = true;
-    }
-    let last_statement = stmts.iter().rposition(|statement| !is_match_trivia(statement));
+    let (last_statement, child_tails) = void_return_tails(stmts);
     {
         // An `if`'s continuation is the statements after it, which the
         // recursion into the statements before them leaves as they are.
-        let continuations = targets.iter().any(|target| target.cps_loop_return);
-        let mut active: Vec<usize> = outer_active.to_vec();
+        let continuations = body_targets.continuations;
+        let mut children = std::borrow::Cow::Borrowed(initial.as_ref());
+        let mut active = std::borrow::Cow::Borrowed(outer_active);
         for j in 0..stmts.len() {
+            let child_tail = child_tails.contains(&j) || (is_func_tail && j + 1 == stmts.len());
             let (head, rest) = stmts.split_at_mut(j + 1);
             let (before, current) = head.split_at_mut(j);
             let s = &mut current[0];
@@ -4806,16 +5088,17 @@ fn deinline_block(
             } else {
                 Vec::new()
             };
-            let child_tail = child_tails[j];
             let arm_loop_tail = loop_tail && Some(j) == last_statement;
             match s {
                 Statement::If(f) => {
-                    for (arm, guard) in [(&f.then_block, Some(&f.condition)), (&f.else_block, None)] {
+                    let guard = Some(&f.condition);
+                    for arm in [&f.then_block, &f.else_block] {
                         deinline_block(
                             &mut arm.lock().0,
                             targets,
                             decl_map,
                             &active,
+                            Some(&children),
                             &continuation,
                             &Enclosing { guard, ..nested },
                             current_func,
@@ -4831,6 +5114,7 @@ fn deinline_block(
                     targets,
                     decl_map,
                     &active,
+                    Some(&children),
                     &[],
                     &Enclosing { looping: true, ..nested },
                     current_func,
@@ -4846,6 +5130,7 @@ fn deinline_block(
                     targets,
                     decl_map,
                     &active,
+                    Some(&children),
                     &[],
                     &Enclosing { looping: true, until: Some(&r.condition), ..nested },
                     current_func,
@@ -4859,6 +5144,7 @@ fn deinline_block(
                     targets,
                     decl_map,
                     &active,
+                    Some(&children),
                     &[],
                     &Enclosing { looping: true, vars: std::slice::from_ref(&nf.counter), ..nested },
                     current_func,
@@ -4872,6 +5158,7 @@ fn deinline_block(
                     targets,
                     decl_map,
                     &active,
+                    Some(&children),
                     &[],
                     &Enclosing { looping: true, vars: &gf.res_locals, ..nested },
                     current_func,
@@ -4887,127 +5174,31 @@ fn deinline_block(
             // `task.delay(8, function() ... end)` or `x:Connect(function() ... end)`.
             // A target in scope at the closure's definition is visible inside it
             // (as an upvalue), so we pass the current `active` set down.
-            visit_stmt_rvalues_mut(s, &mut |rv| {
-                recurse_into_closures(rv, targets, decl_map, &active, newly);
-                true
-            });
+            if descend {
+                scan_statement_closures(s, targets, decl_map, &active, newly);
+            }
             if let Some(declared) = target_decl_index(s, decl_map, targets) {
-                active.extend(declared);
+                Order::declare(&mut children, &body_targets, declared.clone());
+                if descend { active.to_mut().extend(declared); }
             }
         }
     }
 
     // 2. scan this block left to right, activating each target after its decl.
-    let mut active: Vec<usize> = outer_active.to_vec();
-    // A position tries the focused active targets in priority order, and the
-    // rest only where one of those matches (two matches refuse the site). Both
-    // depend only on this function and the active set: compute them when the
-    // set grows, not at every position.
-    let revisit = newly.revisit.contains(&current_func);
-    let keys = newly
-        .priorities
-        .entry(current_func)
-        .or_insert_with(|| {
-            let helpers: Vec<usize> = targets.iter().map(|target| target.func_ptr as usize).collect();
-            crate::reconstruction_search::priority_keys(current_func.map(|p| p as usize), &helpers).map(std::rc::Rc::new)
-        })
-        .clone();
-    // Evidence targets (E1) are tried only in evidence rounds, where they
-    // come first and every other target is a rival: in a probe, in every
-    // function holding copies of their helper; then only where the counts
-    // agreed, the other ones still rivals as in the probe.
+    let mut order = initial;
     let round = newly.evidence.clone();
     let lines = newly.lines.clone();
-    let nested = newly.evidence_nested.clone();
-    // A fold variant only where its helper's copies here refer to number
-    // constants, which its equations need, or where a constant truth may
-    // decide a select of its pattern.
-    let copies_here = |i: usize| match &lines {
-        Some(lines) if targets[i].fold.is_none()
-            || targets[i].folds_truth
-            || targets[i].proto.zip(lines.caller(current_func)).is_some_and(|(proto, caller)| lines.copies.constants_in_copies(Some(caller), proto)) =>
-        {
-            // A nested round tries a helper only where copies of it sit in
-            // others' copies: elsewhere the tree is as the last probe saw it.
-            match &nested {
-                None => lines.copies(current_func, targets[i].proto),
-                Some(pending) if lines.caller(current_func).zip(targets[i].proto)
-                    .is_some_and(|(caller, helper)| pending.contains(&(caller as u32, helper as u32))) =>
-                {
-                    lines.copies_at_any_depth(current_func, targets[i].proto)
-                }
-                Some(_) => 0,
-            }
-        }
-        _ => 0,
-    };
-    let admitted_here = |i: usize| match &round {
-        EvidenceRound::Admit(admitted) => admitted.contains(&(current_func, targets[i].f_local.clone())),
-        _ => false,
-    };
-    // An evidence round tries nothing in a function where no evidence
-    // target may be tried, whichever targets are active.
-    let tried_here = |i: usize| targets[i].evidence && match &round {
-        EvidenceRound::Off => false,
-        EvidenceRound::Probe => copies_here(i) > 0,
-        EvidenceRound::Admit(_) => admitted_here(i),
-    };
-    if !matches!(round, EvidenceRound::Off) && !(0..targets.len()).any(tried_here) {
-        return;
-    }
-    // `reconstruction_search::prioritize` of the focused targets: a stable
-    // partition by the body's keys.
-    let prioritize = |active: &[usize]| {
-        let (mut focused, rivals): (Vec<usize>, Vec<usize>) = match &round {
-            EvidenceRound::Off => active.iter().filter(|&&i| !targets[i].evidence).partition(|&&i| revisit || targets[i].focused),
-            EvidenceRound::Probe => {
-                let evidence: Vec<usize> = active.iter().copied().filter(|&i| targets[i].evidence && copies_here(i) > 0).collect();
-                if evidence.is_empty() {
-                    (Vec::new(), Vec::new())
-                } else {
-                    (evidence, active.iter().copied().filter(|&i| !targets[i].evidence).collect())
-                }
-            }
-            EvidenceRound::Admit(_) => {
-                let evidence: Vec<usize> = active.iter().copied().filter(|&i| targets[i].evidence && admitted_here(i)).collect();
-                if evidence.is_empty() {
-                    (Vec::new(), Vec::new())
-                } else {
-                    let rivals = active
-                        .iter()
-                        .copied()
-                        .filter(|&i| !targets[i].evidence || (!admitted_here(i) && copies_here(i) > 0))
-                        .collect();
-                    (evidence, rivals)
-                }
-            }
-        };
-        if let Some(keys) = &keys {
-            let (first, rest): (Vec<usize>, Vec<usize>) = focused.iter().partition(|&&i| keys[i]);
-            focused = first;
-            focused.extend(rest);
-        }
-        (focused, rivals)
-    };
-    let (mut ordered, mut rivals) = prioritize(&active);
     if matches!(round, EvidenceRound::Probe) {
-        // The calls of the evidence helpers tried here already rebuilt in
-        // this block: the count oracle counts them with the matches.
-        let binders: FxHashSet<RcLocal> = targets
-            .iter()
-            .enumerate()
-            .filter(|&(i, target)| target.evidence && copies_here(i) > 0)
-            .map(|(_, target)| target.f_local.clone())
-            .collect();
-        if !binders.is_empty() {
-            count_rebuilt_calls(stmts, &binders, current_func, &mut newly.rebuilt);
-        }
+        // Reuse the declaration ranges. No set or extra RcLocal owners
+        // are needed: only a rebuilt call asks about its callee.
+        let tried = |callee: &RcLocal| decl_map.get(callee).is_some_and(|range| {
+            range.clone().any(|i| body_targets.roles[i] == Role::Tried && targets[i].f_local == *callee)
+        });
+        count_rebuilt_by(stmts, &tried, current_func, &mut newly.rebuilt);
     }
     // Whether line info shows copies in this function: only there may a
     // caller's declaration stand inside one.
-    let holds_copies = lines.as_ref().is_some_and(|lines| {
-        lines.caller(current_func).is_some_and(|caller| lines.copies.present.iter().any(|&(at, _)| at as usize == caller))
-    });
+    let holds_copies = lines.as_ref().is_some_and(|lines| lines.held(current_func).is_some_and(|held| !held.is_empty()));
     let mut i = 0;
     let mut anchor = 0;
     // Tail-liveness index, replacing the per-window O(N) `any_local_live` rescan
@@ -5021,7 +5212,19 @@ fn deinline_block(
     // `Rc` is fine; the whole `deinline` pass never runs inside the parallel
     // region.
     let mut canon_cache = CanonCache::default();
+    // The unchanged suffix survives a direct forward replacement.
+    let mut filter = LineFilter::default();
     while i < stmts.len() {
+        let ordered = &order.tried;
+        let rivals = &order.rivals;
+        // Nothing in scope is tried here, until a declaration below.
+        if ordered.is_empty() {
+            if let Some(declared) = target_decl_index(&stmts[i], decl_map, targets) {
+                Order::declare(&mut order, &body_targets, declared);
+            }
+            i += 1;
+            continue;
+        }
         // The first statement at or after `i` that is not `Empty`: a cursor
         // that only moves forward between splices.
         if anchor < i {
@@ -5035,8 +5238,9 @@ fn deinline_block(
             i,
             anchor,
             targets,
-            &ordered,
-            &rivals,
+            ordered,
+            rivals,
+            Some(&filter),
             newly,
             splices_before,
             current_func,
@@ -5048,21 +5252,27 @@ fn deinline_block(
             &mut canon_cache,
         )
         .map(|hit| (hit, None));
-        // A constant inferred from a branch's truth (`value` nil, as
-        // `typeof(value) ~= "table"` holds) for a copy that is a whole `then`
-        // arm of an `if` testing what an `if` of the helper tests: that `if`
-        // is the helper's, run on the actual argument, and the copy is the
-        // whole `if` (`assertSignalLike(value)`), not its arm with a guessed
-        // argument (`if ... then assertSignalLike() end`).
+        // A constant inferred from a branch (`value` nil, as `typeof(value)
+        // ~= "table"` holds, or `mode` as the `"open"` it is compared with)
+        // for a copy that is a whole arm of an `if` testing what an `if` of
+        // the helper tests: that `if` is the helper's, run on the actual
+        // argument, and the copy is the whole `if` (`apply(part, mode)`), not
+        // its arm with a guessed argument (`if mode == "open" then
+        // apply(part, "open") end`).
         if let Some((hit, _)) = &found
-            && let Some(inferred) = &hit.inferred
             && let Some(guard) = around.guard
             && stmts[..i].iter().all(is_match_trivia)
             && stmts[i + hit.consume..].iter().all(is_match_trivia)
-            && targets.iter().filter(|t| t.f_local == hit.f_local).any(|t| tests_like(t, &t.pat, guard, inferred))
+            && targets.iter().filter(|t| t.f_local == hit.f_local).any(|t| {
+                t.param_order.iter().enumerate().any(|(at, param)| {
+                    (hit.inferred.as_ref() == Some(param) || matches!(hit.args.get(at), Some(RValue::Literal(_))))
+                        && tests_like(t, &t.pat, guard, param)
+                })
+            })
         {
             found = None;
         }
+        let direct = found.is_some();
         // A caller's `local y = <literal>` (or `nil`) Luau set inside a copy,
         // where its register is written (`local h = 2166136302; local color
         // = nil; for ...` of `hashInt`, or the `0` loaded for `Vector3.new(x,
@@ -5082,18 +5292,16 @@ fn deinline_block(
             while to > 0 && i - to < 3 && is_initialized_declaration(&stmts[to - 1]) {
                 to -= 1;
             }
-            let declaration = stmts.remove(at);
-            stmts.insert(to, declaration);
-            last_occ.index = None;
-            canon_cache.spliced(stmts, to, at + 1 - to, at + 1 - to);
+            move_declarations(stmts, at, to, 1, &mut canon_cache, &mut last_occ);
             let next = (i + 1..stmts.len()).find(|&k| !matches!(stmts[k], Statement::Empty(_))).unwrap_or(stmts.len());
             let retried = try_match_at(
                 stmts,
                 i + 1,
                 next,
                 targets,
-                &ordered,
-                &rivals,
+                ordered,
+                rivals,
+                None,
                 newly,
                 splices_before,
                 current_func,
@@ -5111,21 +5319,16 @@ fn deinline_block(
                     // Right before the temps the call takes in, no higher.
                     let below = i - hit.absorbed.min(i - to);
                     if below > to {
-                        let declaration = stmts.remove(to);
-                        stmts.insert(below, declaration);
-                        canon_cache.spliced(stmts, to, below + 1 - to, below + 1 - to);
+                        move_declarations(stmts, to, below, 1, &mut canon_cache, &mut last_occ);
                     }
                     i += 1;
                     anchor = next;
                     found = Some((hit, None));
                 }
                 other => {
-                    let declaration = stmts.remove(to);
-                    stmts.insert(at, declaration);
-                    last_occ.index = None;
-                    canon_cache.spliced(stmts, to, at + 1 - to, at + 1 - to);
+                    move_declarations(stmts, to, at, 1, &mut canon_cache, &mut last_occ);
                     if let Some(hit) = other {
-                        newly.probed.entry((current_func, hit.f_local.clone())).or_insert((0, hit.proto)).0 += hit.shaped;
+                        newly.probe(current_func, &hit);
                         i += hit.consume + 1;
                         continue;
                     }
@@ -5161,17 +5364,15 @@ fn deinline_block(
             while to > 0 && at - to < 3 && is_initialized_declaration(&stmts[to - 1]) {
                 to -= 1;
             }
-            let moved: Vec<Statement> = stmts.drain(at..i).collect();
-            stmts.splice(to..to, moved);
-            last_occ.index = None;
-            canon_cache.spliced(stmts, to, i - to, i - to);
+            move_declarations(stmts, at, to, inert, &mut canon_cache, &mut last_occ);
             let retried = try_match_at(
                 stmts,
                 i,
                 anchor,
                 targets,
-                &ordered,
-                &rivals,
+                ordered,
+                rivals,
+                None,
                 newly,
                 splices_before,
                 current_func,
@@ -5188,19 +5389,14 @@ fn deinline_block(
                 Some(hit) if hit.absorbed > 0 && !(hit.evidence && matches!(round, EvidenceRound::Probe)) => {
                     let below = to + temps - hit.absorbed.min(temps);
                     if below > to {
-                        let moved: Vec<Statement> = stmts.drain(to..to + inert).collect();
-                        stmts.splice(below..below, moved);
-                        canon_cache.spliced(stmts, to, i - to, i - to);
+                        move_declarations(stmts, to, below, inert, &mut canon_cache, &mut last_occ);
                     }
                     found = Some((hit, None));
                 }
                 other => {
-                    let moved: Vec<Statement> = stmts.drain(to..to + inert).collect();
-                    stmts.splice(at..at, moved);
-                    last_occ.index = None;
-                    canon_cache.spliced(stmts, to, i - to, i - to);
+                    move_declarations(stmts, to, at, inert, &mut canon_cache, &mut last_occ);
                     if let Some(hit) = other.filter(|hit| hit.absorbed > 0) {
-                        newly.probed.entry((current_func, hit.f_local.clone())).or_insert((0, hit.proto)).0 += hit.shaped;
+                        newly.probe(current_func, &hit);
                         probed_past = Some(hit.consume);
                         break;
                     }
@@ -5216,18 +5412,16 @@ fn deinline_block(
         // after the next copy): the declaration is tried right after the
         // copy, where it stays only with the call. Nothing between reads it.
         if found.is_none() && holds_copies {
-            for (end, at) in distant_literal_results(stmts, i, &ordered, targets) {
-                let declaration = stmts.remove(at);
-                stmts.insert(end, declaration);
-                last_occ.index = None;
-                canon_cache.spliced(stmts, end, at + 1 - end, at + 1 - end);
+            for (end, at) in distant_literal_results(stmts, i, ordered, targets) {
+                move_declarations(stmts, at, end, 1, &mut canon_cache, &mut last_occ);
                 let retried = try_match_at(
                     stmts,
                     i,
                     anchor,
                     targets,
-                    &ordered,
-                    &rivals,
+                    ordered,
+                    rivals,
+                    None,
                     newly,
                     splices_before,
                     current_func,
@@ -5244,10 +5438,7 @@ fn deinline_block(
                     found = Some((hit, None));
                     break;
                 }
-                let declaration = stmts.remove(end);
-                stmts.insert(at, declaration);
-                last_occ.index = None;
-                canon_cache.spliced(stmts, end, at + 1 - end, at + 1 - end);
+                move_declarations(stmts, end, at, 1, &mut canon_cache, &mut last_occ);
             }
         }
         // Guards SSA joined: a copy's own may be the last ones (`if c and c ~=
@@ -5256,16 +5447,16 @@ fn deinline_block(
         // an `if` of the others: `if a and b then S end` is `if a then if b
         // then S end end`.
         if found.is_none() {
-            for (outer, inner) in joined_guard_splits(&stmts[i]) {
-                let window = [inner];
+            found = guard_splits::first(&stmts[i], |window| {
                 let (mut liveness, mut cache) = (Liveness::default(), CanonCache::default());
                 if let Some(hit) = try_match_at(
-                    &window,
+                    window,
                     0,
                     0,
                     targets,
-                    &ordered,
-                    &rivals,
+                    ordered,
+                    rivals,
+                    None,
                     newly,
                     splices_before,
                     current_func,
@@ -5282,10 +5473,11 @@ fn deinline_block(
                     && hit.tail_ret.is_none()
                     && !hit.returns_value
                 {
-                    found = Some((hit, Some(outer)));
-                    break;
+                    Some(hit)
+                } else {
+                    None
                 }
-            }
+            }).map(|(hit, outer)| (hit, Some(outer)));
         }
         // A copy whose tail Luau's return duplicated into a guard (`if s then
         // set(s) return r end; set(nil) return r`, a void helper's copy
@@ -5302,8 +5494,9 @@ fn deinline_block(
                 0,
                 0,
                 targets,
-                &ordered,
-                &rivals,
+                ordered,
+                rivals,
+                None,
                 newly,
                 splices_before,
                 current_func,
@@ -5321,13 +5514,13 @@ fn deinline_block(
                 && !hit.returns_value
             {
                 found = Some((hit, None));
-                joined_tail = Some(tail);
+                joined_tail = Some(tail.clone());
             }
         }
         if let Some((hit, guard)) = found {
             if hit.evidence && matches!(round, EvidenceRound::Probe) {
                 // Counted, not rewritten: the oracle needs every count first.
-                newly.probed.entry((current_func, hit.f_local.clone())).or_insert((0, hit.proto)).0 += hit.shaped;
+                newly.probe(current_func, &hit);
                 // The statement a copy's value is embedded in may open
                 // another copy (`NormalizeAngle(a + NormalizeAngle(b - a) / 2)`).
                 i += if hit.mode == "site_embedded" { hit.consume - 1 } else { hit.consume }.max(1);
@@ -5368,7 +5561,7 @@ fn deinline_block(
             // prints the site comment wherever the call ends up.
             let mut replacement = vec![stmt];
             if let Some(ret) = hit.tail_ret {
-                replacement.push(Statement::Return(Return { node_origin: Default::default(), values: vec![ret] }));
+                replacement.push(Statement::Return(Return::new(vec![ret])));
             }
             if let Some(guard) = guard {
                 replacement = vec![If::new(guard, Block(replacement), Block::default()).into()];
@@ -5393,13 +5586,22 @@ fn deinline_block(
                 let mut declared = FxHashSet::default();
                 crate::literal_sharing::declared_locals(&replacement, &mut declared);
                 if !crate::literal_sharing::admit(current_func, &gone, &new, &declared) {
+                    filter = LineFilter::default();
+                    newly.reordered = true;
                     if let Some(declared) = target_decl_index(&stmts[i], decl_map, targets) {
-                        active.extend(declared);
+                        Order::declare(&mut order, &body_targets, declared);
                     }
                     i += 1;
                     continue;
                 }
             }
+            newly.moved_functions = newly.moved_functions || block_has_closure(&stmts[start..start + removed]);
+            if let Some(target) = targets.iter().find(|target| target.f_local == hit.f_local)
+                && snapshots(&target.pat, &target.captures).any(|read| snapshots(&stmts[start..start + removed], &target.captures).any(|here| here == read))
+            {
+                hit.f_local.0.lock().4.keeps_snapshots = true;
+            }
+            let added = replacement.len();
             stmts.splice(start..start + removed, replacement);
             if !hit.mode.is_empty() {
                 crate::telemetry::count(hit.mode, 1);
@@ -5408,17 +5610,15 @@ fn deinline_block(
             newly.splices += 1;
             newly.bodies.insert(current_func);
             i = if again { start } else { start + advance };
-            // The block changed; drop the cached index so the next query rebuilds
-            // it against the spliced `stmts`.
-            last_occ.index = None;
-            canon_cache.spliced(stmts, start, removed, advance);
+            filter.spliced(start + added, i, direct);
+            canon_cache.spliced(stmts, start, removed, added);
+            last_occ.spliced(stmts, start, removed, added);
             anchor = i;
         } else {
             // A target declared inside a matched window went with it and is never
             // activated; one reached here unmatched is in scope from here on.
             if let Some(declared) = target_decl_index(&stmts[i], decl_map, targets) {
-                active.extend(declared);
-                (ordered, rivals) = prioritize(&active);
+                Order::declare(&mut order, &body_targets, declared);
             }
             i += 1;
         }
@@ -5504,92 +5704,83 @@ pub(crate) fn stmt_rvalues(s: &Statement) -> Vec<&RValue> {
     }
 }
 
-fn recurse_into_closures(
-    rv: &mut RValue,
+/// [`deinline_block`]'s recursion into the closures of a body none of whose
+/// positions is tried.
+fn scan_closures(
+    stmts: &[Statement],
+    targets: &[Target],
+    decl_map: &FxHashMap<RcLocal, std::ops::Range<usize>>,
+    outer_active: &[usize],
+    newly: &mut Progress,
+) {
+    let mut active = std::borrow::Cow::Borrowed(outer_active);
+    for s in stmts {
+        for block in nested_blocks(s) {
+            scan_closures(&block.lock().0, targets, decl_map, &active, newly);
+        }
+        scan_statement_closures(s, targets, decl_map, &active, newly);
+        if let Some(declared) = target_decl_index(s, decl_map, targets) {
+            active.to_mut().extend(declared);
+        }
+    }
+}
+
+fn scan_statement_closures(
+    statement: &Statement,
     targets: &[Target],
     decl_map: &FxHashMap<RcLocal, std::ops::Range<usize>>,
     active: &[usize],
     newly: &mut Progress,
 ) {
-    match rv {
-        RValue::Closure(c) => {
-            let fp = Arc::as_ptr(&c.function.0);
-            let active = function_scope(active, targets, fp, newly);
-            let active = active.as_ref();
-            let mut function = c.function.0.lock();
-            let function = &mut *function;
-            if let Some(lines) = &newly.lines {
-                lines.protos.borrow_mut().insert(fp, function.bytecode_proto_id);
+    // Keep the matcher's operand order and exclusion of internal loop
+    // markers. Only the function behind a closure handle is mutated.
+    visit_stmt_rvalues(statement, &mut |root| {
+        crate::functions::value(root, &mut |value| {
+            if let RValue::Closure(c) = value {
+                scan_closure(c, targets, decl_map, active, newly);
             }
-            // A body no target's pattern is may be one copy whole (`function
-            // M.open(x) return activate("Open", x) end`): no helper can come
-            // back into it as its call.
-            let pattern = targets.iter().any(|t| t.func_ptr == fp);
-            deinline_block(
-                &mut function.body.0,
-                targets,
-                decl_map,
-                active,
-                &[],
-                &Enclosing::function(&function.parameters),
-                Some(fp),
-                true,
-                pattern,
-                false,
-                newly,
-            );
-            scan_orphan_bodies(&function.orphans, targets, decl_map, active, newly);
-        }
-        RValue::Call(c) => {
-            recurse_into_closures(c.value.as_mut(), targets, decl_map, active, newly);
-            for a in &mut c.arguments {
-                recurse_into_closures(a, targets, decl_map, active, newly);
-            }
-        }
-        RValue::MethodCall(m) => {
-            recurse_into_closures(m.value.as_mut(), targets, decl_map, active, newly);
-            for a in &mut m.arguments {
-                recurse_into_closures(a, targets, decl_map, active, newly);
-            }
-        }
-        RValue::Index(i) => {
-            recurse_into_closures(i.left.as_mut(), targets, decl_map, active, newly);
-            recurse_into_closures(i.right.as_mut(), targets, decl_map, active, newly);
-        }
-        RValue::Unary(u) => {
-            recurse_into_closures(u.value.as_mut(), targets, decl_map, active, newly)
-        }
-        RValue::Binary(b) => {
-            recurse_into_closures(b.left.as_mut(), targets, decl_map, active, newly);
-            recurse_into_closures(b.right.as_mut(), targets, decl_map, active, newly);
-        }
-        RValue::Table(t) => {
-            for (k, v) in &mut t.0 {
-                if let Some(k) = k {
-                    recurse_into_closures(k, targets, decl_map, active, newly);
-                }
-                recurse_into_closures(v, targets, decl_map, active, newly);
-            }
-        }
-        RValue::Select(Select::Call(c)) => {
-            recurse_into_closures(c.value.as_mut(), targets, decl_map, active, newly);
-            for a in &mut c.arguments {
-                recurse_into_closures(a, targets, decl_map, active, newly);
-            }
-        }
-        RValue::Select(Select::MethodCall(m)) => {
-            recurse_into_closures(m.value.as_mut(), targets, decl_map, active, newly);
-            for a in &mut m.arguments {
-                recurse_into_closures(a, targets, decl_map, active, newly);
-            }
-        }
-        RValue::IfExpression(e) => {
-            recurse_into_closures(e.condition.as_mut(), targets, decl_map, active, newly);
-            recurse_into_closures(e.then_value.as_mut(), targets, decl_map, active, newly);
-            recurse_into_closures(e.else_value.as_mut(), targets, decl_map, active, newly);
-        }
-        _ => {}
+        });
+        true
+    });
+}
+
+fn scan_closure(
+    c: &Closure,
+    targets: &[Target],
+    decl_map: &FxHashMap<RcLocal, std::ops::Range<usize>>,
+    active: &[usize],
+    newly: &mut Progress,
+) {
+    if newly.loud.as_ref().is_some_and(|loud| !loud.holds(&c.function)) {
+        return;
     }
+    let fp = Arc::as_ptr(&c.function.0);
+    let active = function_scope(active, targets, fp, newly);
+    let active = active.as_ref();
+    let mut function = c.function.0.lock();
+    let function = &mut *function;
+    if let Some(lines) = &newly.lines {
+        lines.protos.borrow_mut().insert(fp, function.bytecode_proto_id);
+    }
+    // A body no target's pattern is may be one copy whole (`function
+    // M.open(x) return activate("Open", x) end`): no helper can come
+    // back into it as its call.
+    let pattern = targets.iter().any(|t| t.func_ptr == fp) || set_aside_body(fp, function, targets, newly);
+    deinline_block(
+        &mut function.body.0,
+        targets,
+        decl_map,
+        active,
+        None,
+        &[],
+        &Enclosing::function(&function.parameters),
+        Some(fp),
+        true,
+        pattern,
+        false,
+        newly,
+    );
+    scan_orphan_bodies(&function.orphans, targets, decl_map, active, newly);
 }
 
 /// A matched width, what its unification found, and (Gap B arm-return form)
@@ -5878,6 +6069,11 @@ struct Hit {
     shaped: usize,
     /// [`Target::read_arity`] of the helper.
     read_arity: usize,
+    /// The code the call stands for is on the helper's own lines.
+    by_lines: bool,
+    /// Where the value the call stands for is in its statement
+    /// ([`match_hosted_value`]), as it was matched; 0 for a whole window.
+    place: usize,
     /// Where `host` holds the call ([`match_embedded_value`]): every value
     /// it evaluates before the call is a literal, a constant import or a
     /// local no other code writes, so an argument's expression may move into
@@ -5907,6 +6103,8 @@ impl Hit {
             placeholder: None,
             mode: "",
             single_valued: t.single_valued,
+            place: 0,
+            by_lines: false,
             host_inert: false,
             partial: None,
             evidence: t.evidence,
@@ -5940,6 +6138,8 @@ fn try_match_at(
     ordered: &[usize],
     // The other targets in scope: consulted only where an `ordered` one matches.
     rivals: &[usize],
+    // What line info rules out, when the block is as it was read off.
+    filter: Option<&LineFilter>,
     // Receives the helpers of a site refused because two of them match
     // (`contested`) and where a target's own matcher found one (`found`).
     progress: &mut Progress,
@@ -5994,7 +6194,7 @@ fn try_match_at(
         if current_func == Some(t.func_ptr) {
             return Ok(None); // never match a function against its own definition body
         }
-        if t.pat.is_empty() {
+        if t.pat.is_empty() || (i == anchor && filter.is_some_and(|filter| filter.rules_out(stmts, i, t.own_lines))) {
             return Ok(None);
         }
         // O(1) variant prefilter: the first non-`Empty` statement at `i` must share
@@ -6072,7 +6272,9 @@ fn try_match_at(
                     .or_else(|| match_returned_value(stmts, i, t, is_func_body_top, last_occ, canon_cache, current_func))
             }
             (TKind::Value, ValueAnchor::AtPrefix) => {
-                match_value_prefixed(stmts, i, t, current_func, is_func_body_top, last_occ)
+                let reach = filter.filter(|_| i == anchor && may_specialize(t))
+                    .map_or(stmts.len(), |filter| filter.reach(stmts, i, t.own_lines));
+                match_value_prefixed(stmts, i, t, current_func, is_func_body_top, last_occ, reach)
                     .or_else(|| match_returned_value(stmts, i, t, is_func_body_top, last_occ, canon_cache, current_func))
                     .or_else(|| {
                         // A specialized copy may have folded the prefix away.
@@ -6088,6 +6290,9 @@ fn try_match_at(
         // A value stored into a local the caller already has.
         if hit.is_none() && t.assigns && t.kind == TKind::Value && !t.hosted_only && assign_head_may_match(t, anchor_stmt, anchor_key) {
             hit = match_assigned_value(stmts, i, t, is_func_body_top, last_occ, canon_cache, current_func);
+            if hit.is_none() && i == anchor && !(is_func_body_top && i == 0 && stmts.len() == 1) {
+                hit = fallback::assigned(t, &stmts[i], current_func);
+            }
         }
         // A copy evaluated in place, after the store of a whole value above,
         // which takes in the temps Luau made for its arguments.
@@ -6103,6 +6308,15 @@ fn try_match_at(
             !written_elsewhere(stmts.get(covered).unwrap_or_default(), t.own_lines)
         });
         let hit = hit.map(|hit| host_returned_cell(stmts, i, hit, t, current_func).unwrap_or_else(|hit| hit));
+        let hit = hit.map(|mut hit| {
+            if t.evidence && hit.host.is_none() {
+                hit.by_lines = on_helper_lines(stmts.get(i..i + hit.consume).unwrap_or_default(), t.own_lines);
+            }
+            // The copies of a function literal in one function share its
+            // constant's cache: all of them are calls, or none is.
+            hit.by_lines &= !block_has_closure(&t.pat);
+            hit
+        });
         // A wrapper's copy is a plain call of the local it wraps; one a
         // de-inliner rebuilt is no copy of it.
         let hit = hit.filter(|hit| {
@@ -6112,19 +6326,20 @@ fn try_match_at(
         // Every value of the statement a copy evaluated in place stands in
         // that may be another copy: the count oracle counts them all.
         let hit = hit.map(|mut hit| {
-            if t.evidence && hit.host.is_some() && let (Some(pattern), Some(statement)) = (&t.hosted, stmts.get(anchor)) {
-                let shaped = std::cell::Cell::new(0);
-                holds_shape(statement, &|value| {
-                    if value_kind(value) == value_kind(pattern) && {
+            if t.evidence && hit.host.is_some() && let (Some(pattern), Some(statement)) = (t.hosted_value(), stmts.get(anchor)) {
+                let mut shaped = 0;
+                holds_shape(statement, &mut |value| {
+                    if value_kind(value) == value_kind(pattern) && !off_helper_lines(value, t.own_lines) && {
                         let mut bindings = Bindings::default();
                         unify_returned_value(&t.ctx(), pattern, value, &mut bindings).is_ok()
                             && resolve_equations(t, &mut bindings, current_func).is_ok()
                     } {
-                        shaped.set(shaped.get() + 1);
+                        shaped += 1;
+                        hit.by_lines &= value_on_helper_lines(value, t.own_lines);
                     }
                     false
                 });
-                hit.shaped = shaped.get().max(1);
+                hit.shaped = shaped.max(1);
             }
             hit
         });
@@ -6149,6 +6364,8 @@ fn try_match_at(
                 }
             }
             Some(best) if best.extent() > hit.extent() => {}
+            // Two values of one statement: each is rebuilt in its turn.
+            Some(best) if best.extent() == hit.extent() && best.place != 0 && hit.place != 0 && best.place != hit.place => {}
             Some(best) if best.extent() == hit.extent() => tied.push(hit.f_local),
             _ => {
                 tied.clear();
@@ -6200,7 +6417,6 @@ fn match_void(
     canon_cache: &mut CanonCache,
     current_func: Option<FnPtr>,
 ) -> Option<Hit> {
-    let kc = t.pat.len();
     // The window starts with the body; the argument temps and the copies of
     // written parameters before it are taken in afterwards
     // (`absorb_arguments`).
@@ -6208,6 +6424,39 @@ fn match_void(
     if head_refused(t, &stmts[start..]) {
         return None;
     }
+    // Neither canonicalization nor a constant argument can remove the
+    // required declaration(s). Leave CPS and assigned tuples to their
+    // own matchers. Debug builds still run the exhaustive width scan.
+    let possible = !may_specialize(t) || t.cps_loop_return || !t.returns.is_empty()
+        || t.shape.prefix.get_or_init(|| required::Prefix::of(t)).possible(&stmts[start..], true);
+    if !possible {
+        #[cfg(debug_assertions)]
+        debug_assert!(t.search.probe(|| match_void_windows(
+            stmts, i, t, is_func_tail, is_func_body_top, outer_continuation, loop_tail,
+            &mut Liveness { around: last_occ.around, ..Default::default() },
+            &mut CanonCache::default(), current_func,
+        ).is_none()), "a void copy lost a required declaration");
+        return None;
+    }
+    match_void_windows(stmts, i, t, is_func_tail, is_func_body_top, outer_continuation,
+        loop_tail, last_occ, canon_cache, current_func)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_void_windows(
+    stmts: &[Statement],
+    i: usize,
+    t: &Target,
+    is_func_tail: bool,
+    is_func_body_top: bool,
+    outer_continuation: &[&[Statement]],
+    loop_tail: bool,
+    last_occ: &mut Liveness,
+    canon_cache: &mut CanonCache,
+    current_func: Option<FnPtr>,
+) -> Option<Hit> {
+    let start = i;
+    let kc = t.pat.len();
     // F2: an effective-count ceiling (trivia don't consume the budget) so a nested
     // candidate region carrying 2+ interposed `Empty`s is still reachable. The
     // ceiling is the pattern's tail-spine length (guard-form expansion of every
@@ -6215,7 +6464,7 @@ fn match_void(
     // A constant argument can remove a branch or a proved concat snapshot
     // (Tier B), so a specializable helper's copy may be shorter than its
     // body, or longer where the branch it takes spreads its statements.
-    let spread = if t.specializable { statements_spread(&t.pat) } else { 0 };
+    let spread = if t.specializable { *t.shape.spread.get_or_init(|| statements_spread(&t.pat)) } else { 0 };
     let max_w = raw_width_for_effective(stmts, start, (t.pat_spine_len + 1).max(spread));
     let mut site: Option<Site> = None;
     let mut ambiguous = false;
@@ -6239,8 +6488,8 @@ fn match_void(
                 && !(has_return && !(is_func_tail && start + w == stmts.len()));
             if shorter {
                 let plain = canon_window(canon_cache, t, stmts, start, w);
-                if charge_unify(t, &plain)
-                    && let Some(u) = try_unify_specialized_site(t, &plain, current_func)
+                if charge_unify(t, plain)
+                    && let Some(u) = try_unify_specialized_site(t, plain, current_func)
                     && !tail_has_live(last_occ, stmts, i, start + w, &u.callee_locals)
                 {
                     record_site(&mut site, &mut ambiguous, w, &u, None);
@@ -6253,8 +6502,8 @@ fn match_void(
         // whose argument is `p >= 50`).
         if top_len > kc && top_len <= spread && !has_return {
             let plain = canon_window(canon_cache, t, stmts, start, w);
-            if charge_unify(t, &plain)
-                && let Some(u) = try_unify_specialized_site(t, &plain, current_func)
+            if charge_unify(t, plain)
+                && let Some(u) = try_unify_specialized_site(t, plain, current_func)
                 && u.inferred.is_none()
                 && !tail_has_live(last_occ, stmts, i, start + w, &u.callee_locals)
             {
@@ -6267,7 +6516,7 @@ fn match_void(
             let plain_blocked = has_return && !(is_func_tail && start + w == stmts.len());
             if !plain_blocked && plain_kinds_may_match(t, raw) {
                 let plain = canon_window(canon_cache, t, stmts, start, w);
-                if let Some(u) = try_unify_site_any(t, &plain, current_func) {
+                if let Some(u) = try_unify_site_any(t, plain, current_func) {
                     // every callee-temp must be dead after the consumed window, else
                     // a later use would reference a now-removed declaration.
                     if !tail_has_live(last_occ, stmts, i, start + w, &u.callee_locals) {
@@ -6281,7 +6530,7 @@ fn match_void(
             if t.cps_loop_return && (start + w < stmts.len() || !outer_continuation.is_empty()) {
                 let plain = canon_window(canon_cache, t, stmts, start, w);
                 let continuation = semantic_continuation(&stmts[start + w..], outer_continuation);
-                if let Some(u) = try_unify_cps_site(t, raw, &plain, &continuation, current_func) {
+                if let Some(u) = try_unify_cps_site(t, raw, plain, &continuation, current_func) {
                     let live = tail_has_live(last_occ, stmts, i, start + w, &u.callee_locals);
                     if !live {
                         record_site(&mut site, &mut ambiguous, w, &u, None);
@@ -6296,7 +6545,7 @@ fn match_void(
             && canon_top_len(&unflagged, true) == kc
             && charge_window(t, &unflagged)
         {
-            let folded = canon_recurse(canon_top(&unflagged, true), true);
+            let folded = canonical::detached(unflagged, true);
             if let Some(u) = try_unify_site_any(t, &folded, current_func) {
                 let mut dead = |set: &FxHashSet<RcLocal>| !tail_has_live(last_occ, stmts, i, start + w, set);
                 if dead(&u.callee_locals) && dead(&flags) {
@@ -6312,7 +6561,7 @@ fn match_void(
         {
             let rewritten = rewrite_return_to_void(raw, &ret);
             if canon_top_len(&rewritten, true) == kc && charge_window(t, &rewritten) {
-                let folded = canon_recurse(canon_top(&rewritten, true), true);
+                let folded = canonical::detached(rewritten, true);
                 if let Some(u) = try_unify_site_any(t, &folded, current_func) {
                     if !tail_has_live(last_occ, stmts, i, start + w, &u.callee_locals) {
                         record_site(&mut site, &mut ambiguous, w, &u, None);
@@ -6328,7 +6577,7 @@ fn match_void(
         {
             let rewritten = rewrite_return_to_void(raw, &ret);
             if canon_top_len(&rewritten, true) == kc && charge_window(t, &rewritten) {
-                let folded = canon_recurse(canon_top(&rewritten, true), true);
+                let folded = canonical::detached(rewritten, true);
                 if let Some(u) = try_unify_site_any(t, &folded, current_func) {
                     if !tail_has_live(last_occ, stmts, i, start + w, &u.callee_locals) {
                         record_site(&mut site, &mut ambiguous, w, &u, Some(&ret));
@@ -6345,7 +6594,7 @@ fn match_void(
             && canon_top_len(&returning, true) == kc
             && charge_window(t, &returning)
         {
-            let folded = canon_recurse(canon_top(&returning, true), true);
+            let folded = canonical::detached(returning, true);
             if let Some(u) = try_unify_site_any(t, &folded, current_func)
                 && !tail_has_live(last_occ, stmts, i, start + w, &u.callee_locals)
             {
@@ -6425,7 +6674,7 @@ fn match_assigned_results(
         if taken.is_empty() || !charge_window(t, &window) {
             continue;
         }
-        let window = canon_recurse(canon_top(&window, true), true);
+        let window = canonical::detached(window, true);
         let Some(u) = try_unify_site_any(t, &window, current_func) else { continue };
         let assigned = u.returned.iter().take_while(|result| taken.iter().any(|(_, local)| local == *result)).count();
         let honest = assigned == taken.len()
@@ -6623,8 +6872,8 @@ fn match_value(
         if top_len != kc {
             if shorter && top_len < kc && top_len >= t.specialized_floor && !block_has_return(region) {
                 let cwin = canon_window(canon_cache, t, stmts, body_start, w);
-                if charge_unify(t, &cwin)
-                    && let Some(u) = try_unify_specialized_site(t, &cwin, current_func)
+                if charge_unify(t, cwin)
+                    && let Some(u) = try_unify_specialized_site(t, cwin, current_func)
                     && u.result.as_ref() == Some(&r)
                     && !u.callee_locals.contains(&r)
                     && !block_reads_local(region, &r)
@@ -6643,22 +6892,15 @@ fn match_value(
         let cwin = if plain_kinds_may_match(t, region) {
             canon_window(canon_cache, t, stmts, body_start, w)
         } else {
-            Window::default()
+            &[]
         };
         // Plain form first; then the result-alias form (`alias_result_leaves`):
         // a leaf that writes RESULT early and keeps using it (`RESULT = E;
         // S(RESULT)…`) is rewritten to `local T = E; S(T)…; RESULT = T` — the
         // shape the callee's `local L = E; S(L)…; return L` unifies against.
-        let attempts: [(Window, Option<Vec<Statement>>); 2] = [
-            (cwin, None),
-            match alias_result_leaves(region, &r, t.captures.uncaptured(&r)) {
-                Some(rw) if !block_has_return(&rw) && canon_top_len(&rw, true) == kc && charge_window(t, &rw) => (
-                    Window::owned(canon_recurse(canon_top(&rw, true), true)),
-                    Some(rw),
-                ),
-                _ => (Window::default(), None),
-            },
-        ];
+        let alias = alias_result_leaves(region, &r, t.captures.uncaptured(&r))
+            .filter(|rw| !block_has_return(rw) && canon_top_len(rw, true) == kc && charge_window(t, rw));
+        let alternate = alias.as_deref().map(canon);
         // A helper returning from its loop: the copy stores and breaks.
         let seed = Bindings { elide_nil: true, ..Bindings::default() };
         if let Some(u) = unify_loop_exits(t, region, &r, seed, current_func)
@@ -6668,11 +6910,8 @@ fn match_value(
         {
             record_site(&mut site, &mut ambiguous, w, &u, None);
         }
-        for (idx, (cw, rewritten)) in attempts.iter().enumerate() {
-            if (idx == 0 && cw.is_empty()) || (idx == 1 && rewritten.is_none()) {
-                continue;
-            }
-            let region_eff: &[Statement] = rewritten.as_deref().unwrap_or(region);
+        let plain = (!cwin.is_empty()).then_some((cwin, region));
+        for (cw, region_eff) in plain.into_iter().chain(alternate.as_deref().zip(alias.as_deref())) {
             if let Some(u) = try_unify_declared_result(t, cw, current_func) {
                 // RESULT must be exactly the declared local and only written (never
                 // read) inside the region, so the region is its full computation.
@@ -6747,7 +6986,7 @@ fn match_short_circuit(
     if canon_top_len(&region, true) != t.pat.len() || block_has_return(&region) || !charge_window(t, &region) {
         return None;
     }
-    let u = try_unify_site_any(t, &canon_recurse(canon_top(&region, true), true), current_func)?;
+    let u = try_unify_site_any(t, &canon(&region), current_func)?;
     let complete = u.result.as_ref() == Some(r)
         && !u.callee_locals.contains(r)
         && !block_reads_local(&stmts[at..=at], r)
@@ -6812,15 +7051,21 @@ fn match_returned_value(
         }
         // Keep the original per-attempt charge above. Return-mode caching
         // must neither consume nor grant the ordinary window cache's fuel.
-        let canonical = if before.is_empty() {
-            canon_cache.returned(stmts, i)
-        } else {
-            Window::owned(canon_recurse(canon_top(window, true), true))
+        let mut real = window.iter().filter(|statement| !is_match_trivia(statement));
+        let built;
+        let canonical: &[Statement] = match (real.next(), real.next()) {
+            // Its own canon: a large returned table is not copied to compare it.
+            (Some(ret @ Statement::Return(_)), None) => std::slice::from_ref(ret),
+            _ if before.is_empty() => canon_cache.windows.returned(&stmts[i..]),
+            _ => {
+                built = canon(window);
+                &built
+            }
         };
-        if !charge_unify(t, &canonical) {
+        if !charge_unify(t, canonical) {
             return None;
         }
-        let u = match try_unify_seeded(t, &canonical, current_func, Bindings { returning: true, ..Bindings::default() }) {
+        let u = match try_unify_seeded(t, canonical, current_func, Bindings { returning: true, ..Bindings::default() }) {
             Some(u) => u,
             // A copy whose constant arguments Luau folded, its value
             // returned by the caller (`return compareNumbers(a, b, true)`
@@ -6828,7 +7073,7 @@ fn match_returned_value(
             // with its returns as stores into one result.
             None if before.is_empty() && may_specialize(t) => {
                 let result = RcLocal::default();
-                let stores = returns_as_stores(&canonical, &result)?;
+                let stores = returns_as_stores(canonical, &result)?;
                 let mut u = try_unify_specialized_site(t, &stores, current_func)?;
                 if u.result.as_ref() != Some(&result) {
                     return None;
@@ -7025,8 +7270,8 @@ fn match_assigned_value(
             {
                 let cwin = canon_window(canon_cache, t, stmts, i, w);
                 let seed = Bindings { result: Some(result.clone()), assigned: true, ..Bindings::default() };
-                if charge_unify(t, &cwin)
-                    && let Some(u) = try_seeded_specialization(t, &cwin, current_func, &seed)
+                if charge_unify(t, cwin)
+                    && let Some(u) = try_seeded_specialization(t, cwin, current_func, &seed)
                     && u.result.as_ref() == Some(&result)
                     && !u.callee_locals.contains(&result)
                     && !tail_has_live(last_occ, stmts, i, i + w, &u.callee_locals)
@@ -7054,7 +7299,7 @@ fn match_assigned_value(
         }
         let cwin = canon_window(canon_cache, t, stmts, i, w);
         for elided in std::iter::once(None).chain(t.identity_params.iter().map(Some)) {
-            if cwin.is_empty() || !charge_unify(t, &cwin) {
+            if cwin.is_empty() || !charge_unify(t, cwin) {
                 break;
             }
             let mut seed = Bindings { result: Some(result.clone()), assigned: true, ..Bindings::default() };
@@ -7062,7 +7307,7 @@ fn match_assigned_value(
                 seed.params.insert(param.clone(), RValue::Local(result.clone()));
                 seed.elide = Some(param.clone());
             }
-            if let Some(u) = try_unify_seeded(t, &cwin, current_func, seed)
+            if let Some(u) = try_unify_seeded(t, cwin, current_func, seed)
                 && !u.callee_locals.contains(&result)
                 && !tail_has_live(last_occ, stmts, i, i + w, &u.callee_locals)
             {
@@ -7079,8 +7324,8 @@ fn match_assigned_value(
             && !closures_capture_any(region, std::slice::from_ref(&result))
             && !t.captures.closure_written(&result)
             && !cwin.is_empty()
-            && charge_unify(t, &cwin)
-            && let Some(mut u) = try_unify_seeded(t, &cwin, current_func, Bindings { result: Some(result.clone()), ..Bindings::default() })
+            && charge_unify(t, cwin)
+            && let Some(mut u) = try_unify_seeded(t, cwin, current_func, Bindings { result: Some(result.clone()), ..Bindings::default() })
             && u.result.as_ref() == Some(&result)
         {
             u.callee_locals.remove(&result);
@@ -7124,7 +7369,7 @@ fn returned_kinds(stmts: &[Statement]) -> u32 {
     }
     stmts.iter().fold(0, |kinds, statement| kinds | match statement {
         Statement::Return(ret) => ret.values.iter().fold(0, |kinds, returned| kinds | value(returned)),
-        other => nested_blocks(other).iter().fold(0, |kinds, block| kinds | returned_kinds(&block.lock().0)),
+        other => nested_blocks(other).fold(0, |kinds, block| kinds | returned_kinds(&block.lock().0)),
     })
 }
 
@@ -7259,9 +7504,12 @@ fn absorb_arguments(
         {
             break;
         }
+        // The helper capturing it reads it too (`local n = ...; local function
+        // f(x) return x + n end; f(n)` keeps `n`).
         let read_elsewhere = hit.args.iter().enumerate().any(|(other, arg)| other != at && reads(arg, local))
             || taken.iter().any(|(_, _, later)| reads(later, local))
-            || host_reads(local);
+            || host_reads(local)
+            || count_local_reads(&t.pat, local) > 0;
         // Never the whole body of a function in one call.
         if at >= below || read_elsewhere || (is_func_body_top && k == 0 && end == stmts.len()) {
             break;
@@ -7313,6 +7561,7 @@ fn absorb_arguments(
     let result_taken = result.as_ref().is_some_and(|result| taken.iter().any(|(_, local, _)| local == result));
     let taken_at: Vec<usize> = taken.iter().map(|(at, ..)| *at).collect();
     let found_args = hit.args.clone();
+    let moved = !taken_at.is_empty() || spread.is_some();
     for (at, _, init) in taken {
         hit.args[at] = crate::untruncated(init);
     }
@@ -7322,8 +7571,10 @@ fn absorb_arguments(
         // `...` gives the parameters after it what they had: no `nil` fills them.
         hit.read_arity = hit.args.len();
     }
+    // A call taken in last gives all its values (`h("", bump(), nil)`).
+    fill_left_out(&mut hit.args, hit.read_arity);
     // The host holds the call already: its arguments too.
-    if !taken_at.is_empty()
+    if moved
         && !into_host
         && let Some(host) = &mut hit.host
     {
@@ -7482,7 +7733,7 @@ fn match_value_loop(
     if canon_top_len(&window, true) != t.pat.len() || !charge_window(t, &window) {
         return None;
     }
-    let u = try_unify_site_any(t, &canon_recurse(canon_top(&window, true), true), current_func)?;
+    let u = try_unify_site_any(t, &canon(&window), current_func)?;
     let mut dead = |set: &FxHashSet<RcLocal>| !tail_has_live(last_occ, stmts, i, end, set);
     let complete = u.result.as_ref() == Some(&result)
         && !u.callee_locals.contains(&result)
@@ -7550,7 +7801,7 @@ fn match_own_local_loop(
         return None;
     }
     let seed = Bindings { result: Some(r.clone()), elide: Some(own.clone()), loop_exits: true, ..Bindings::default() };
-    let mut u = try_unify_seeded(t, &canon_recurse(canon_top(&window, true), true), current_func, seed)?;
+    let mut u = try_unify_seeded(t, &canonical::detached(window, true), current_func, seed)?;
     if u.result.as_ref() != Some(r) || !u.callee_locals.remove(r) || closures_capture_any(&stmts[i..end], std::slice::from_ref(r))
         || tail_has_live(last_occ, stmts, i, end, &u.callee_locals)
         || flag.is_some_and(|flag| tail_has_live(last_occ, stmts, i, end, &FxHashSet::from_iter([flag])))
@@ -7806,7 +8057,7 @@ fn match_own_local_value(
         if !charge_window(t, &union) {
             break;
         }
-        let cwin = canon_recurse(canon_top(&union, true), true);
+        let cwin = canonical::detached(union, true);
         let seed = Bindings { result: Some(r.clone()), elide: Some(own.clone()), ..Bindings::default() };
         let Some(mut u) = try_unify_seeded(t, &cwin, current_func, seed) else { continue };
         // `R` is the helper's `L`, the call's result now, alive after it.
@@ -7864,7 +8115,9 @@ fn match_embedded_value(
     site: &SitePrefix,
 ) -> Option<Hit> {
     let prefix = &stmts[i..d];
-    if t.falls_off || prefix.is_empty() || block_has_return(prefix) || (is_func_body_top && i == 0 && d + 1 == stmts.len()) {
+    if t.falls_off || prefix.is_empty() || block_has_return(prefix) || (is_func_body_top && i == 0 && d + 1 == stmts.len())
+        || crate::set_list::kept_apart(&stmts[d])
+    {
         return None;
     }
     // Only a value of the kind the pattern returns can match it. A helper
@@ -7885,7 +8138,6 @@ fn match_embedded_value(
     if canon_top_len_of(prefix.iter().chain(std::iter::once(&nil_store)), true) != t.pat.len() {
         return None;
     }
-    let mut host = stmts[d].clone();
     let mut found = None;
     let mut replaced = 0;
     // The call runs the helper's statements after every value `S` evaluated
@@ -7922,7 +8174,10 @@ fn match_embedded_value(
         // lookup can run an `__index` the prefix may change.
         Earlier::Value(value) => !t.captures.constant_import(value) && conflicts_with_lookup(),
     };
-    visit_leading_values(&mut host, &register, &mut |value, evaluated_before, spread| {
+    let mut offered = 0usize;
+    let mut call = None;
+    find_leading_value(&stmts[d], &register, &mut |value, evaluated_before, spread| {
+        offered += 1;
         if value_kind(value) != root || evaluated_before.iter().any(&changed_by_prefix) {
             return false;
         }
@@ -7960,17 +8215,34 @@ fn match_embedded_value(
             Earlier::Value(value @ RValue::Local(_)) => t.captures.stable_at(value, function),
             Earlier::Value(value) => t.captures.constant_import(value),
         });
-        *value = hosted_call(t, u.args.clone(), wrap);
+        call = Some(hosted_call(t, u.args.clone(), wrap));
         found = Some(u);
         true
     });
     let u = found?;
+    let mut host = stmts[d].clone();
+    let placeholder = RcLocal::default();
+    visit_leading_values(&mut host, &register, &mut |value, _, _| {
+        offered -= 1;
+        if offered == 0 { *value = RValue::Local(placeholder.clone()); }
+        offered == 0
+    });
     // The helper's locals are gone with the prefix: `S` may neither read nor
-    // write them anywhere, its nested blocks included.
+    // write them anywhere, its nested blocks included. The call itself reads
+    // those of written parameters ([`absorb_arguments`]).
     let mut host_locals = FxHashSet::default();
-    collect_reads(std::slice::from_ref(&host), &mut host_locals);
-    collect_written(std::slice::from_ref(&host), &mut host_locals);
+    local_queries::visit::<true, true>(std::slice::from_ref(&host), &mut |_, local| {
+        host_locals.insert(local.clone());
+    });
+    fill_placeholder(&mut host, &placeholder, call.take().expect("the value taken"));
     if !host_locals.is_disjoint(&u.callee_locals) || tail_has_live(last_occ, stmts, i, d + 1, &u.callee_locals) {
+        return None;
+    }
+    // So are the locals the prefix declares, the value `S` took among them
+    // (`local v = -3; note(v); f(v)` is no `note(h(-3))`).
+    let mut declared = FxHashSet::default();
+    collect_declared_locals(prefix, &mut declared);
+    if !host_locals.is_disjoint(&declared) || tail_has_live(last_occ, stmts, i, d + 1, &declared) {
         return None;
     }
     Some(Hit { host: Some(host), partial: Some(replaced), host_inert: inert, mode: "site_embedded", ..Hit::call(t, d + 1 - i, u, Vec::new()) })
@@ -7981,29 +8253,28 @@ fn match_embedded_value(
 /// match it), and no smaller than the expression helpers' floor
 /// (`expr_deinline::NODE_COUNT_FLOOR`), a function literal counted with
 /// its body ([`value_nodes`]).
-fn hosted_pattern(t: &Target) -> Option<RValue> {
+fn can_host_value(t: &Target) -> bool {
     if t.kind != TKind::Value || t.loop_exit_at.is_some() || !t.returns.is_empty() {
-        return None;
+        return false;
     }
     // A parameter written here is written by a function literal of `V`
     // (`return function() name = name or "x" end`), whose copy captures a
     // local of its own ([`private_to_copy`]).
-    let [Statement::Return(ret)] = t.pat.as_slice() else { return None };
-    let [value] = ret.values.as_slice() else { return None };
+    let Some(value) = t.returned_expression() else { return false };
     if matches!(value, RValue::Local(local) if t.params.contains(local))
         || matches!(value, RValue::VarArg(_) | RValue::Select(Select::VarArg(_)))
     {
-        return None;
+        return false;
     }
     // Below the floor, line evidence admits it, and only the saving gate
     // of the matcher applies.
-    (t.evidence || value_nodes(value) >= crate::expr_deinline::NODE_COUNT_FLOOR).then(|| value.clone())
+    t.evidence || value_nodes(value) >= crate::expr_deinline::NODE_COUNT_FLOOR
 }
 
 /// How many statements `stmts` hold, those of their nested blocks too: the
 /// most a copy taking every branch it reaches whole can spread to.
 fn statements_spread(stmts: &[Statement]) -> usize {
-    stmts.iter().map(|statement| 1 + nested_blocks(statement).iter().map(|block| statements_spread(&block.lock().0)).sum::<usize>()).sum()
+    stmts.iter().map(|statement| 1 + nested_blocks(statement).map(|block| statements_spread(&block.lock().0)).sum::<usize>()).sum()
 }
 
 /// The value a value helper that may specialize returns last, after
@@ -8108,23 +8379,36 @@ fn match_hosted_value(
 ) -> Option<Hit> {
     // A helper whose constant arguments leave only the value it returns
     // last matches as that value specialized ([`specialized_host`]).
-    let specialized = t.hosted.is_none();
-    let pattern = match &t.hosted {
+    let specialized = !t.hosted;
+    let pattern = match t.hosted_value() {
         Some(pattern) => pattern,
         None => specialized_host(t)?,
     };
     let statement = stmts.get(anchor)?;
-    if canon_cache.kinds(statement) & kind_bit(pattern) == 0 {
+    if canon_cache.kinds(statement) & kind_bit(pattern) == 0 || crate::set_list::kept_apart(statement) {
         return None;
     }
     let kind = value_kind(pattern);
     // No copy to build where no value of the statement has the pattern's
     // shape (the walk does not enter function bodies, as the visits below
     // do not).
-    let shaped = |value: &RValue| {
-        value_kind(value) == kind && (specialized || unify_returned_value(&t.ctx(), pattern, value, &mut Bindings::default()).is_ok())
+    // The first shape test already matched the right hand side of a
+    // single-result return against this exact expression. Its bindings
+    // are valid until this immutable statement scan ends. The leading
+    // and general slot walks may see values in a different order.
+    let mut first = None;
+    let bind = |value: &RValue| {
+        let mut bindings = Bindings::default();
+        if !specialized && unify_returned_value(&t.ctx(), pattern, value, &mut bindings).is_err() {
+            return fallback::hosted(t, current_func, pattern, value);
+        }
+        Some(bindings)
     };
-    if !holds_shape(statement, &shaped) {
+    if !holds_shape(statement, &mut |value| {
+        if value_kind(value) != kind { return false; }
+        first = bind(value).map(|bindings| (value, bindings));
+        first.is_some()
+    }) {
         return None;
     }
     let function = current_func.map(|function| function as usize);
@@ -8143,17 +8427,43 @@ fn match_hosted_value(
         _ => None,
     };
     let placeholder = RcLocal::default();
-    let try_value = |value: &RValue, spread: Spread, whole: Option<*const RValue>| -> Option<(Unified, bool, usize)> {
+    let mut try_value = |value: &RValue, spread: Spread, whole: Option<*const RValue>| -> Option<(Unified, bool, usize)> {
         if value_kind(value) != kind || (!t.assigns && whole == Some(value as *const RValue)) {
             return None;
         }
-        if !charge_unify(t, &[]) || !shaped(value) {
+        // Code on other lines than the helper's is no copy of it.
+        if off_helper_lines(value, t.own_lines) || !charge_unify(t, &[]) {
             return None;
         }
+        let bindings = if first.as_ref().is_some_and(|(seen, _)| std::ptr::eq(*seen, value)) {
+            first.take()?.1
+        } else {
+            bind(value)?
+        };
         let wrap = hosted_spread(t, pattern, value, spread)?;
         let result = RcLocal::default();
-        let window = [Statement::Assign(Assign::new(vec![LValue::Local(result.clone())], vec![value.clone()]))];
-        let u = if specialized { try_unify_specialized_site(t, &window, current_func)? } else { try_unify_site(t, &window, current_func)? };
+        // Keep the search charge and result id deterministic even on a
+        // refusal. Only materialize the synthetic statement when needed.
+        if specialized && !t.shape.prefix.get_or_init(|| required::Prefix::of(t)).allows_expression() {
+            #[cfg(debug_assertions)]
+            debug_assert!(t.search.probe(|| {
+                let store = Assign::new(vec![result.clone().into()], vec![value.clone()]);
+                specialize_site(t, &[store.into()], current_func).is_none()
+            }));
+            return None;
+        }
+        let u = if specialized || t.inferred.is_some() {
+            // Specialization compares statement prefixes and measures
+            // the resulting window. Keep that representation for it.
+            let window = [Statement::Assign(Assign::new(vec![LValue::Local(result.clone())], vec![value.clone()]))];
+            if specialized {
+                try_unify_specialized_site(t, &window, current_func)?
+            } else {
+                try_unify_site(t, &window, current_func)?
+            }
+        } else {
+            finish_hosted(t, value, &result, bindings, current_func)?
+        };
         let argument_nodes: usize = u.args.iter().map(value_nodes).sum();
         let nodes = value_nodes(value);
         // Where line evidence admits the helper, the call (itself, its
@@ -8172,28 +8482,52 @@ fn match_hosted_value(
     // First the copy Lua evaluates first, which may take in the temps
     // before the statement.
     let mut found: Option<(Unified, bool, usize)> = None;
-    let mut host = statement.clone();
-    let whole = whole_store(&host);
+    let (mut place, mut by_lines) = (0, false);
+    let on_lines = |value: &RValue| value_on_helper_lines(value, t.own_lines);
+    let whole = whole_store(statement);
     let (mut leading, mut absorbs) = (false, false);
-    visit_leading_values(&mut host, &register, &mut |value, evaluated_before, spread| {
+    // The values offered up to the one taken: the statement is copied, all
+    // of a large table, only around a match.
+    let mut offered = 0usize;
+    find_leading_value(statement, &register, &mut |value, evaluated_before, spread| {
+        offered += 1;
         let Some(matched) = try_value(value, spread, whole) else { return false };
+        place = value as *const RValue as usize;
+        by_lines = on_lines(value);
         leading = true;
         absorbs = evaluated_before.iter().all(unchanged);
         found = Some(matched);
-        *value = RValue::Local(placeholder.clone());
         true
     });
     if found.is_none() {
-        host = statement.clone();
-        let whole = whole_store(&host);
-        visit_value_slots(&mut host, &mut |value, spread| {
-            let Some((u, wrap, nodes)) = try_value(value, spread, whole) else { return false };
-            *value = hosted_call(t, u.args.clone(), wrap);
-            found = Some((u, wrap, nodes));
-            true
+        offered = 0;
+        find_value_slot(statement, &mut |value, spread| {
+            offered += 1;
+            found = try_value(value, spread, whole);
+            place = value as *const RValue as usize;
+            by_lines = on_lines(value);
+            found.is_some()
         });
     }
     let (u, wrap, nodes) = found?;
+    let mut host = statement.clone();
+    let mut take = || {
+        offered -= 1;
+        offered == 0
+    };
+    if leading {
+        visit_leading_values(&mut host, &register, &mut |value, _, _| {
+            let taken = take();
+            if taken { *value = RValue::Local(placeholder.clone()); }
+            taken
+        });
+    } else {
+        visit_value_slots(&mut host, &mut |value, _| {
+            let taken = take();
+            if taken { *value = hosted_call(t, u.args.clone(), wrap); }
+            taken
+        });
+    }
     // Where a temp moved in could change what the statement read before
     // the copy, the call takes the arguments as they stand.
     if leading && !absorbs {
@@ -8201,7 +8535,7 @@ fn match_hosted_value(
     }
     let placeholder = (leading && absorbs).then_some((placeholder, wrap));
     let mode = if leading { "site_hosted_leading" } else { "site_hosted" };
-    Some(Hit { host: Some(host), placeholder, mode, partial: Some(nodes), ..Hit::call(t, anchor + 1 - i, u, Vec::new()) })
+    Some(Hit { host: Some(host), placeholder, mode, place, by_lines, partial: Some(nodes), ..Hit::call(t, anchor + 1 - i, u, Vec::new()) })
 }
 
 /// The uniform-cell return: a helper every leaf of which returns the outer
@@ -8265,8 +8599,8 @@ fn host_returned_cell(stmts: &[Statement], i: usize, mut hit: Hit, t: &Target, c
 
 /// Whether some value `statement` evaluates (its own, function bodies
 /// aside) passes `shaped`: a cheap gate before any copy is built.
-fn holds_shape(statement: &Statement, shaped: &dyn Fn(&RValue) -> bool) -> bool {
-    fn walk(value: &RValue, shaped: &dyn Fn(&RValue) -> bool) -> bool {
+fn holds_shape<'a>(statement: &'a Statement, shaped: &mut dyn FnMut(&'a RValue) -> bool) -> bool {
+    fn walk<'a>(value: &'a RValue, shaped: &mut dyn FnMut(&'a RValue) -> bool) -> bool {
         shaped(value) || !value.visit_rvalues(&mut |child| !walk(child, shaped))
     }
     match statement {
@@ -8301,6 +8635,17 @@ fn hosted_spread(t: &Target, pattern: &RValue, site: &RValue, spread: Spread) ->
         }
         (false, _) => (spread == Spread::One || t.single_valued).then_some(false),
     }
+}
+
+/// The variables a closure writes that `stmts` hold in a local (`local saved = key`).
+fn snapshots<'a>(stmts: &'a [Statement], captures: &'a crate::deinline_safety::CaptureSafety) -> impl Iterator<Item = &'a RcLocal> {
+    stmts.iter().filter_map(move |statement| match statement {
+        Statement::Assign(assign) if assign.prefix => match (&assign.left[..], &assign.right[..]) {
+            ([LValue::Local(_)], [RValue::Local(read)]) if captures.closure_written(read) => Some(read),
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 /// The rebuilt call of a hosted copy, `(f(args))` where it must keep one
@@ -8371,202 +8716,224 @@ fn fill_placeholder(statement: &mut Statement, placeholder: &RcLocal, value: RVa
     debug_assert!(value.is_none(), "the placeholder was filled");
 }
 
-/// Every value Lua evaluates in `statement`, outermost first, offered to
-/// `visit` with how many results its place takes, until `visit` takes one.
-/// Function bodies are not entered: they run where they are called, and
-/// are scanned as functions of their own.
-fn visit_value_slots(statement: &mut Statement, visit: &mut impl FnMut(&mut RValue, Spread) -> bool) -> bool {
-    fn value(slot: &mut RValue, spread: Spread, visit: &mut impl FnMut(&mut RValue, Spread) -> bool) -> bool {
-        if visit(slot, spread) {
-            return true;
+/// The walks below over a statement, to change a value ([`visit_value_slots`],
+/// [`visit_leading_values`]) or only find one, in the same order.
+macro_rules! value_walks {
+    ($slots:ident, $leading:ident, $children:ident, $iter:ident, $as:ident $(, $mut:tt)?) => {
+    /// Every value Lua evaluates in `statement`, outermost first, offered to
+    /// `visit` with how many results its place takes, until `visit` takes one.
+    /// Function bodies are not entered: they run where they are called, and
+    /// are scanned as functions of their own.
+    fn $slots(statement: &$($mut)? Statement, visit: &mut impl FnMut(&$($mut)? RValue, Spread) -> bool) -> bool {
+        fn value(slot: &$($mut)? RValue, spread: Spread, visit: &mut impl FnMut(&$($mut)? RValue, Spread) -> bool) -> bool {
+            if visit(slot, spread) {
+                return true;
+            }
+            match slot {
+                RValue::Call(call) | RValue::Select(Select::Call(call)) => {
+                    value(&$($mut)? call.value, Spread::One, visit) || list(&$($mut)? call.arguments, Spread::Values, visit)
+                }
+                RValue::MethodCall(call) | RValue::Select(Select::MethodCall(call)) => {
+                    value(&$($mut)? call.value, Spread::One, visit) || list(&$($mut)? call.arguments, Spread::Values, visit)
+                }
+                RValue::Table(table) => {
+                    let last = table.0.len();
+                    table.0.$iter().enumerate().any(|(at, (key, item))| {
+                        let spread = if key.is_none() && at + 1 == last { Spread::Values } else { Spread::One };
+                        key.$as().is_some_and(|key| value(key, Spread::One, visit)) || value(item, spread, visit)
+                    })
+                }
+                RValue::Closure(_) => false,
+                other => {
+                    let mut taken = false;
+                    other.$children(&mut |child| {
+                        taken = value(child, Spread::One, visit);
+                        !taken
+                    });
+                    taken
+                }
+            }
         }
-        match slot {
-            RValue::Call(call) | RValue::Select(Select::Call(call)) => {
-                value(&mut call.value, Spread::One, visit) || list(&mut call.arguments, Spread::Values, visit)
+        fn list(values: &$($mut)? [RValue], last: Spread, visit: &mut impl FnMut(&$($mut)? RValue, Spread) -> bool) -> bool {
+            let count = values.len();
+            values.$iter().enumerate().any(|(at, slot)| value(slot, if at + 1 == count { last } else { Spread::One }, visit))
+        }
+        match statement {
+            Statement::Assign(assign) if !assign.parallel => {
+                let last = if assign.left.len() > assign.right.len() { Spread::Store } else { Spread::One };
+                assign.left.$iter().any(|left| match left {
+                    LValue::Index(index) => value(&$($mut)? index.left, Spread::One, visit) || value(&$($mut)? index.right, Spread::One, visit),
+                    _ => false,
+                }) || list(&$($mut)? assign.right, last, visit)
             }
-            RValue::MethodCall(call) | RValue::Select(Select::MethodCall(call)) => {
-                value(&mut call.value, Spread::One, visit) || list(&mut call.arguments, Spread::Values, visit)
+            Statement::Call(call) => value(&$($mut)? call.value, Spread::One, visit) || list(&$($mut)? call.arguments, Spread::Values, visit),
+            Statement::MethodCall(call) => {
+                value(&$($mut)? call.value, Spread::One, visit) || list(&$($mut)? call.arguments, Spread::Values, visit)
             }
-            RValue::Table(table) => {
-                let last = table.0.len();
-                table.0.iter_mut().enumerate().any(|(at, (key, item))| {
-                    let spread = if key.is_none() && at + 1 == last { Spread::Values } else { Spread::One };
-                    key.as_mut().is_some_and(|key| value(key, Spread::One, visit)) || value(item, spread, visit)
-                })
+            Statement::Return(ret) => list(&$($mut)? ret.values, Spread::Values, visit),
+            Statement::If(branch) => value(&$($mut)? branch.condition, Spread::One, visit),
+            Statement::While(node) => value(&$($mut)? node.condition, Spread::One, visit),
+            Statement::NumericFor(node) => {
+                value(&$($mut)? node.initial, Spread::One, visit)
+                    || value(&$($mut)? node.limit, Spread::One, visit)
+                    || value(&$($mut)? node.step, Spread::One, visit)
             }
-            RValue::Closure(_) => false,
-            other => {
-                let mut taken = false;
-                other.visit_rvalues_mut(&mut |child| {
-                    taken = value(child, Spread::One, visit);
-                    !taken
-                });
-                taken
+            Statement::GenericFor(node) => list(&$($mut)? node.right, Spread::Store, visit),
+            // The list items of a constructor, the last as many as it gives.
+            Statement::SetList(node) => {
+                let last = if node.tail.is_none() { Spread::Values } else { Spread::One };
+                list(&$($mut)? node.values, last, visit)
+                    || node.tail.$as().is_some_and(|tail| value(tail, Spread::Values, visit))
             }
+            _ => false,
         }
     }
-    fn list(values: &mut [RValue], last: Spread, visit: &mut impl FnMut(&mut RValue, Spread) -> bool) -> bool {
-        let count = values.len();
-        values.iter_mut().enumerate().any(|(at, slot)| value(slot, if at + 1 == count { last } else { Spread::One }, visit))
-    }
-    match statement {
-        Statement::Assign(assign) if !assign.parallel => {
-            let last = if assign.left.len() > assign.right.len() { Spread::Store } else { Spread::One };
-            assign.left.iter_mut().any(|left| match left {
-                LValue::Index(index) => value(&mut index.left, Spread::One, visit) || value(&mut index.right, Spread::One, visit),
-                _ => false,
-            }) || list(&mut assign.right, last, visit)
-        }
-        Statement::Call(call) => value(&mut call.value, Spread::One, visit) || list(&mut call.arguments, Spread::Values, visit),
-        Statement::MethodCall(call) => {
-            value(&mut call.value, Spread::One, visit) || list(&mut call.arguments, Spread::Values, visit)
-        }
-        Statement::Return(ret) => list(&mut ret.values, Spread::Values, visit),
-        Statement::If(branch) => value(&mut branch.condition, Spread::One, visit),
-        Statement::While(node) => value(&mut node.condition, Spread::One, visit),
-        Statement::NumericFor(node) => {
-            value(&mut node.initial, Spread::One, visit)
-                || value(&mut node.limit, Spread::One, visit)
-                || value(&mut node.step, Spread::One, visit)
-        }
-        Statement::GenericFor(node) => list(&mut node.right, Spread::Store, visit),
-        _ => false,
-    }
-}
 
-/// Offers `visit` each value of `statement` that Lua evaluates on every path
-/// before anything observable happens in it, outermost first and in
-/// evaluation order, until `visit` takes one (and returns `true`). Local
-/// reads, literals and import paths are not observable; a store's address
-/// comes before the values it stores, except a `register` local, which the
-/// store reads when it runs. `visit` also gets the reads already evaluated at
-/// that point (`Earlier`).
-fn visit_leading_values(
-    statement: &mut Statement,
-    register: &dyn Fn(&RcLocal) -> bool,
-    visit: &mut impl FnMut(&mut RValue, &[Earlier], Spread) -> bool,
-) -> bool {
-    #[derive(PartialEq)]
-    enum Flow {
-        Taken,
-        Clear,
-        Blocked,
-    }
-    fn walk(
-        value: &mut RValue,
-        spread: Spread,
-        visit: &mut impl FnMut(&mut RValue, &[Earlier], Spread) -> bool,
-        before: &mut Vec<Earlier>,
-    ) -> Flow {
-        if visit(value, before, spread) {
-            return Flow::Taken;
+    /// Offers `visit` each value of `statement` that Lua evaluates on every path
+    /// before anything observable happens in it, outermost first and in
+    /// evaluation order, until `visit` takes one (and returns `true`). Local
+    /// reads, literals and import paths are not observable; a store's address
+    /// comes before the values it stores, except a `register` local, which the
+    /// store reads when it runs. `visit` also gets the reads already evaluated at
+    /// that point (`Earlier`).
+    fn $leading(
+        statement: &$($mut)? Statement,
+        register: &dyn Fn(&RcLocal) -> bool,
+        visit: &mut impl FnMut(&$($mut)? RValue, &[Earlier], Spread) -> bool,
+    ) -> bool {
+        #[derive(PartialEq)]
+        enum Flow {
+            Taken,
+            Clear,
+            Blocked,
         }
-        match value {
-            RValue::Literal(_) | RValue::Local(_) | RValue::Global(_) => {
-                before.push(Earlier::Value(value.clone()));
-                Flow::Clear
+        fn walk(
+            value: &$($mut)? RValue,
+            spread: Spread,
+            visit: &mut impl FnMut(&$($mut)? RValue, &[Earlier], Spread) -> bool,
+            before: &mut Vec<Earlier>,
+        ) -> Flow {
+            if visit(value, before, spread) {
+                return Flow::Taken;
             }
-            RValue::Index(index) if is_import_path(&index.left) && matches!(*index.right, RValue::Literal(_)) => {
-                before.push(Earlier::Value(value.clone()));
-                Flow::Clear
-            }
-            RValue::Binary(binary) if matches!(binary.operation, BinaryOperation::And | BinaryOperation::Or) => {
-                match walk(&mut binary.left, Spread::One, visit, before) {
-                    Flow::Taken => Flow::Taken,
-                    _ => Flow::Blocked,
+            match value {
+                RValue::Literal(_) | RValue::Local(_) | RValue::Global(_) => {
+                    before.push(Earlier::Value(value.clone()));
+                    Flow::Clear
                 }
-            }
-            RValue::IfExpression(select) => match walk(&mut select.condition, Spread::One, visit, before) {
-                Flow::Taken => Flow::Taken,
-                _ => Flow::Blocked,
-            },
-            RValue::Unary(unary) if unary.operation == UnaryOperation::Not => walk(&mut unary.value, Spread::One, visit, before),
-            RValue::MethodCall(call) | RValue::Select(Select::MethodCall(call)) => {
-                match walk_method(&mut call.value, &mut call.arguments, visit, before) {
-                    Flow::Taken => Flow::Taken,
-                    _ => Flow::Blocked,
+                RValue::Index(index) if is_import_path(&index.left) && matches!(*index.right, RValue::Literal(_)) => {
+                    before.push(Earlier::Value(value.clone()));
+                    Flow::Clear
                 }
-            }
-            RValue::Call(call) | RValue::Select(Select::Call(call)) => {
-                match walk_call(&mut call.value, &mut call.arguments, visit, before) {
-                    Flow::Taken => Flow::Taken,
-                    _ => Flow::Blocked,
-                }
-            }
-            RValue::Select(_) | RValue::Index(_) | RValue::Binary(_) | RValue::Unary(_) => {
-                let mut flow = Flow::Clear;
-                value.visit_rvalues_mut(&mut |child| {
-                    flow = walk(child, Spread::One, visit, before);
-                    flow == Flow::Clear
-                });
-                if flow == Flow::Taken { Flow::Taken } else { Flow::Blocked }
-            }
-            _ => Flow::Blocked,
-        }
-    }
-    // A list whose last value stands at `last`, the others at `Spread::One`.
-    fn walk_all<'a>(
-        values: impl IntoIterator<Item = &'a mut RValue>,
-        last: Spread,
-        visit: &mut impl FnMut(&mut RValue, &[Earlier], Spread) -> bool,
-        before: &mut Vec<Earlier>,
-    ) -> Flow {
-        let mut values = values.into_iter().peekable();
-        while let Some(value) = values.next() {
-            let spread = if values.peek().is_none() { last } else { Spread::One };
-            match walk(value, spread, visit, before) {
-                Flow::Clear => {}
-                flow => return flow,
-            }
-        }
-        Flow::Clear
-    }
-    fn walk_call(
-        callee: &mut RValue,
-        arguments: &mut [RValue],
-        visit: &mut impl FnMut(&mut RValue, &[Earlier], Spread) -> bool,
-        before: &mut Vec<Earlier>,
-    ) -> Flow {
-        match walk(callee, Spread::One, visit, before) {
-            Flow::Clear => walk_all(arguments, Spread::Values, visit, before),
-            flow => flow,
-        }
-    }
-    fn walk_method(
-        receiver: &mut RValue,
-        arguments: &mut [RValue],
-        visit: &mut impl FnMut(&mut RValue, &[Earlier], Spread) -> bool,
-        before: &mut Vec<Earlier>,
-    ) -> Flow {
-        walk_call(receiver, arguments, visit, before)
-    }
-    let mut before = Vec::new();
-    let flow = match statement {
-        Statement::Assign(assign) if !assign.parallel => {
-            let last = if assign.left.len() > assign.right.len() { Spread::Store } else { Spread::One };
-            let mut addresses = Vec::new();
-            for lhs in &mut assign.left {
-                if let LValue::Index(index) = lhs {
-                    for address in [&mut *index.left, &mut *index.right] {
-                        if !matches!(address, RValue::Local(local) if register(local)) {
-                            addresses.push(address);
-                        }
+                RValue::Binary(binary) if matches!(binary.operation, BinaryOperation::And | BinaryOperation::Or) => {
+                    match walk(&$($mut)? binary.left, Spread::One, visit, before) {
+                        Flow::Taken => Flow::Taken,
+                        _ => Flow::Blocked,
                     }
                 }
+                RValue::IfExpression(select) => match walk(&$($mut)? select.condition, Spread::One, visit, before) {
+                    Flow::Taken => Flow::Taken,
+                    _ => Flow::Blocked,
+                },
+                RValue::Unary(unary) if unary.operation == UnaryOperation::Not => walk(&$($mut)? unary.value, Spread::One, visit, before),
+                RValue::MethodCall(call) | RValue::Select(Select::MethodCall(call)) => {
+                    match walk_method(&$($mut)? call.value, &$($mut)? call.arguments, visit, before) {
+                        Flow::Taken => Flow::Taken,
+                        _ => Flow::Blocked,
+                    }
+                }
+                RValue::Call(call) | RValue::Select(Select::Call(call)) => {
+                    match walk_call(&$($mut)? call.value, &$($mut)? call.arguments, visit, before) {
+                        Flow::Taken => Flow::Taken,
+                        _ => Flow::Blocked,
+                    }
+                }
+                RValue::Select(_) | RValue::Index(_) | RValue::Binary(_) | RValue::Unary(_) => {
+                    let mut flow = Flow::Clear;
+                    value.$children(&mut |child| {
+                        flow = walk(child, Spread::One, visit, before);
+                        flow == Flow::Clear
+                    });
+                    if flow == Flow::Taken { Flow::Taken } else { Flow::Blocked }
+                }
+                _ => Flow::Blocked,
             }
-            match walk_all(addresses, Spread::One, visit, &mut before) {
-                Flow::Clear => walk_all(&mut assign.right, last, visit, &mut before),
+        }
+        // A list whose last value stands at `last`, the others at `Spread::One`.
+        fn walk_all<'a>(
+            values: impl IntoIterator<Item = &'a $($mut)? RValue>,
+            last: Spread,
+            visit: &mut impl FnMut(&$($mut)? RValue, &[Earlier], Spread) -> bool,
+            before: &mut Vec<Earlier>,
+        ) -> Flow {
+            let mut values = values.into_iter().peekable();
+            while let Some(value) = values.next() {
+                let spread = if values.peek().is_none() { last } else { Spread::One };
+                match walk(value, spread, visit, before) {
+                    Flow::Clear => {}
+                    flow => return flow,
+                }
+            }
+            Flow::Clear
+        }
+        fn walk_call(
+            callee: &$($mut)? RValue,
+            arguments: &$($mut)? [RValue],
+            visit: &mut impl FnMut(&$($mut)? RValue, &[Earlier], Spread) -> bool,
+            before: &mut Vec<Earlier>,
+        ) -> Flow {
+            match walk(callee, Spread::One, visit, before) {
+                Flow::Clear => walk_all(arguments, Spread::Values, visit, before),
                 flow => flow,
             }
         }
-        Statement::Call(call) => walk_call(&mut call.value, &mut call.arguments, visit, &mut before),
-        Statement::MethodCall(call) => walk_method(&mut call.value, &mut call.arguments, visit, &mut before),
-        Statement::Return(ret) => walk_all(&mut ret.values, Spread::Values, visit, &mut before),
-        Statement::If(branch) => walk(&mut branch.condition, Spread::One, visit, &mut before),
-        _ => Flow::Blocked,
+        fn walk_method(
+            receiver: &$($mut)? RValue,
+            arguments: &$($mut)? [RValue],
+            visit: &mut impl FnMut(&$($mut)? RValue, &[Earlier], Spread) -> bool,
+            before: &mut Vec<Earlier>,
+        ) -> Flow {
+            walk_call(receiver, arguments, visit, before)
+        }
+        let mut before = Vec::new();
+        let flow = match statement {
+            Statement::Assign(assign) if !assign.parallel => {
+                let last = if assign.left.len() > assign.right.len() { Spread::Store } else { Spread::One };
+                let mut addresses = Vec::new();
+                for lhs in &$($mut)? assign.left {
+                    if let LValue::Index(index) = lhs {
+                        for address in [&$($mut)? *index.left, &$($mut)? *index.right] {
+                            if !matches!(address, RValue::Local(local) if register(local)) {
+                                addresses.push(address);
+                            }
+                        }
+                    }
+                }
+                match walk_all(addresses, Spread::One, visit, &mut before) {
+                    Flow::Clear => walk_all(&$($mut)? assign.right, last, visit, &mut before),
+                    flow => flow,
+                }
+            }
+            Statement::Call(call) => walk_call(&$($mut)? call.value, &$($mut)? call.arguments, visit, &mut before),
+            Statement::MethodCall(call) => walk_method(&$($mut)? call.value, &$($mut)? call.arguments, visit, &mut before),
+            Statement::Return(ret) => walk_all(&$($mut)? ret.values, Spread::Values, visit, &mut before),
+            Statement::If(branch) => walk(&$($mut)? branch.condition, Spread::One, visit, &mut before),
+            Statement::SetList(node) => {
+                let last = if node.tail.is_none() { Spread::Values } else { Spread::One };
+                match (walk_all(&$($mut)? node.values, last, visit, &mut before), node.tail.$as()) {
+                    (Flow::Clear, Some(tail)) => walk(tail, Spread::Values, visit, &mut before),
+                    (flow, _) => flow,
+                }
+            }
+            _ => Flow::Blocked,
+        };
+        flow == Flow::Taken
+    }
     };
-    flow == Flow::Taken
 }
+
+value_walks!(visit_value_slots, visit_leading_values, visit_rvalues_mut, iter_mut, as_mut, mut);
+value_walks!(find_value_slot, find_leading_value, visit_rvalues, iter, as_ref);
 
 /// The kind of a value, a call the same whether it gives one result
 /// (`x = f()`) or all of them (`return f()`): `Spread` tells them apart.
@@ -8695,9 +9062,10 @@ fn match_value_prefixed(
     current_func: Option<FnPtr>,
     is_func_body_top: bool,
     last_occ: &mut Liveness,
+    reach: usize,
 ) -> Option<Hit> {
     match_value_prefixed_plain(stmts, i, t, current_func, is_func_body_top, last_occ)
-        .or_else(|| match_returned_local_specialized(stmts, i, t, current_func, last_occ))
+        .or_else(|| match_returned_local_specialized(stmts, i, t, current_func, last_occ, reach))
 }
 
 /// A copy whose constant arguments Luau folded through branches has another
@@ -8712,6 +9080,7 @@ fn match_returned_local_specialized(
     t: &Target,
     current_func: Option<FnPtr>,
     last_occ: &mut Liveness,
+    reach: usize,
 ) -> Option<Hit> {
     if !may_specialize(t) || !matches!(t.pat.last(), Some(Statement::Return(ret)) if matches!(ret.values.as_slice(), [RValue::Local(_)])) {
         return None;
@@ -8720,11 +9089,11 @@ fn match_returned_local_specialized(
         return None;
     }
     fn spread(stmts: &[Statement]) -> usize {
-        stmts.iter().map(|statement| 1 + nested_blocks(statement).iter().map(|block| spread(&block.lock().0)).sum::<usize>()).sum()
+        stmts.iter().map(|statement| 1 + nested_blocks(statement).map(|block| spread(&block.lock().0)).sum::<usize>()).sum()
     }
     let mut found = None;
     for k in (1..spread(&t.pat)).filter(|&k| k != t.prefix_len) {
-        let Some(d) = nth_effective_index(stmts, i, k) else { break };
+        let Some(d) = nth_effective_index(stmts, i, k).filter(|&d| d <= reach) else { break };
         if result_decl(&stmts[d]).is_some() {
             continue;
         }
@@ -8832,7 +9201,7 @@ fn match_value_prefixed_plain(
                 dprof::inc(&dprof::CANON_RECURSE_CALLS, 1);
                 crate::telemetry::count("canonicalize_calls", 1);
                 let _t = dprof::T::new(&dprof::CANON_RECURSE_US);
-                canon_recurse(canon_top(&union, true), true)
+                canonical::detached(union, true)
             };
             if let Some(u) = try_unify_declared_result(t, &cwin, current_func) {
                 // RESULT must be exactly the interposed decl, written-only inside the
@@ -9041,7 +9410,7 @@ fn alias_leaf_block(stmts: &mut Vec<Statement>, r: &RcLocal, allow_merged: bool,
         || has_depth_zero_loop_control(&stmts[m + 1..], 0)
         || stmts[m + 1..]
             .iter()
-            .any(|s| stmt_rvalues(s).into_iter().any(|rv| rvalue_closure_reads(rv, r) > 0))
+            .any(|s| !visit_stmt_rvalues(s, &mut |rv| !local_queries::closure_reads(rv, r)))
     {
         return;
     }
@@ -9208,6 +9577,22 @@ fn try_unify_site(t: &Target, cwin: &[Statement], current_func: Option<FnPtr>) -
     try_unify_seeded(t, cwin, current_func, Bindings::default())
 }
 
+/// Close the exact single-store case of `unify_assignment`. The fresh
+/// result cell is never an input of `unify_returned_value`. Specialization,
+/// other store shapes and result packs still run the general matcher.
+fn finish_hosted(t: &Target, value: &RValue, result: &RcLocal, mut bindings: Bindings, current_func: Option<FnPtr>) -> Option<Unified> {
+    let pattern = t.hosted_value()?;
+    if t.kind != TKind::Value || !t.returns.is_empty() || t.inferred.is_some()
+        || bindings.assigned || bindings.result.is_some() || returned_text(pattern, value) {
+        return None;
+    }
+    dprof::inc(&dprof::UNIFY_CALLS, 1);
+    crate::telemetry::count("unify_calls", 1);
+    let _timer = dprof::T::new(&dprof::UNIFY_US);
+    bindings.result = Some(result.clone());
+    finish_unified_reading(t, MatchedRegion::Expression(value), bindings, current_func, t.leading())
+}
+
 /// [`try_unify_site`] from bindings fixed in advance (the result local, an
 /// elided identity parameter: [`match_assigned_value`]).
 fn try_unify_seeded(t: &Target, cwin: &[Statement], current_func: Option<FnPtr>, mut b: Bindings) -> Option<Unified> {
@@ -9228,14 +9613,14 @@ fn refused<T>(reason: &'static str) -> Option<T> {
 }
 
 fn finish_unified(t: &Target, cwin: &[Statement], b: Bindings, current_func: Option<FnPtr>) -> Option<Unified> {
-    finish_unified_reading(t, cwin, b, current_func, t.leading())
+    finish_unified_reading(t, MatchedRegion::Statements(cwin), b, current_func, t.leading())
 }
 
 /// `leading`: the leading reads of the pattern `cwin` unified with, a
 /// specialization's own where the constants folded code away.
 fn finish_unified_reading(
     t: &Target,
-    cwin: &[Statement],
+    site: MatchedRegion<'_>,
     mut b: Bindings,
     // The function the site is in: its registers read alike across calls.
     current_func: Option<FnPtr>,
@@ -9251,6 +9636,16 @@ fn finish_unified_reading(
     if let Err(reason) = resolve_equations(t, &mut b, current_func) {
         return reason.and_then(refused);
     }
+    if t.constant_params.iter().any(|param| !matches!(b.params.get(param), Some(RValue::Literal(_)))) {
+        return refused("collapsed_argument_not_constant");
+    }
+    // Only a copy says that Luau folded a constant here.
+    if (b.folded || !b.truths.is_empty())
+        && t.fold.is_none()
+        && t.lines.as_ref().is_none_or(|lines| lines.copies_at_any_depth(current_func, t.proto) == 0)
+    {
+        return refused("constant_outside_copies");
+    }
     // A false truth a select kept the arm of is the argument a reader
     // expects, as for an inferred one ([`falsy_argument`]).
     for param in &b.truths {
@@ -9265,7 +9660,7 @@ fn finish_unified_reading(
         if b.params.contains_key(param) {
             return refused("constant_parameter_still_read");
         }
-        b.params.insert(param.clone(), RValue::Literal(truth.literal()));
+        b.params.insert(param.clone(), RValue::Literal(t.compared.clone().unwrap_or_else(|| truth.literal())));
     }
     let mut args = Vec::with_capacity(t.param_order.len());
     let mut written = Vec::new();
@@ -9327,17 +9722,17 @@ fn finish_unified_reading(
     // cleanup, so the proof holds even when matching a handwritten shape.
     if t.free_cells().iter().any(|local| {
         t.captures.register_of(local, current_func.map(|function| function as usize))
-            && crate::evaluation_order::region_late_read_conflict(cwin, local, &t.captures.may_change(local))
+            && site.late_read(local, &t.captures.may_change(local))
     }) {
         return refused("late_read_conflict");
     }
-    let mut region_writes: FxHashSet<RcLocal> = FxHashSet::default();
-    collect_written(cwin, &mut region_writes);
+    let mut region_writes = site.writes();
     // An assigned result is written only by the leaves, the last effect on
     // their paths, so every read of it in the region, an argument's
     // included, sees the value it had at the call; unless a closure writes
     // it meanwhile (the terminal-write exception).
     if b.assigned && let Some(result) = &b.result {
+        let cwin = site.statements()?;
         if !result_writes_are_terminal(cwin, result) {
             return refused("result_written_before_its_leaf");
         }
@@ -9363,23 +9758,57 @@ fn finish_unified_reading(
         if written.contains(&idx) {
             continue;
         }
-        let stable = |value: &RValue| t.captures.stable_at(value, current_func.map(|function| function as usize));
-        if !stable(a) && !stable_table(a, &stable) {
-            unstable.push((&t.param_order[idx], matches!(a, RValue::Local(_))));
+        // A function literal the body reads once is made as well at the call:
+        // making it runs nothing, its copies are of locals no code changes
+        // meanwhile, and the cells it shares are the caller's own.
+        let register = |value: &RValue| t.captures.stable_at(value, current_func.map(|function| function as usize));
+        let stable = |value: &RValue| match value {
+            RValue::Closure(closure) => closure.upvalues.iter().all(|upvalue| match upvalue {
+                Upvalue::Copy(local) => register(&RValue::Local(local.clone())),
+                Upvalue::Ref(_) => true,
+            }),
+            value => register(value),
+        };
+        if is_identity_producing(a)
+            && (reads_in_loop(&t.pat, &t.param_order[idx])
+                || closures_capture_any(&[Return::new(vec![a.clone()]).into()], &b.locals.values().cloned().collect::<Vec<_>>()))
+        {
+            return refused("argument_made_in_region");
+        }
+        if !stable(a) && !(matches!(a, RValue::Table(_)) && stable_table(a, names_parameter(&t.pat, &t.param_order[idx]), &stable)) {
+            // The operation consuming a register reads it; an upvalue is
+            // fetched where it stands, as any other value.
+            let in_register = matches!(a, RValue::Local(local) if !t.captures.upvalue_of(local, current_func.map(|function| function as usize)));
+            unstable.push((&t.param_order[idx], in_register));
             first_moved.get_or_insert(idx);
         }
         if reads_on_evaluation(a).iter().any(|read| region_writes.contains(*read)) {
             return refused("argument_reads_region_write");
         }
     }
-    if !leading.admits(unstable) {
-        return refused("unstable_argument");
+    if !leading.admits(unstable.iter().copied()) {
+        // The body its constant arguments leave may read the others sooner
+        // (`eps or 1e-4`, evaluated before them, is a constant).
+        let constants: FxHashMap<RcLocal, RValue> =
+            b.params.iter().filter(|(_, value)| matches!(value, RValue::Literal(_))).map(|(p, v)| (p.clone(), v.clone())).collect();
+        let sooner = !constants.is_empty() && {
+            let mut reading = canon(&t.pat);
+            specialize_block(&mut reading, &constants);
+            t.leading_reads_of(&canonical::detached(reading, true)).admits(unstable)
+        };
+        if !sooner {
+            return refused("unstable_argument");
+        }
     }
     // Each returned local is declared by the pattern, so the site's matching
     // declaration bound it. The caller's local outlives the region.
     let Some(returned) = t.returns.iter().map(|l| b.locals.get(l).cloned()).collect::<Option<Vec<_>>>() else {
         return refused("returned_local_unbound");
     };
+    // A closure of the copy holding a returned local shares the caller's.
+    if returned.iter().any(|local| !t.captures.never_reassigned(local)) && closures_capture_any(site.statements()?, &returned) {
+        return refused("returned_local_shared");
+    }
     // A discard target's call hands back the written parameter every leaf
     // returns: the copy's local for it, which the call declares
     // ([`absorb_arguments`]).
@@ -9394,14 +9823,14 @@ fn finish_unified_reading(
     }) {
         return refused("select_arm_not_truthy");
     }
-    let mut inferred = None;
-    if let Some((param, _)) = &t.inferred {
-        // A `nil` stays written: Luau's inliner weighs a constant argument,
-        // not one left out, and the copy has another shape only for one.
-        if !specialization_is_honest(t, cwin, &args) {
-            return refused("specialization_no_larger_than_call");
-        }
-        inferred = Some(param.clone());
+    // An ordinary unification can also infer a parameter solely from the
+    // truth of a select. A matching fallback literal is insufficient to
+    // replace a caller's own constant with a call missing that parameter.
+    let inferred = t.inferred.as_ref().map(|(param, _)| param.clone());
+    // Line evidence, which admits every compared constant, shows a copy.
+    // Nor is a constant that is all `p and X` gives for it (`isGpr(false)`).
+    if (inferred.is_some() || b.folded || !b.truths.is_empty()) && t.compared.is_none() && !specialization_reduces(t, site, &args) {
+        return refused("specialization_no_larger_than_call");
     }
     Some(Unified {
         // Every target is non-variadic, so a trailing call's extra results
@@ -9762,16 +10191,16 @@ fn cps_unify_loop_exit(
     else {
         return false;
     };
-    let pattern_then = pattern_guard.then_block.lock();
-    let pattern_else = pattern_guard.else_block.lock();
-    let candidate_then = candidate_guard.then_block.lock();
-    let candidate_else = candidate_guard.else_block.lock();
-    if !pattern_else.0.is_empty()
-        || !matches!(pattern_then.0.as_slice(), [Statement::Return(ret)] if ret.values.is_empty())
-        || !candidate_else.0.is_empty()
-    {
+    if !pattern_guard.else_block.lock().0.is_empty() {
         return false;
     }
+    if !matches!(pattern_guard.then_block.lock().0.as_slice(), [Statement::Return(ret)] if ret.values.is_empty()) {
+        return false;
+    }
+    if !candidate_guard.else_block.lock().0.is_empty() {
+        return false;
+    }
+    let candidate_then = candidate_guard.then_block.lock();
 
     let ctx = t.ctx();
     // Before `recover_guard_continue`, the structurer represents the callee's
@@ -9884,6 +10313,18 @@ fn may_specialize(t: &Target) -> bool {
 }
 
 fn try_unify_specialized_site(t: &Target, cwin: &[Statement], current_func: Option<FnPtr>) -> Option<Unified> {
+    if !may_specialize(t) { return None; }
+    let prefix = t.shape.prefix.get_or_init(|| required::Prefix::of(t));
+    if !prefix.possible(cwin, false) {
+        #[cfg(debug_assertions)]
+        debug_assert!(t.search.probe(|| specialize_site(t, cwin, current_func).is_none()),
+            "specialization removed a required declaration");
+        return None;
+    }
+    specialize_site(t, cwin, current_func)
+}
+
+fn specialize_site(t: &Target, cwin: &[Statement], current_func: Option<FnPtr>) -> Option<Unified> {
     let unified = try_seeded_specialization(t, cwin, current_func, &Bindings::default())
         .or_else(|| try_inferred_constant(t, cwin, current_func))?;
     // Honesty, part (b): no specialized copy where line info shows none
@@ -9915,8 +10356,8 @@ fn concat_literal(value: &RValue) -> bool {
 
 fn specializable_leading_concat(stmts: &[Statement], params: &FxHashSet<RcLocal>,
     captures: &crate::deinline_safety::CaptureSafety) -> bool {
-    if !captures.unique_function_bodies() || captures.dynamic_environment() { return false; }
     let Some((local, RValue::Binary(binary), _)) = leading_scalar_snapshot(stmts) else { return false };
+    if !captures.unique_function_bodies() || captures.dynamic_environment() { return false; }
     let parameter = |value: &RValue| matches!(value, RValue::Local(read) if params.contains(read));
     binary.operation == BinaryOperation::Concat
         && [&*binary.left, &*binary.right].into_iter().all(|value| concat_literal(value) || parameter(value))
@@ -9984,7 +10425,7 @@ fn folds_builtin_of_written_literal(t: &Target, params: &FxHashMap<RcLocal, RVal
                 constant.push(local.clone());
             }
             !visit_stmt_rvalues(statement, &mut |value| !folds(value, constant))
-                || nested_blocks(statement).iter().any(|nested| block(&nested.lock().0, constant))
+                || nested_blocks(statement).any(|nested| block(&nested.lock().0, constant))
         })
     }
     let mut constant: Vec<RcLocal> = t.param_order.iter().enumerate()
@@ -10085,7 +10526,7 @@ fn through_parameter_locals(t: &Target) -> Option<Vec<Statement>> {
     if locals.is_empty() {
         return None;
     }
-    let mut pattern = t.canon_pat();
+    let mut pattern = canon(&t.pat);
     drop_declarations(&mut pattern, &locals);
     specialize_block(&mut pattern, &locals);
     specialize_lvalue_keys(&mut pattern, &locals);
@@ -10216,7 +10657,7 @@ fn assignments(stmts: &[Statement], local: &RcLocal) -> usize {
         .iter()
         .map(|statement| {
             let own = matches!(statement, Statement::Assign(assign) if assign.left.iter().any(|left| matches!(left, LValue::Local(written) if written == local)));
-            own as usize + nested_blocks(statement).iter().map(|block| assignments(&block.lock().0, local)).sum::<usize>()
+            own as usize + nested_blocks(statement).map(|block| assignments(&block.lock().0, local)).sum::<usize>()
         })
         .sum()
 }
@@ -10263,7 +10704,7 @@ fn try_seeded_specialization(t: &Target, cwin: &[Statement], current_func: Optio
     if !complete_seed(&seed) && t.kind == TKind::Void && t.orphan.is_none()
         && specializable_leading_concat(&t.pat, &t.params, &t.captures)
     {
-        let mut seed_pattern = t.canon_pat();
+        let mut seed_pattern = canon(&t.pat);
         if expand_leading_scalar_snapshot(&mut seed_pattern) {
             seed = Bindings::default();
             seed_unify_block(t, &seed_pattern, cwin, &mut seed);
@@ -10275,14 +10716,14 @@ fn try_seeded_specialization(t: &Target, cwin: &[Statement], current_func: Optio
         seed = aligned;
     }
     if !complete_seed(&seed)
-        && let Some(through) = through_parameter_locals(t)
+        && let Some(through) = t.through.get_or_init(|| through_parameter_locals(t))
     {
         // Through them, a value of parameters alone meets a number of the
         // copy where the constants folded it (`math.pow(10, places)` as 100).
         let no_helpers = fold::PureHelpers::default();
         let helpers = t.fold.as_deref().unwrap_or(&no_helpers);
         let mut deep = Bindings::default();
-        seed_unify_block_in(&MatchCtx { fold: Some(helpers), ..t.ctx() }, &through, cwin, &mut deep);
+        seed_unify_block_in(&MatchCtx { fold: Some(helpers), ..t.ctx() }, through, cwin, &mut deep);
         if solve_seed_equations(t, &mut deep, helpers).is_some() && complete_seed(&deep) {
             seed = deep;
         }
@@ -10311,7 +10752,7 @@ fn try_seeded_specialization(t: &Target, cwin: &[Statement], current_func: Optio
     // `kind` is "Stats"): passed `nil`, which nothing then reads.
     let missing: Vec<RcLocal> = t.param_order.iter().filter(|param| !seed.params.contains_key(*param) && !t.unread.contains(*param)).cloned().collect();
     if !missing.is_empty() {
-        let mut probe = t.canon_pat();
+        let mut probe = canon(&t.pat);
         specialize_block(&mut probe, &seed.params);
         if !fold_constant_locals(&mut probe, &t.pat) || missing.iter().any(|param| local_queries::reads(&probe, param)) {
             return None;
@@ -10337,14 +10778,14 @@ fn try_seeded_specialization(t: &Target, cwin: &[Statement], current_func: Optio
     if folds_builtin_of_written_literal(t, &seed.params) {
         return refused("folded_builtin_of_written_literal");
     }
-    let mut specialized = t.canon_pat();
+    let mut specialized = canon(&t.pat);
     specialize_block(&mut specialized, &seed.params);
     if !fold_constant_locals(&mut specialized, &t.pat) {
         return None;
     }
     fold_specialized_table_stores(&mut specialized);
     call_unread_specialized_locals(&mut specialized);
-    let mut specialized = canon(&specialized);
+    let mut specialized = canonical::detached(specialized, true);
 
     let fresh = || Bindings { params: seed.params.clone(), result: site.result.clone(), assigned: site.assigned, ..Bindings::default() };
     let mut verified = fresh();
@@ -10364,7 +10805,7 @@ fn try_seeded_specialization(t: &Target, cwin: &[Statement], current_func: Optio
             if !propagate_literal_locals(&mut specialized) {
                 return None;
             }
-            specialized = canon(&specialized);
+            specialized = canonical::detached(specialized, true);
             verified = fresh();
             unify_block(t, &specialized, cwin, &mut verified).ok()?;
         }
@@ -10374,10 +10815,10 @@ fn try_seeded_specialization(t: &Target, cwin: &[Statement], current_func: Optio
     // (`math.pow(10, places)`) ran nothing before.
     let constants: FxHashMap<RcLocal, RValue> =
         seed.params.iter().filter(|(_, value)| matches!(value, RValue::Literal(_))).map(|(p, v)| (p.clone(), v.clone())).collect();
-    let mut reading = t.canon_pat();
+    let mut reading = canon(&t.pat);
     specialize_block(&mut reading, &constants);
     let leading = if fold_constant_locals(&mut reading, &t.pat) { t.leading_reads_of(&reading) } else { t.leading().clone() };
-    let mut unified = finish_unified_reading(t, cwin, verified, current_func, &leading)?;
+    let mut unified = finish_unified_reading(t, MatchedRegion::Statements(cwin), verified, current_func, &leading)?;
     while matches!(unified.args.last(), Some(RValue::Literal(Literal::Nil)))
         && seed.left_out.contains(&t.param_order[unified.args.len() - 1])
     {
@@ -10402,6 +10843,10 @@ fn try_seeded_specialization(t: &Target, cwin: &[Statement], current_func: Optio
 /// code: `table.clone(t)` never becomes `Copy(t, false)`, not even inside
 /// the copy of another helper (`DeepCopy`'s `table.clone(tbl)`).
 fn specialization_is_honest(t: &Target, cwin: &[Statement], args: &[RValue]) -> bool {
+    specialization_reduces(t, MatchedRegion::Statements(cwin), args)
+}
+
+fn specialization_reduces(t: &Target, site: MatchedRegion<'_>, args: &[RValue]) -> bool {
     fn nodes(value: &RValue) -> usize {
         if is_import_path(value) {
             return 1;
@@ -10432,7 +10877,10 @@ fn specialization_is_honest(t: &Target, cwin: &[Statement], args: &[RValue]) -> 
         };
         count + blocks.into_iter().map(|block| block.lock().0.iter().map(statement_nodes).sum::<usize>()).sum::<usize>()
     }
-    let window: usize = cwin.iter().map(statement_nodes).sum();
+    let window: usize = match site {
+        MatchedRegion::Statements(stmts) => stmts.iter().map(statement_nodes).sum(),
+        MatchedRegion::Expression(value) => 1 + nodes(value),
+    };
     // `f(args)` as a statement, or the value of the store a value window
     // ends with: the statement, the call, its callee and its arguments.
     let call = 2 + usize::from(t.kind == TKind::Value) + args.iter().map(nodes).sum::<usize>();
@@ -10494,36 +10942,26 @@ fn try_site_constant(t: &Target, cwin: &[Statement], current_func: Option<FnPtr>
             }
         }
     }
-    let tested = t
-        .tested_params
-        .get_or_init(|| {
-            t.truth_params
-                .iter()
-                .filter(|param| {
-                    let mut found = false;
-                    each_value(&t.pat, &mut |value| found |= type_tested_param(value) == Some(*param));
-                    found
-                })
-                .cloned()
-                .collect()
-        })
-        .clone();
-    if tested.is_empty() {
-        return None;
-    }
-    let own = t.own_literals.get_or_init(|| {
-        let mut own: Vec<Literal> = Vec::new();
+    let tested = t.type_tested.get_or_init(|| {
+        let mut tested = TypeTested { params: Vec::new(), literals: Vec::new(), specialized: Default::default() };
         each_value(&t.pat, &mut |value| {
             if let RValue::Literal(literal) = value {
-                own.push(literal.clone());
+                tested.literals.push(literal.clone());
+            }
+            if let Some(param) = type_tested_param(value).filter(|param| t.truth_params.contains(param) && !tested.params.contains(param)) {
+                tested.params.push(param.clone());
             }
         });
-        own
+        tested.params.sort_by_key(|param| t.truth_params.iter().position(|other| other == param));
+        tested
     });
+    if tested.params.is_empty() {
+        return None;
+    }
     let mut candidates: Vec<Literal> = Vec::new();
     each_value(cwin, &mut |value| {
         if let RValue::Literal(literal @ (Literal::String(_) | Literal::Number(_))) = value
-            && !own.contains(literal)
+            && !tested.literals.contains(literal)
             && !candidates.contains(literal)
         {
             candidates.push(literal.clone());
@@ -10533,11 +10971,9 @@ fn try_site_constant(t: &Target, cwin: &[Statement], current_func: Option<FnPtr>
         return None;
     }
     let mut found = None;
-    for param in &tested {
+    for param in &tested.params {
         for literal in &candidates {
-            let mut specialized = t.canon_pat();
-            specialize_block(&mut specialized, &FxHashMap::from_iter([(param.clone(), RValue::Literal(literal.clone()))]));
-            let specialized = canon(&specialized);
+            let specialized = tested.specialized(t, param, literal);
             if specialized.len() != cwin.len() || !charge_unify(t, cwin) {
                 continue;
             }
@@ -10561,6 +10997,32 @@ fn try_site_constant(t: &Target, cwin: &[Statement], current_func: Option<FnPtr>
     Some(unified)
 }
 
+/// What [`try_site_constant`] needs of a helper's body.
+struct TypeTested {
+    params: Vec<RcLocal>,
+    /// The literals of the body.
+    literals: Vec<Literal>,
+    /// The body with a parameter given a literal.
+    specialized: std::cell::RefCell<std::collections::VecDeque<(RcLocal, Literal, std::rc::Rc<Vec<Statement>>)>>,
+}
+
+impl TypeTested {
+    fn specialized(&self, t: &Target, param: &RcLocal, literal: &Literal) -> std::rc::Rc<Vec<Statement>> {
+        // shortcut: the 16 latest are kept, more if sites in one block have more literals.
+        const KEPT: usize = 16;
+        let mut kept = self.specialized.borrow_mut();
+        if let Some((_, _, body)) = kept.iter().find(|(given, value, _)| given == param && value == literal) {
+            return body.clone();
+        }
+        let mut specialized = canon(&t.pat);
+        specialize_block(&mut specialized, &FxHashMap::from_iter([(param.clone(), RValue::Literal(literal.clone()))]));
+        let body = std::rc::Rc::new(canonical::detached(specialized, true));
+        kept.truncate(KEPT - 1);
+        kept.push_front((param.clone(), literal.clone(), body.clone()));
+        body
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum InferredTruth {
     True,
@@ -10569,6 +11031,8 @@ enum InferredTruth {
     /// A flag passed last as `false` that only switches extra work on,
     /// left out of the call ([`omittable`]): `nil` in the body.
     Omitted,
+    /// A constant the body compares the parameter with ([`Target::compared`]).
+    Compared,
 }
 
 impl InferredTruth {
@@ -10577,6 +11041,7 @@ impl InferredTruth {
             InferredTruth::True => Literal::Boolean(true),
             InferredTruth::False => Literal::Boolean(false),
             InferredTruth::Nil | InferredTruth::Omitted => Literal::Nil,
+            InferredTruth::Compared => unreachable!("the target holds the constant"),
         }
     }
 }
@@ -10599,7 +11064,12 @@ fn omittable(t: &Target, param: &RcLocal) -> bool {
     !t.optional_params.contains(param)
         && t.param_order.iter().position(|other| other == param).is_some_and(|at| at > 0)
         && t.trailing(param)
-        && enables_only(&t.pat, param)
+        && {
+            // The only read parameter eligible here is the last one read.
+            // Keep the key as well for a caller testing an unread parameter.
+            let (key, enabled) = t.shape.enables.get_or_init(|| (param.clone(), enables_only(&t.pat, param)));
+            if key == param { *enabled } else { enables_only(&t.pat, param) }
+        }
 }
 
 /// `t`'s body with truth parameter `index` given `truth`, unified exactly
@@ -10621,12 +11091,12 @@ fn try_truth(
         .or_insert_with(|| {
             // `canon` deep-copies every block-bearing statement, avoiding
             // mutation of the recovered function body's shared Arcs.
-            let mut specialized = t.canon_pat();
+            let mut specialized = canon(&t.pat);
             let bindings = FxHashMap::from_iter([(param.clone(), RValue::Literal(truth.literal()))]);
             specialize_block(&mut specialized, &bindings);
-            let specialized = canon(&specialized);
+            let specialized = canonical::detached(specialized, true);
             // Below the floor only for a helper line evidence admits.
-            (!specialized.is_empty() && (t.evidence || anchor_score(&specialized, &t.param_order) >= 2))
+            (!specialized.is_empty() && (t.evidence || !below_anchor_floor(&specialized, &t.param_order, 0)))
                 .then(|| std::rc::Rc::new(specialized))
         })
         .clone()?;
@@ -10663,13 +11133,31 @@ fn try_truth(
 /// force`, `if active then ... else`, `visible and 0 or 1`) makes `false`
 /// the argument a reader expects (`bindJumpAction(false)`).
 fn enables_only(pattern: &[Statement], param: &RcLocal) -> bool {
+    // `if (v == nil and optional) or type(v) == kind then`, or its negation
+    // `(v ~= nil or not optional) and ...`: on, the flag admits more.
+    fn conjoined(condition: &RValue, param: &RcLocal) -> usize {
+        if let RValue::Unary(not) = condition && not.operation == UnaryOperation::Not {
+            return conjoined(&not.value, param);
+        }
+        let RValue::Binary(binary) = condition else { return 0 };
+        let own = match binary.operation {
+            BinaryOperation::And => matches!(&*binary.right, RValue::Local(local) if local == param),
+            BinaryOperation::Or => matches!(&*binary.right, RValue::Unary(not)
+                if not.operation == UnaryOperation::Not && matches!(&*not.value, RValue::Local(local) if local == param)),
+            _ => return 0,
+        };
+        usize::from(own) + conjoined(&binary.left, param) + conjoined(&binary.right, param)
+    }
     fn guards(stmts: &[Statement], param: &RcLocal) -> usize {
         stmts
             .iter()
             .map(|statement| {
-                let own = matches!(statement, Statement::If(branch)
-                    if matches!(&branch.condition, RValue::Local(local) if local == param) && branch.else_block.lock().0.is_empty());
-                usize::from(own) + nested_blocks(statement).iter().map(|block| guards(&block.lock().0, param)).sum::<usize>()
+                let own = match statement {
+                    Statement::If(branch) if matches!(&branch.condition, RValue::Local(local) if local == param) => usize::from(branch.else_block.lock().0.is_empty()),
+                    Statement::If(branch) => conjoined(&branch.condition, param),
+                    _ => 0,
+                };
+                own + nested_blocks(statement).map(|block| guards(&block.lock().0, param)).sum::<usize>()
             })
             .sum()
     }
@@ -10864,6 +11352,10 @@ fn seed_aligned(t: &Target, candidate: &[Statement]) -> Option<Bindings> {
     if !candidate.first().is_some_and(|first| may_open_specialized_copy(t, &t.pat, first, 0)) {
         return None;
     }
+    if !t.shape.may_align(t, candidate) {
+        debug_assert!(align_seed(t, &ctx, &t.pat, None, candidate, Bindings::default(), Vec::new(), &mut budget).is_none());
+        return None;
+    }
     let (mut b, truths) = align_seed(t, &ctx, &t.pat, None, candidate, Bindings::default(), Vec::new(), &mut budget)?;
     solve_seed_equations(t, &mut b, helpers)?;
     // A parameter only an arm's choice reads: its truth is all the copy keeps.
@@ -11028,6 +11520,19 @@ fn bare_truth_test<'a>(condition: &'a RValue, params: &FxHashSet<RcLocal>) -> Op
     }
 }
 
+/// The text a `..` chain of string literals gives.
+fn joined_text(value: &RValue) -> Option<Vec<u8>> {
+    match value {
+        RValue::Literal(Literal::String(text)) => Some(text.clone()),
+        RValue::Binary(concat) if concat.operation == BinaryOperation::Concat => {
+            let mut text = joined_text(&concat.left)?;
+            text.extend(joined_text(&concat.right)?);
+            Some(text)
+        }
+        _ => None,
+    }
+}
+
 /// `c and a or b` where `c` is a bare parameter or its `not`: the
 /// parameter, whether `c` is it itself, and the two arms.
 fn parameter_select<'a>(value: &'a RValue, params: &FxHashSet<RcLocal>) -> Option<(&'a RcLocal, bool, &'a RValue, &'a RValue)> {
@@ -11115,10 +11620,10 @@ fn align_seed(
                     }
                 }
             }
-            let arm = if taken { branch.then_block.lock().0.clone() } else { branch.else_block.lock().0.clone() };
+            let arm = t.shape.arm(t, if taken { &branch.then_block } else { &branch.else_block });
             // An arm leaving the function ends the copy.
-            let next = (!sequence_has_terminal_tail(&arm)).then_some(&after);
-            if let Some(found) = align_seed(t, ctx, &arm, next, candidate, b, truths, budget) {
+            let next = (!arm.exits).then_some(&after);
+            if let Some(found) = align_seed(t, ctx, &arm.statements, next, candidate, b, truths, budget) {
                 return Some(found);
             }
         }
@@ -11341,9 +11846,24 @@ fn seed_unify_stmt(ctx: &MatchCtx, pattern: &Statement, candidate: &Statement, b
             seed_unify_values(ctx, &left.arguments, &right.arguments, b);
         }
         (Statement::If(left), Statement::If(right)) => {
-            seed_unify_value(ctx, &left.condition, &right.condition, b);
-            seed_unify_block_in(ctx, &left.then_block.lock().0, &right.then_block.lock().0, b);
-            seed_unify_block_in(ctx, &left.else_block.lock().0, &right.else_block.lock().0, b);
+            // `if a and b then E else S end` stands for `if not a or not b
+            // then S else E end` ([`unify_stmt`]).
+            let operator = |value: &RValue| match value {
+                RValue::Binary(binary) => Some(binary.operation),
+                _ => None,
+            };
+            let mut condition = right.condition.clone();
+            let mut arms = (&right.then_block, &right.else_block);
+            if operator(&left.condition) != operator(&condition) {
+                let negated = Unary::new(condition.clone(), UnaryOperation::Not).reduce_condition();
+                if operator(&left.condition) == operator(&negated) {
+                    condition = negated;
+                    arms = (arms.1, arms.0);
+                }
+            }
+            seed_unify_value(ctx, &left.condition, &condition, b);
+            seed_unify_block_in(ctx, &left.then_block.lock().0, &arms.0.lock().0, b);
+            seed_unify_block_in(ctx, &left.else_block.lock().0, &arms.1.lock().0, b);
         }
         (Statement::While(left), Statement::While(right)) => {
             seed_unify_value(ctx, &left.condition, &right.condition, b);
@@ -11473,6 +11993,16 @@ fn specialize_rvalue(value: &mut RValue, bindings: &FxHashMap<RcLocal, RValue>) 
                 BinaryOperation::Or => *binary.right,
                 _ => unreachable!(),
             }
+        }
+        // `(p ~= nil or not flag) and Y` for a falsy `flag` is `Y`: a
+        // constant decided the left side's truth, and its `p ~= nil` only
+        // gives a value, so the copy keeps `Y` alone.
+        RValue::Binary(binary)
+            if substituted
+                && matches!(binary.operation, BinaryOperation::And | BinaryOperation::Or)
+                && fixed_truth(&binary.left) == Some(binary.operation == BinaryOperation::And) =>
+        {
+            *binary.right
         }
         // An interpolated string given constant strings, which Luau puts
         // in its text (`"... to {name} ({kind} expected"` with `name` and
@@ -11651,6 +12181,38 @@ fn specialized_truth(value: &RValue) -> Option<bool> {
         RValue::Literal(Literal::Boolean(value)) => Some(*value),
         RValue::Literal(_) => Some(true),
         _ => None,
+    }
+}
+
+/// The truth `value` has whatever it reads: a constant's, or that of `X or
+/// K` / `X and K` where the constant `K` decides it and `X` only gives a
+/// value ([`inert`]).
+fn fixed_truth(value: &RValue) -> Option<bool> {
+    if let Some(truth) = specialized_truth(value) {
+        return Some(truth);
+    }
+    let RValue::Binary(binary) = value else { return None };
+    let right = specialized_truth(&binary.right)?;
+    match binary.operation {
+        BinaryOperation::Or if right && inert(&binary.left) => Some(true),
+        BinaryOperation::And if !right && inert(&binary.left) => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether evaluating `value` only gives a value: locals, constants, `not`,
+/// `and`/`or` of such, and their equality with a constant (no `__eq` runs).
+fn inert(value: &RValue) -> bool {
+    match value {
+        RValue::Local(_) | RValue::Literal(_) => true,
+        RValue::Unary(unary) => unary.operation == UnaryOperation::Not && inert(&unary.value),
+        RValue::Binary(binary) => match binary.operation {
+            BinaryOperation::And | BinaryOperation::Or => inert(&binary.left) && inert(&binary.right),
+            BinaryOperation::Equal | BinaryOperation::NotEqual => matches!((&*binary.left, &*binary.right),
+                (RValue::Local(_) | RValue::Literal(_), RValue::Literal(_)) | (RValue::Literal(_), RValue::Local(_))),
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -12053,7 +12615,7 @@ fn reads_local(value: &RValue, local: &RcLocal) -> bool {
     local_queries::value_reads(value, local)
 }
 
-fn block_writes_local(stmts: &[Statement], local: &RcLocal) -> bool {
+pub(crate) fn block_writes_local(stmts: &[Statement], local: &RcLocal) -> bool {
     local_queries::writes(stmts, local)
 }
 
@@ -12090,36 +12652,34 @@ fn has_loop_void_return(stmts: &[Statement], inside_loop: bool) -> bool {
 /// [`collect_targets`] that depend only on the helper itself (a necessary
 /// condition for any target).
 fn any_structural_target(body: &Block, copies: Option<&evidence::Copies>) -> bool {
-    let mut found = false;
-    each_closure_decl(&body.0, &mut |_, function| {
-        if found {
-            return;
-        }
-        let g = function.lock();
+    let structural = |g: &Function| {
         if g.is_variadic || body_unsafe(&g.body.0) {
-            return;
+            return false;
         }
         let (body, _) = pattern_body(&g.body.0, &g.parameters);
-        let Some((kind, falls_off)) = classify_returns(&body) else { return; };
-        let pattern = if falls_off { canon(&returning_nil(&body)) } else { canon(&body) };
+        let Some((kind, _, pattern)) = classify_returns(&body) else { return false };
         if pattern.is_empty() {
-            return;
+            return false;
         }
         let loop_exit = kind == TKind::Value && !value_leaf_shape(&pattern)
             && (loop_return_split(&pattern).is_some() || loop_exit_shape(&pattern));
         // Below the floor only where line info shows copies (E1).
-        if anchor_score(&pattern, &g.parameters) + LOOP_EXIT_ANCHORS * usize::from(loop_exit) < 2
+        if below_anchor_floor(&pattern, &g.parameters, LOOP_EXIT_ANCHORS * usize::from(loop_exit))
             && !g.bytecode_proto_id.is_some_and(|proto| copies.is_some_and(|copies| copies.inlined_anywhere(proto)))
         {
-            return;
+            return false;
         }
-        found = match kind {
+        match kind {
             TKind::Void => !block_has_return(&pattern)
                 || has_loop_void_return(&pattern, false),
             TKind::Value => value_leaf_shape(&pattern) || loop_exit,
-        };
-    });
-    found
+        }
+    };
+    crate::functions::any(body, |body| body.any_statement(&mut |statement| {
+        matches!(statement, Statement::Assign(assign) if assign.prefix
+            && matches!((assign.left.as_slice(), assign.right.as_slice()), ([LValue::Local(_)], [RValue::Closure(closure)])
+                if structural(&closure.function.lock())))
+    }))
 }
 
 /// The part of a helper's body its sites repeat, and the locals it returns
@@ -12156,9 +12716,6 @@ fn pattern_body<'a>(body: &'a [Statement], parameters: &[RcLocal]) -> (std::borr
 /// enough to repeat, and only where that makes every return a leaf.
 fn distributed_tail(body: &[Statement]) -> Option<Vec<Statement>> {
     const MAX_TAIL_NODES: usize = 64;
-    if value_leaf_shape(&canon(body)) {
-        return None;
-    }
     let at = body.iter().rposition(|statement| matches!(statement, Statement::If(f) if is_distributing_if(f)))?;
     let (head, rest) = body.split_at(at);
     let (branch, tail) = rest.split_first()?;
@@ -12167,6 +12724,7 @@ fn distributed_tail(body: &[Statement]) -> Option<Vec<Statement>> {
         || open_ends(tail) != Some(0)
         || block_has_return(head)
         || tail.iter().map(dbg_stmt_node_count).sum::<usize>() > MAX_TAIL_NODES
+        || value_leaf_shape(&canon(body))
     {
         return None;
     }
@@ -12343,7 +12901,7 @@ fn unify_loop_exits(t: &Target, region: &[Statement], result: &RcLocal, seed: Bi
             return None;
         }
         let seed = Bindings { loop_exits: true, result: Some(result.clone()), ..seed.clone() };
-        try_unify_seeded(t, &canon_recurse(canon_top(&window, true), true), current_func, seed)
+        try_unify_seeded(t, &canonical::detached(window, true), current_func, seed)
             .filter(|unified| unified.result.as_ref() == Some(result))
     })
 }
@@ -12466,16 +13024,13 @@ fn exit_result_loops(region: &[Statement], r: &RcLocal, tested: bool) -> Option<
 /// declared into a fresh result right there. Returns the body with those
 /// declarations in place of the `return`, and the results in order. A local
 /// result must be returned once and captured by no closure; a value before
-/// the last is cut to one, and the last must be one.
+/// the last is cut to one, and so is a last call where the site declares one
+/// local for it: the rebuilt call's results are as many.
 fn straight_tuple_return(body: &[Statement], parameters: &[RcLocal]) -> Option<(Vec<Statement>, Vec<RcLocal>)> {
     let (Statement::Return(ret), rest) = body.split_last()? else { return None };
     let (last, before) = ret.values.split_last()?;
-    // The last value gives one result: not a call, unless cut to one or a
-    // rebuilt call of a helper returning one (`return look,
-    // horizontalUnit(v)` once that copy is a call again).
     let one = is_scalar_return_value(last)
-        || matches!(last, RValue::Select(Select::Call(_) | Select::MethodCall(_)))
-        || matches!(last, RValue::Call(call) if call.one_result);
+        || matches!(last, RValue::Select(Select::Call(_) | Select::MethodCall(_)) | RValue::Call(_) | RValue::MethodCall(_));
     if before.is_empty() || block_has_return(rest) || !before.iter().all(is_truncatable_return_value) || !one {
         return None;
     }
@@ -12492,7 +13047,7 @@ fn straight_tuple_return(body: &[Statement], parameters: &[RcLocal]) -> Option<(
         // A shared result is never stored into, so later values may read it.
         let own = match value {
             RValue::Local(local)
-                if declared(local) && !results.contains(local) && !closures_capture_any(rest, std::slice::from_ref(local)) =>
+                if declared(local) && !results.contains(local) && !shares_cell(rest, local) =>
             {
                 Some(local.clone())
             }
@@ -12525,7 +13080,7 @@ fn straight_tuple_return(body: &[Statement], parameters: &[RcLocal]) -> Option<(
 /// result reads it and no closure captures it; otherwise a fresh local
 /// declared before its first store.
 fn branch_tuple_return(body: &[Statement], parameters: &[RcLocal]) -> Option<(Vec<Statement>, Vec<RcLocal>)> {
-    if !block_has_return(body) {
+    if !returns_tuples(body) {
         return None;
     }
     let tree = unguard_returns(body)?;
@@ -12697,6 +13252,18 @@ fn unguard_returns(stmts: &[Statement]) -> Option<Vec<Statement>> {
     None
 }
 
+/// Whether `stmts` return, and nowhere fewer than two values.
+fn returns_tuples(stmts: &[Statement]) -> bool {
+    fn fewer(stmts: &[Statement]) -> bool {
+        stmts.iter().any(|statement| match statement {
+            Statement::Return(ret) => ret.values.len() < 2,
+            Statement::If(f) => fewer(&f.then_block.lock().0) || fewer(&f.else_block.lock().0),
+            _ => false,
+        })
+    }
+    block_has_return(stmts) && !fewer(stmts)
+}
+
 fn statement_has_return(statement: &Statement) -> bool {
     block_has_return(std::slice::from_ref(statement))
 }
@@ -12742,16 +13309,15 @@ fn store_returns(stmts: &[Statement], results: &[RcLocal]) -> Vec<Statement> {
     out
 }
 
+/// The targets, and the helpers [`SetAside`]: those `shown` leaves out.
 fn collect_targets(
     body: &Block,
     write_counts: &FxHashMap<RcLocal, usize>,
-    single_valued: &FxHashSet<RcLocal>,
-    captures: std::rc::Rc<crate::deinline_safety::CaptureSafety>,
-    lines: Option<&std::rc::Rc<Evidence>>,
-    pure: Option<&std::rc::Rc<fold::PureHelpers>>,
+    facts: &HelperFacts,
+    shown: Option<&FxHashSet<usize>>,
     orphans: &[Orphan],
     cache: &mut HelperCache,
-) -> Vec<Target> {
+) -> (Vec<Target>, Vec<(RcLocal, Arc<Mutex<Function>>)>) {
     // P4: a write-once census (`write_counts`, computed once by the caller — see the
     // invariance note in `deinline`) replaces the old `Arc::count(&l) == 1` gate.
     // The refcount gate was both too STRICT (it dropped any helper that still has a
@@ -12767,28 +13333,223 @@ fn collect_targets(
     // (`expr_deinline::collect_expr_targets`); the census is shared (not copied) so
     // the two cannot drift.
     let mut decls: Vec<(RcLocal, Arc<Mutex<Function>>)> = Vec::new();
-    each_closure_decl(&body.0, &mut |l, fa| {
+    crate::functions::each_declared(body, |l, fa| {
         decls.push((l.clone(), fa.clone()));
     });
 
+    let mut aside = Vec::new();
+    let sets_aside = |func: &Arc<Mutex<Function>>| {
+        shown.is_some_and(|shown| func.lock().bytecode_proto_id.is_none_or(|proto| !shown.contains(&proto)))
+    };
     let mut targets = Vec::new();
+    let total = decls.len() + orphans.len();
     for (f_local, func) in decls {
-        crate::telemetry::count("candidate_binders", 1);
         // gate: the binder is written exactly once (its declaration) — never
         // reassigned, so `f(args)` is unambiguous (see the census note above).
         if write_counts.get(&f_local).copied().unwrap_or(0) != 1 {
             deinline_reject!(RejectReason::TargetStillReferenced, f_local, "<binder>");
             continue;
         }
-        helper_targets(&f_local, &func, single_valued, &captures, lines, pure, None, &mut targets, cache);
+        if sets_aside(&func) {
+            aside.push((f_local, func));
+            continue;
+        }
+        helper_targets(&f_local, &func, facts, None, &mut targets, cache);
     }
     // Orphans: functions only ever called where Luau inlined them, their
     // dead declarations kept aside ([`Orphan`]).
     for orphan in orphans {
-        crate::telemetry::count("candidate_binders", 1);
-        helper_targets(&orphan.binder, &orphan.function, single_valued, &captures, lines, pure, Some(orphan.scope), &mut targets, cache);
+        if sets_aside(&orphan.function) {
+            aside.push((orphan.binder.clone(), orphan.function.clone()));
+            continue;
+        }
+        helper_targets(&orphan.binder, &orphan.function, facts, Some(orphan.scope), &mut targets, cache);
     }
-    targets
+    // A deferred helper has neither been accepted nor refused here.
+    crate::telemetry::count("deferred_binders", aside.len() as u64);
+    crate::telemetry::count("candidate_binders", (total - aside.len()) as u64);
+    (targets, aside)
+}
+
+/// The most helpers one run matches.
+const HELPER_LIMIT: usize = 256;
+
+/// What a helper's targets are worked out from, besides its function.
+struct HelperFacts {
+    single_valued: std::rc::Rc<FxHashSet<RcLocal>>,
+    captures: std::rc::Rc<crate::deinline_safety::CaptureSafety>,
+    lines: Option<std::rc::Rc<Evidence>>,
+    pure: Option<std::rc::Rc<fold::PureHelpers>>,
+}
+
+/// The helpers whose targets would be [`Role::Out`] in every function, line
+/// info showing their code in none. Being targets still keeps their own
+/// bodies from being taken for another helper's whole copy
+/// (`is_func_body_top`) and opens the assignment phase; only what asks for
+/// that works them out.
+#[derive(Default)]
+struct SetAside {
+    helpers: Vec<(RcLocal, Arc<Mutex<Function>>)>,
+    facts: Option<HelperFacts>,
+    /// [`set_aside_body`]'s answers, as one set outlives no rewrite.
+    accepted: std::cell::RefCell<FxHashMap<FnPtr, bool>>,
+}
+
+impl SetAside {
+    /// Whether one of them, its function locked as `g`, is a target.
+    fn accepts(&self, binder: &RcLocal, g: &Function) -> bool {
+        self.facts.as_ref().is_some_and(|facts| !facts.captures.reads_frames(&g.body.0) && helper_gate(binder, g, facts.lines.as_ref()).is_ok())
+    }
+
+    fn any_accepted(&self) -> bool {
+        self.helpers.iter().any(|(binder, func)| self.accepts(binder, &func.lock()))
+    }
+
+    fn any_waits_for_assign_phase(&self) -> bool {
+        self.helpers.iter().any(|(binder, func)| {
+            let g = func.lock();
+            self.facts.as_ref().is_some_and(|facts| !facts.captures.reads_frames(&g.body.0)
+                && analyze_helper(binder, func, &g, &facts.single_valued, &facts.captures, facts.lines.as_ref(), facts.pure.as_ref())
+                    .is_ok_and(|targets| targets.iter().any(Target::waits_for_assign_phase)))
+        })
+    }
+}
+
+/// Whether `function`, entered by the scan, is the body of a helper
+/// [`SetAside`] and some target may take all of it.
+fn set_aside_body(fp: FnPtr, function: &Function, targets: &[Target], newly: &mut Progress) -> bool {
+    let Some(aside) = newly.aside.clone() else { return false };
+    let Some((binder, _)) = aside.helpers.iter().find(|(_, func)| Arc::as_ptr(func) == fp) else { return false };
+    let body_targets = BodyTargets::of(targets, Some(fp), newly);
+    let takes_all = |target: &Target| newly.lines.as_ref().is_none_or(|lines| lines.copies(Some(fp), target.proto) == 0);
+    body_targets.any_tried
+        && targets.iter().zip(&body_targets.roles).any(|(target, &role)| role != Role::Out && takes_all(target))
+        && *aside.accepted.borrow_mut().entry(fp).or_insert_with(|| aside.accepts(binder, function))
+}
+
+/// Before code changes: the round the assignment phase of helpers
+/// [`SetAside`] alone would have taken, matching nothing. Whether it is one.
+fn late_assign_phase(assign_phase: &mut bool, rounds: &mut usize, aside: &SetAside) -> bool {
+    let late = !*assign_phase && aside.any_waits_for_assign_phase();
+    if late {
+        *assign_phase = true;
+        *rounds = rounds.saturating_sub(1);
+    }
+    late
+}
+
+/// The prototypes of the helpers line info shows a copy of, when it tells
+/// about every function: no target of another helper is tried anywhere.
+/// Statistics count only actual decisions. Expanding this set for a
+/// diagnostic run also changes which captured constants get rewritten.
+pub(crate) fn shown_helpers(body: &Block, chunk_orphans: &[(RcLocal, Closure)], copies: &evidence::Copies) -> Option<FxHashSet<usize>> {
+    fn orphans_known(orphans: &[(RcLocal, Closure)]) -> bool {
+        orphans.iter().all(|(_, orphan)| all_known(&orphan.function.0.lock()))
+    }
+    fn all_known(function: &Function) -> bool {
+        function.bytecode_proto_id.is_some()
+            && orphans_known(&function.orphans)
+            && !function.body.any_statement(&mut |statement| {
+                let mut unknown = false;
+                statement.traverse_rvalues_ref(&mut |value| {
+                    if let RValue::Closure(closure) = value {
+                        unknown |= !all_known(&closure.function.0.lock());
+                    }
+                });
+                unknown
+            })
+    }
+    if crate::functions::any_function(body, |_, function| function.bytecode_proto_id.is_none() || !orphans_known(&function.orphans))
+        || !orphans_known(chunk_orphans)
+    {
+        return None;
+    }
+    let mut shown: FxHashSet<u32> = copies.copies.keys().chain(&copies.present).chain(copies.nested_copies.keys()).map(|&(_, helper)| helper).collect();
+    shown.extend(copies.nested.iter().flat_map(|&(_, outer, inner)| [outer, inner]));
+    Some(shown.into_iter().map(|helper| helper as usize).collect())
+}
+
+/// Whether `body` declares one of `helpers` (`local f = function`).
+pub(crate) fn declares_any(body: &Block, helpers: &FxHashSet<usize>) -> bool {
+    !helpers.is_empty() && body.any_statement(&mut |statement| {
+        matches!(statement, Statement::Assign(assign) if assign.prefix
+            && matches!((assign.left.as_slice(), assign.right.as_slice()), ([LValue::Local(_)], [RValue::Closure(closure)])
+                if closure.function.lock().bytecode_proto_id.is_some_and(|proto| helpers.contains(&proto))))
+    })
+}
+
+/// The rewrites of a run that need no target, by what each cannot do without.
+#[derive(Default)]
+struct Tidy {
+    /// [`normalize_stable_capture_snapshots`].
+    snapshots: bool,
+    /// [`crate::fold_import_callees::fold_literal_number_import_callees`].
+    imports: bool,
+    /// [`refold_entry_stores`] taking in more than was taken out.
+    stores: bool,
+}
+
+impl Tidy {
+    fn of(body: &Block, literal_numbers: bool) -> Self {
+        let mut tidy = Self::default();
+        crate::functions::each_ref(body, |body| tidy.block(&body.0, literal_numbers));
+        tidy
+    }
+
+    fn block(&mut self, stmts: &[Statement], literal_numbers: bool) {
+        for (at, statement) in stmts.iter().enumerate() {
+            if let Statement::Assign(assign) = statement
+                && assign.prefix
+                && let ([LValue::Local(local)], [value]) = (assign.left.as_slice(), assign.right.as_slice())
+            {
+                match value {
+                    RValue::Local(source) => self.snapshots |= snapshot_declaration(assign, local, source),
+                    RValue::Closure(_) => self.snapshots |= leading_scalar_snapshot(&stmts[at..]).is_some(),
+                    RValue::Table(_) => {
+                        self.stores |= matches!(stmts.get(at + 1), Some(Statement::Assign(store)) if matches!(store.left.as_slice(),
+                            [LValue::Index(index)] if matches!(&*index.left, RValue::Local(base) if base == local)));
+                    }
+                    _ => {
+                        self.imports |= literal_numbers
+                            && crate::deinline_safety::library_import(value)
+                            && stmts[at + 1..].iter().find(|next| !matches!(next, Statement::Comment(_) | Statement::Empty(_)))
+                                .is_some_and(|next| next.any_local_read(&mut |read| read == local));
+                    }
+                }
+            }
+            crate::functions::child_blocks(statement, &mut |child| self.block(&child.0, literal_numbers));
+        }
+    }
+}
+
+/// Whether [`normalize_stable_capture_snapshots`] may change `stmts`, short of
+/// counting uses.
+fn stable_snapshot(stmts: &[Statement], captures: &crate::deinline_safety::CaptureSafety) -> bool {
+    stmts.iter().enumerate().any(|(at, statement)| {
+        let own = match statement {
+            Statement::Assign(assign) => match (assign.left.as_slice(), assign.right.as_slice()) {
+                ([LValue::Local(snapshot)], [RValue::Local(source)]) => {
+                    captures.uncaptured(snapshot) && !captures.uncaptured(source) && captures.never_reassigned(source)
+                        && snapshot_declaration(assign, snapshot, source)
+                }
+                ([LValue::Local(snapshot)], [RValue::Closure(_)]) => {
+                    captures.uncaptured(snapshot) && captures.never_reassigned(snapshot)
+                        && leading_scalar_snapshot(&stmts[at..]).is_some()
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        own || nested_blocks(statement).any(|block| stable_snapshot(&block.lock().0, captures))
+    })
+}
+
+/// What a declaration of [`normalize_stable_capture_snapshots`] shows itself.
+fn snapshot_declaration(assign: &Assign, snapshot: &RcLocal, source: &RcLocal) -> bool {
+    let named = snapshot.0.0.lock().0.is_some();
+    !(!assign.prefix || assign.parallel || assign.compound || snapshot == source
+        || snapshot.preserve_binding()
+        || (named && !crate::inline_temps::is_generated_temp(snapshot)))
 }
 
 /// The targets of the helper `func` bound to `f_local`, if it passes the
@@ -12801,14 +13562,12 @@ fn collect_targets(
 fn helper_targets(
     f_local: &RcLocal,
     func: &Arc<Mutex<Function>>,
-    single_valued: &FxHashSet<RcLocal>,
-    captures: &std::rc::Rc<crate::deinline_safety::CaptureSafety>,
-    lines: Option<&std::rc::Rc<Evidence>>,
-    pure: Option<&std::rc::Rc<fold::PureHelpers>>,
+    facts: &HelperFacts,
     orphan: Option<Option<FnPtr>>,
     targets: &mut Vec<Target>,
     cache: &mut HelperCache,
 ) {
+    let HelperFacts { single_valued, captures, lines, pure } = facts;
     let g = func.lock();
     let key = (Arc::as_ptr(func), f_local.stable_id());
     let mut found = cache.targets.remove(&key);
@@ -12818,7 +13577,7 @@ fn helper_targets(
         entry => {
             let mut functions = vec![Arc::as_ptr(func)];
             functions_within(&g.body.0, &mut functions);
-            let analysis = analyze_helper(f_local, func, &g, single_valued, captures, lines, pure);
+            let analysis = analyze_helper(f_local, func, &g, single_valued, captures, lines.as_ref(), pure.as_ref());
             let (analysis, fresh) = match analysis {
                 Ok(fresh) => (HelperAnalysis::Accepted, Some(fresh)),
                 Err(refusal) => (refusal, None),
@@ -12942,7 +13701,7 @@ impl HelperCache {
         // throughout the corpus: keeping theirs cost scans and changed no
         // file.
         for (key, targets) in rewritten {
-            if targets.first().is_some_and(|target| target.hosted.is_some()) && !self.earlier.contains_key(&key) {
+            if targets.first().is_some_and(|target| target.hosted) && !self.earlier.contains_key(&key) {
                 self.earlier.insert(key, targets);
             }
         }
@@ -12972,19 +13731,23 @@ fn functions_within(stmts: &[Statement], out: &mut Vec<FnPtr>) {
     }
 }
 
-/// [`helper_targets`]' analysis of the helper `g` (`func`, bound to
-/// `f_local`): its targets, or why it is refused. It reads the capture
-/// facts for no gate.
-fn analyze_helper(
-    f_local: &RcLocal,
-    func: &Arc<Mutex<Function>>,
-    g: &Function,
-    single_valued: &FxHashSet<RcLocal>,
-    captures: &std::rc::Rc<crate::deinline_safety::CaptureSafety>,
-    lines: Option<&std::rc::Rc<Evidence>>,
-    pure: Option<&std::rc::Rc<fold::PureHelpers>>,
-) -> Result<Vec<Target>, HelperAnalysis> {
-    let f_local = f_local.clone();
+/// What a helper passing [`helper_gate`] is matched as.
+struct Gated<'a> {
+    body: std::borrow::Cow<'a, [Statement]>,
+    returns: Vec<RcLocal>,
+    kind: TKind,
+    falls_off: bool,
+    pat: Vec<Statement>,
+    cps_loop_return: bool,
+    loop_exit_at: Option<usize>,
+    /// Below the readability floor, so matched only where line info shows
+    /// its copies, all of them in a function or none (E1).
+    evidence: bool,
+    inlined: bool,
+}
+
+/// The gates of the helper `g`, or why it is refused. They read no capture facts.
+fn helper_gate<'a>(f_local: &RcLocal, g: &'a Function, lines: Option<&std::rc::Rc<Evidence>>) -> Result<Gated<'a>, HelperAnalysis> {
     // P5-A: drop the `g.name.is_none()` gate. `g.name` is only the bytecode
     // debugname — never consumed by emission (the call/marker use `f_local`,
     // line ~1377) nor the formatter; only this gate and a debug-trace string
@@ -13000,8 +13763,17 @@ fn analyze_helper(
     if body_unsafe(&g.body.0) {
         return Err(HelperAnalysis::Refused(RejectReason::UnsafeBody));
     }
-    let (body, returns) = pattern_body(&g.body.0, &g.parameters);
-    let (kind, falls_off) = match classify_returns(&body) {
+    let (mut body, returns) = pattern_body(&g.body.0, &g.parameters);
+    let classified = match classify_returns(&body) {
+        Some(classified) => Some(classified),
+        // Kept to one value, as a caller of one result has it.
+        None => first_values_returned(&body).and_then(|truncated| {
+            let classified = classify_returns(&truncated)?;
+            body = std::borrow::Cow::Owned(truncated);
+            Some(classified)
+        }),
+    };
+    let (kind, falls_off, pat) = match classified {
         Some(classified) => classified,
         None => {
             // multi-return / mixed / bare-vararg leaf / non-terminal value return
@@ -13011,7 +13783,6 @@ fn analyze_helper(
     if !crate::deinline_safety::CaptureSafety::helper_within_shape_budget(&g.body) {
         return Err(HelperAnalysis::RefusedLater(RejectReason::ShapeBudget));
     }
-    let pat = if falls_off { canon(&returning_nil(&body)) } else { canon(&body) };
     if pat.is_empty() {
         return Err(HelperAnalysis::RefusedLater(RejectReason::EmptyPattern));
     }
@@ -13055,55 +13826,63 @@ fn analyze_helper(
             cps_loop_return,
         );
     }
-    // Below the readability floor, a helper is matched only where line
-    // info shows its copies, all of them in a function or none (E1).
     let inlined = g.bytecode_proto_id.is_some_and(|proto| lines.is_some_and(|lines| lines.copies.inlined_anywhere(proto)));
     let exits_loop = loop_exit_at.is_some() || kind == TKind::Value && !value_leaf_shape(&pat);
-    let evidence = anchor_score(&pat, &g.parameters) + LOOP_EXIT_ANCHORS * usize::from(exits_loop) < 2;
+    let evidence = below_anchor_floor(&pat, &g.parameters, LOOP_EXIT_ANCHORS * usize::from(exits_loop));
     if evidence && !inlined {
         return Err(HelperAnalysis::RefusedLater(RejectReason::LowAnchorScore));
     }
+    Ok(Gated { body, returns, kind, falls_off, pat, cps_loop_return, loop_exit_at, evidence, inlined })
+}
+
+/// [`helper_targets`]' analysis of the helper `g` (`func`, bound to
+/// `f_local`): its targets, or why it is refused.
+fn analyze_helper(
+    f_local: &RcLocal,
+    func: &Arc<Mutex<Function>>,
+    g: &Function,
+    single_valued: &FxHashSet<RcLocal>,
+    captures: &std::rc::Rc<crate::deinline_safety::CaptureSafety>,
+    lines: Option<&std::rc::Rc<Evidence>>,
+    pure: Option<&std::rc::Rc<fold::PureHelpers>>,
+) -> Result<Vec<Target>, HelperAnalysis> {
+    let f_local = f_local.clone();
+    let Gated { body, returns, kind, falls_off, pat, cps_loop_return, loop_exit_at, evidence, inlined } = helper_gate(&f_local, g, lines)?;
     // Written params (see `Target::written_params`) are matched as callee
     // locals: the site materialises them as `local L = ARG` copies, or
     // coalesced them into a dead caller local (`absorb_arguments`).
-    let mut body_written: FxHashSet<RcLocal> = FxHashSet::default();
-    collect_written(&g.body.0, &mut body_written);
-    let written_params: Vec<RcLocal> = g
-        .parameters
-        .iter()
-        .filter(|p| body_written.contains(*p))
-        .cloned()
+    #[derive(Default)]
+    struct Usage { read: bool, written: bool }
+
+    // Inspect the original helper, including nested closures. Normalizing
+    // the pattern may remove a parameter read. Only parameters are queried.
+    let mut usage: FxHashMap<_, _> = g.parameters.iter()
+        .map(|parameter| (parameter.stable_id(), Usage::default()))
         .collect();
-    let params: FxHashSet<RcLocal> = g
-        .parameters
-        .iter()
-        .filter(|p| !body_written.contains(*p))
-        .cloned()
-        .collect();
-    // F6a: parameters the body never READS. Build the read-set in ONE pass over
-    // the RAW body (`g.body.0`) — O(body + params), not a per-param re-traversal,
-    // and over the body the helper ACTUALLY runs, which decouples F6a soundness
-    // from canon's drop-semantics (canon only ever removes read-free statements,
-    // so this yields the identical set today, but is self-evidently correct even
-    // if canon ever changes). `collect_reads` also enters the bodies of the
-    // closures `body_unsafe` admits, so a read there counts too.
-    //
-    // A WRITTEN param needs no special case: it appears in the body as an
-    // `LValue::Local(p)`, which `unify_local`'s param-identity branch forces the
-    // candidate to write through the *same* callee local — impossible at the call
-    // site (the caller writes a different register), so the whole match fails in
-    // `unify_block` BEFORE `try_unify_site`'s args loop. That holds whether or not
-    // the param is also read: a pure write-only `p = X` IS classified unread here
-    // (it has zero reads), but it can still never receive a wrong `nil`, because
-    // the site is refused upstream.
-    let mut body_reads: FxHashSet<RcLocal> = FxHashSet::default();
-    collect_reads(&g.body.0, &mut body_reads);
-    let unread: FxHashSet<RcLocal> = g
-        .parameters
-        .iter()
-        .filter(|p| !body_reads.contains(*p))
-        .cloned()
-        .collect();
+    if !usage.is_empty() {
+        local_queries::visit::<true, true>(&g.body.0, &mut |kind, local| {
+            if let Some(entry) = usage.get_mut(&local.stable_id()) {
+                match kind {
+                    local_queries::Access::Read => entry.read = true,
+                    local_queries::Access::Write => entry.written = true,
+                }
+            }
+        });
+    }
+    let mut written_params = Vec::new();
+    let mut params = FxHashSet::default();
+    let mut unread = FxHashSet::default();
+    for parameter in &g.parameters {
+        let access = &usage[&parameter.stable_id()];
+        if access.written {
+            written_params.push(parameter.clone());
+        } else {
+            params.insert(parameter.clone());
+        }
+        if !access.read {
+            unread.insert(parameter.clone());
+        }
+    }
     // §8 + P6: a Value target whose canon'd body is `<K leading non-branch
     // callee statements> ; <value branch>` is matched at the call site with the
     // RESULT-register decl INTERPOSED after those K leading statements (those
@@ -13153,7 +13932,7 @@ fn analyze_helper(
         .map(|raw| (canon(&raw), raw))
         .filter(|(pattern, _)| !pattern.is_empty() && !block_has_return(pattern))
         .map(|(pattern, raw)| {
-            let below_floor = anchor_score(&pattern, &g.parameters) < 2;
+            let below_floor = below_anchor_floor(&pattern, &g.parameters, 0);
             (pattern, raw, below_floor)
         })
         .filter(|&(_, _, below_floor)| !below_floor || inlined);
@@ -13179,7 +13958,7 @@ fn analyze_helper(
     target.returns = returns;
     target.identity_params = identity_params;
     target.single_valued = single_valued.contains(&f_local);
-    target.hosted = hosted_pattern(&target);
+    target.hosted = can_host_value(&target);
     // The outer local every leaf returns, if one.
     let returns_cell = match leaves.split_first() {
         Some((RValue::Local(cell), rest))
@@ -13199,7 +13978,10 @@ fn analyze_helper(
         evidence: evidence || below_floor,
         ..common.target(TKind::Void, pattern, &raw)
     });
-    let variants = specialization_variants(&target, &common, &body);
+    let mut variants = specialization_variants(&target, &common, &body);
+    if inlined {
+        variants.extend(compared::variants(&target, &common, &body));
+    }
     // The copies evaluated in place that only the size floors refuse are
     // matched where line info shows copies, by a twin of the target.
     let hosted_twin = (!evidence && inlined)
@@ -13208,10 +13990,10 @@ fn analyze_helper(
             twin.evidence = true;
             twin.hosted_only = true;
             twin.single_valued = target.single_valued;
-            twin.hosted = hosted_pattern(&twin);
+            twin.hosted = can_host_value(&twin);
             twin
         })
-        .filter(|twin| twin.hosted.is_some());
+        .filter(|twin| twin.hosted);
     // A select returning a call, evaluated in place where one value is
     // taken (`p / (not c and 1 or part:GetScale())`), by a twin returning
     // its `and`/`or` form: not `single_valued`, [`hosted_spread`] takes no
@@ -13230,20 +14012,22 @@ fn analyze_helper(
             twin.evidence = target.evidence;
             twin.hosted_only = twin.pat.len() == 1;
             twin.select_truthy = truthy;
-            twin.hosted = hosted_pattern(&twin);
+            twin.hosted = can_host_value(&twin);
             twin
         })
-        .filter(|twin| !twin.hosted_only || twin.hosted.is_some());
+        .filter(|twin| !twin.hosted_only || twin.hosted);
     // Copies whose constant arguments Luau folded match a variant of their
     // own, which line evidence admits.
     let folded = g.bytecode_proto_id.is_some_and(|proto| lines.is_some_and(|lines| lines.copies.constants_in_copies_anywhere(proto)));
     let fold_twin = pure.and_then(|pure| fold_variant(&target, &common, &body, pure, folded));
+    let collapsed = pure.filter(|_| folded).map(|pure| collapsed::variants(&target, &common, &body, pure)).unwrap_or_default();
     let mut found = vec![target];
     found.extend(discard_target);
     found.extend(variants);
     found.extend(hosted_twin);
     found.extend(select_twin);
     found.extend(fold_twin);
+    found.extend(collapsed);
     Ok(found)
 }
 
@@ -13283,7 +14067,7 @@ fn fold_variant(t: &Target, common: &TargetCommon, raw: &[Statement], pure: &std
     fn block_folds(stmts: &[Statement], t: &Target, pure: &fold::PureHelpers, roots: &[RValue], folded: bool) -> bool {
         stmts.iter().any(|statement| {
             !visit_stmt_rvalues(statement, &mut |value| !folds(value, t, pure, roots, folded))
-                || nested_blocks(statement).iter().any(|block| block_folds(&block.lock().0, t, pure, roots, folded))
+                || nested_blocks(statement).any(|block| block_folds(&block.lock().0, t, pure, roots, folded))
         })
     }
     if !block_folds(&t.pat, t, pure, &roots, folded) {
@@ -13304,7 +14088,7 @@ fn fold_variant(t: &Target, common: &TargetCommon, raw: &[Statement], pure: &std
     variant.fold = Some(pure.clone());
     variant.folds_truth = folds_truth;
     variant.fold_roots = roots;
-    variant.hosted = hosted_pattern(&variant);
+    variant.hosted = can_host_value(&variant);
     Some(variant)
 }
 
@@ -13371,34 +14155,16 @@ fn specialization_variants(t: &Target, common: &TargetCommon, raw: &[Statement])
     }
     let mut variants = Vec::new();
     for param in &t.truth_params {
-        let specialize = |truth: InferredTruth| {
-            // `canon` deep-copies every block-bearing statement, avoiding
-            // mutation of the recovered function body's shared Arcs.
-            let mut specialized = t.canon_pat();
-            specialize_block(&mut specialized, &FxHashMap::from_iter([(param.clone(), RValue::Literal(truth.literal()))]));
-            canon(&specialized)
-        };
-        // A flag passed last that only switches extra work on, where `nil`
-        // specializes the body alike, is left out ([`omittable`]).
-        let falsy = if t.optional_params.contains(param) {
-            InferredTruth::Nil
-        } else if omittable(t, param)
-            && crate::factor_common_tails::block_alpha_eq(&specialize(InferredTruth::False), &specialize(InferredTruth::Nil))
-        {
-            InferredTruth::Omitted
-        } else {
-            InferredTruth::False
-        };
         let mut shapes: Vec<(InferredTruth, Vec<Statement>, bool)> = Vec::new();
-        for truth in [InferredTruth::True, falsy] {
-            let specialized = specialize(truth);
+        for truth in [InferredTruth::True, falsy_truth(t, param)] {
+            let specialized = specialized_pattern(t, param, truth);
             let changed = match t.kind {
                 TKind::Value => specialized.len() != t.pat.len() && value_leaf_shape(&specialized),
                 TKind::Void => specialized.len() > t.pat.len() && !block_has_return(&specialized),
             };
             // Below the floor, a variant needs line evidence too.
             if changed {
-                let below_floor = anchor_score(&specialized, &t.param_order) < 2;
+                let below_floor = below_anchor_floor(&specialized, &t.param_order, 0);
                 if !below_floor || inlined {
                     shapes.push((truth, specialized, below_floor));
                 }
@@ -13425,6 +14191,33 @@ fn specialization_variants(t: &Target, common: &TargetCommon, raw: &[Statement])
         }
     }
     variants
+}
+
+/// `t`'s pattern as Luau compiles it for the constant `truth` of `param`.
+fn specialized_pattern(t: &Target, param: &RcLocal, truth: InferredTruth) -> Vec<Statement> {
+    // `canon` deep-copies every block-bearing statement, avoiding
+    // mutation of the recovered function body's shared Arcs.
+    let mut specialized = canon(&t.pat);
+    specialize_block(&mut specialized, &FxHashMap::from_iter([(param.clone(), RValue::Literal(truth.literal()))]));
+    canonical::detached(specialized, true)
+}
+
+/// The false value a variant passes for `param`. A flag passed last that
+/// only switches extra work on, where `nil` specializes the body alike, is
+/// left out ([`omittable`]).
+fn falsy_truth(t: &Target, param: &RcLocal) -> InferredTruth {
+    if t.optional_params.contains(param) {
+        InferredTruth::Nil
+    } else if omittable(t, param)
+        && crate::factor_common_tails::block_alpha_eq(
+            &specialized_pattern(t, param, InferredTruth::False),
+            &specialized_pattern(t, param, InferredTruth::Nil),
+        )
+    {
+        InferredTruth::Omitted
+    } else {
+        InferredTruth::False
+    }
 }
 
 /// The facts a helper's targets share, whatever pattern each matches.
@@ -13496,8 +14289,11 @@ impl TargetCommon<'_> {
             specializable,
             specialized_floor,
             truth_params,
+            type_tested: Default::default(),
+            shape: Default::default(),
             optional_params,
             specializations: Default::default(),
+            through: Default::default(),
             falls_off: false,
             cps_loop_return: false,
             loop_exit_at: None,
@@ -13507,9 +14303,10 @@ impl TargetCommon<'_> {
             assigns: false,
             returns_parameter: None,
             single_valued: false,
-            hosted: None,
+            hosted: false,
             returns_cell: None,
             inferred: None,
+            compared: None,
             private_closures,
             orphan: None,
             earlier_body: false,
@@ -13522,11 +14319,9 @@ impl TargetCommon<'_> {
             own_lines: self.own_lines,
             select_truthy: Vec::new(),
             folds_truth: false,
+            constant_params: Vec::new(),
             captures: self.captures.clone(),
             search: Default::default(),
-            canon_pat: Default::default(),
-            tested_params: Default::default(),
-            own_literals: Default::default(),
         }
     }
 }
@@ -13684,29 +14479,52 @@ fn discard_body(stmts: &[Statement]) -> Option<Vec<Statement>> {
     Some(out)
 }
 
+/// `body` returning only the first of what its returns give, where the
+/// others are locals or constants: a copy Luau inlined for one result
+/// evaluates nothing else. `None` where no return gives more.
+fn first_values_returned(body: &[Statement]) -> Option<Vec<Statement>> {
+    fn truncate(block: &mut [Statement], changed: &mut bool) -> bool {
+        block.iter_mut().all(|statement| {
+            if let Statement::Return(ret) = statement && ret.values.len() > 1 {
+                if !ret.values[1..].iter().all(|value| matches!(value, RValue::Local(_) | RValue::Literal(_))) { return false; }
+                ret.values.truncate(1);
+                *changed = true;
+                return true;
+            }
+            let mut fine = true;
+            crate::functions::child_blocks(statement, &mut |child| fine = fine && truncate(&mut child.0, changed));
+            fine
+        })
+    }
+    let mut copy = crate::simplify_gotos::deep_clone_block(&Block(body.to_vec())).0;
+    let mut changed = false;
+    (truncate(&mut copy, &mut changed) && changed).then_some(copy)
+}
+
 /// Decide the return shape: `Void` (no value returns), `Value` (single scalar
 /// value on every path), or refuse (`None`) for multi-return, mixed void/value,
 /// a non-scalar value (call/method/vararg/select — arity unprovable), or a body
 /// whose value returns are not all terminal leaves after canonicalization.
 /// With the flag `Target::falls_off`: a value function that may also return
 /// nothing is matched as [`returning_nil`] of its body.
-fn classify_returns(body: &[Statement]) -> Option<(TKind, bool)> {
+/// The canonical pattern comes with it.
+fn classify_returns(body: &[Statement]) -> Option<(TKind, bool, Vec<Statement>)> {
     let mut has_void = false;
     let mut has_value = false;
     if returns_bad(body, &mut has_void, &mut has_value) {
         return None;
     }
     if !has_value {
-        return Some((TKind::Void, false));
+        return Some((TKind::Void, false, canon(body)));
     }
     if !has_void {
         let pattern = canon(body);
         if value_leaf_shape(&pattern) || loop_return_split(&pattern).is_some() || loop_exit_shape(&pattern) {
-            return Some((TKind::Value, false));
+            return Some((TKind::Value, false, pattern));
         }
     }
     let filled = canon(&returning_nil(body));
-    (value_leaf_shape(&filled) || loop_return_split(&filled).is_some()).then_some((TKind::Value, true))
+    (value_leaf_shape(&filled) || loop_return_split(&filled).is_some()).then_some((TKind::Value, true, filled))
 }
 
 /// What a value return from inside a loop counts toward the anchor floor
@@ -13747,9 +14565,10 @@ fn loop_return_split(pattern: &[Statement]) -> Option<usize> {
 ///   parameters the body never writes, which hand back the arguments
 ///   (`return names, list` -> `local names = toNames(children)`);
 /// * no other `return`, so every call reaches this one;
-/// * no closure of the body captures the locals. A captured one is shared
-///   with the caller's code at the site, but a snapshot after a call, so a
-///   later write to it would be seen differently.
+/// * no closure of the body captures a local it writes later
+///   ([`shares_cell`]). A captured one is shared with the caller's code at
+///   the site, but a snapshot after a call, so a later write to it would be
+///   seen differently.
 fn local_tuple_return<'a>(body: &'a [Statement], parameters: &[RcLocal]) -> Option<(&'a [Statement], Vec<RcLocal>)> {
     let (Statement::Return(ret), rest) = body.split_last()? else {
         return None;
@@ -13788,10 +14607,31 @@ fn local_tuple_return<'a>(body: &'a [Statement], parameters: &[RcLocal]) -> Opti
                 if a.prefix && a.left.iter().any(|l| matches!(l, LValue::Local(x) if x == local)))
         })
     };
-    if !returned.iter().all(declared) || closures_capture_any(rest, &returned) {
+    if !returned.iter().all(declared) || returned.iter().any(|local| shares_cell(rest, local)) {
         return None;
     }
     Some((rest, returned))
+}
+
+/// Whether a closure of `body` captures its local `local`, which some code
+/// of it writes after its declaration: a site's closures would share the
+/// caller's local, where a call's keep the helper's. One written once reads
+/// alike ([`finish_unified`] checks the site's).
+fn shares_cell(body: &[Statement], local: &RcLocal) -> bool {
+    let declares = |statement: &Statement| matches!(statement, Statement::Assign(assign)
+        if assign.prefix && assign.left.iter().any(|left| left.as_local() == Some(local)));
+    closures_capture_any(body, std::slice::from_ref(local))
+        && body.iter().any(|statement| {
+            let mut written = FxHashSet::default();
+            if declares(statement) {
+                let Statement::Assign(assign) = statement else { unreachable!() };
+                // `local a, b = f(), function() a = 1 end` sees no `a`.
+                assign.right.iter().for_each(|value| collect_written_in_closures(value, &mut written));
+                return written.contains(local) || assign.right.is_empty();
+            }
+            collect_written(std::slice::from_ref(statement), &mut written);
+            written.contains(local)
+        })
 }
 
 /// Whether a closure created by `stmts` captures one of `locals`. A closure
@@ -14067,10 +14907,7 @@ pub(crate) fn body_unsafe(stmts: &[Statement]) -> bool {
         // bytecode prototype id. `unify_closure` additionally proves the ordered
         // capture modes and mapped upvalues. Synthetic/unknown closures remain
         // refused; structural identity guessing would be unsound.
-        if stmt_rvalues(s)
-            .iter()
-            .any(|rv| rvalue_has_unproven_closure(rv))
-        {
+        if !visit_stmt_rvalues(s, &mut |rv| !rvalue_has_unproven_closure(rv)) {
             return true;
         }
         match s {
@@ -14177,44 +15014,7 @@ pub(crate) fn collect_declared_locals(stmts: &[Statement], out: &mut FxHashSet<R
 }
 
 pub(crate) fn collect_written(stmts: &[Statement], out: &mut FxHashSet<RcLocal>) {
-    for s in stmts {
-        match s {
-            Statement::Assign(a) => {
-                for l in &a.left {
-                    if let LValue::Local(x) = l {
-                        out.insert(x.clone());
-                    }
-                }
-            }
-            Statement::NumericFor(nf) => {
-                out.insert(nf.counter.clone());
-                collect_written(&nf.block.lock().0, out);
-            }
-            Statement::GenericFor(gf) => {
-                for x in &gf.res_locals {
-                    out.insert(x.clone());
-                }
-                collect_written(&gf.block.lock().0, out);
-            }
-            Statement::SetList(sl) => {
-                out.insert(sl.object_local.clone());
-            }
-            Statement::If(f) => {
-                collect_written(&f.then_block.lock().0, out);
-                collect_written(&f.else_block.lock().0, out);
-            }
-            Statement::While(w) => collect_written(&w.block.lock().0, out),
-            Statement::Repeat(r) => collect_written(&r.block.lock().0, out),
-            _ => {}
-        }
-        // also any writes performed inside closures in this statement's rvalues
-        // (a closure that captures and writes an upvalue) — by `RcLocal` identity
-        // these are the same locals after `link_upvalues`.
-        visit_stmt_rvalues(s, &mut |rv| {
-            collect_written_in_closures(rv, out);
-            true
-        });
-    }
+    local_queries::visit::<false, true>(stmts, &mut |_, local| { out.insert(local.clone()); });
 }
 
 /// The locals evaluating `value` reads the values of: a closure captures by
@@ -14243,56 +15043,7 @@ fn reads_on_evaluation(value: &RValue) -> Vec<&RcLocal> {
 }
 
 fn collect_written_in_closures(rv: &RValue, out: &mut FxHashSet<RcLocal>) {
-    match rv {
-        RValue::Closure(c) => collect_written(&c.function.0.lock().body.0, out),
-        RValue::Call(c) => {
-            collect_written_in_closures(&c.value, out);
-            for a in &c.arguments {
-                collect_written_in_closures(a, out);
-            }
-        }
-        RValue::MethodCall(m) => {
-            collect_written_in_closures(&m.value, out);
-            for a in &m.arguments {
-                collect_written_in_closures(a, out);
-            }
-        }
-        RValue::Index(i) => {
-            collect_written_in_closures(&i.left, out);
-            collect_written_in_closures(&i.right, out);
-        }
-        RValue::Unary(u) => collect_written_in_closures(&u.value, out),
-        RValue::Binary(b) => {
-            collect_written_in_closures(&b.left, out);
-            collect_written_in_closures(&b.right, out);
-        }
-        RValue::Table(t) => {
-            for (k, val) in &t.0 {
-                if let Some(k) = k {
-                    collect_written_in_closures(k, out);
-                }
-                collect_written_in_closures(val, out);
-            }
-        }
-        RValue::Select(Select::Call(c)) => {
-            collect_written_in_closures(&c.value, out);
-            for a in &c.arguments {
-                collect_written_in_closures(a, out);
-            }
-        }
-        RValue::Select(Select::MethodCall(m)) => {
-            collect_written_in_closures(&m.value, out);
-            for a in &m.arguments {
-                collect_written_in_closures(a, out);
-            }
-        }
-        RValue::IfExpression(e) => {
-            collect_written_in_closures(&e.condition, out);
-            collect_written_in_closures(&e.then_value, out);
-            collect_written_in_closures(&e.else_value, out);
-        }
-        _ => {}
-    }
+    local_queries::visit_closures::<false, true>(rv, &mut |_, local| { out.insert(local.clone()); });
 }
 
 /// How specific a helper's pattern is: its fixed names
@@ -14301,13 +15052,28 @@ fn collect_written_in_closures(rv: &RValue, out: &mut FxHashSet<RcLocal>) {
 /// with itself, like a global; a parameter or a local of the body binds to
 /// anything.
 fn anchor_score(pattern: &[Statement], parameters: &[RcLocal]) -> usize {
-    let mut used = FxHashSet::default();
-    collect_reads(pattern, &mut used);
-    collect_written(pattern, &mut used);
+    anchors_in_block(pattern) + outer_anchors(pattern, parameters)
+}
+
+/// Ordinary matching only needs the threshold. Preserve the full score in
+/// the diagnostic above, without building sets for an already specific body.
+fn below_anchor_floor(pattern: &[Statement], parameters: &[RcLocal], bonus: usize) -> bool {
+    if bonus >= 2 { return false; }
+    let fixed = bonus + anchors_in_block(pattern);
+    fixed < 2 && fixed + outer_anchors(pattern, parameters) < 2
+}
+
+fn outer_anchors(pattern: &[Statement], parameters: &[RcLocal]) -> usize {
     let mut own = FxHashSet::default();
     collect_declared_locals(pattern, &mut own);
-    let outer = used.iter().filter(|l| !own.contains(*l) && !parameters.contains(l)).count();
-    anchors_in_block(pattern) + outer
+    own.extend(parameters.iter().cloned());
+    let mut outer = FxHashSet::default();
+    local_queries::visit::<true, true>(pattern, &mut |_, local| {
+        if !own.contains(local) {
+            outer.insert(local.stable_id());
+        }
+    });
+    outer.len()
 }
 
 fn anchors_in_block(stmts: &[Statement]) -> usize {
@@ -14318,77 +15084,33 @@ fn anchors_in_block(stmts: &[Statement]) -> usize {
     n
 }
 
-// Instrumentation only: count rvalue nodes + nested statements in a pattern stmt.
+/// Search charges include nested statement blocks and expression children.
+/// Visiting in place avoids allocating a child list at every expression.
 pub(crate) fn dbg_stmt_node_count(s: &Statement) -> usize {
-    let mut n = 1usize;
-    crate::deinline::visit_stmt_rvalues(s, &mut |rv| {
-        n += dbg_rvalue_node_count(rv);
+    let mut nodes = 1;
+    visit_stmt_rvalues(s, &mut |value| {
+        nodes += dbg_rvalue_node_count(value);
         true
     });
-    match s {
-        Statement::If(f) => {
-            n += f
-                .then_block
-                .lock()
-                .0
-                .iter()
-                .map(dbg_stmt_node_count)
-                .sum::<usize>();
-            n += f
-                .else_block
-                .lock()
-                .0
-                .iter()
-                .map(dbg_stmt_node_count)
-                .sum::<usize>();
-        }
-        Statement::While(w) => {
-            n += w
-                .block
-                .lock()
-                .0
-                .iter()
-                .map(dbg_stmt_node_count)
-                .sum::<usize>()
-        }
-        Statement::Repeat(r) => {
-            n += r
-                .block
-                .lock()
-                .0
-                .iter()
-                .map(dbg_stmt_node_count)
-                .sum::<usize>()
-        }
-        Statement::NumericFor(nf) => {
-            n += nf
-                .block
-                .lock()
-                .0
-                .iter()
-                .map(dbg_stmt_node_count)
-                .sum::<usize>()
-        }
-        Statement::GenericFor(gf) => {
-            n += gf
-                .block
-                .lock()
-                .0
-                .iter()
-                .map(dbg_stmt_node_count)
-                .sum::<usize>()
-        }
-        _ => {}
+    for block in nested_blocks(s) {
+        nodes += block.lock().0.iter().map(dbg_stmt_node_count).sum::<usize>();
     }
-    n
+    nodes
 }
 
-fn dbg_rvalue_node_count(rv: &RValue) -> usize {
-    1 + rv
-        .rvalues()
-        .iter()
-        .map(|c| dbg_rvalue_node_count(c))
-        .sum::<usize>()
+fn dbg_rvalue_node_count(value: &RValue) -> usize {
+    let mut nodes = 1;
+    #[cfg(debug_assertions)]
+    let mut reference = value.rvalues().into_iter();
+    value.visit_rvalues(&mut |child| {
+        #[cfg(debug_assertions)]
+        debug_assert!(reference.next().is_some_and(|old| std::ptr::eq(old, child)));
+        nodes += dbg_rvalue_node_count(child);
+        true
+    });
+    #[cfg(debug_assertions)]
+    debug_assert!(reference.next().is_none());
+    nodes
 }
 
 fn anchors_in_stmt(s: &Statement, n: &mut usize) {
@@ -14541,3 +15263,5252 @@ pub(crate) fn anchors_in_rvalue(rv: &RValue, n: &mut usize) {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Break, Closure, Comment, Empty, ForOrigin, ForPrepKind, Function, Global, Index, Local,
+        VmProfileId,
+    };
+    use by_address::ByAddress;
+    use parking_lot::Mutex;
+    use rustc_hash::FxHashSet;
+
+    // Original owned-input implementation, retained as an independent oracle.
+    fn unguard_reference(mut stmts: Vec<Statement>) -> Vec<Statement> {
+        let mut out: Vec<Statement> = Vec::new();
+        let mut i = 0;
+        while i < stmts.len() {
+            if let Statement::If(f) = &stmts[i] {
+                // A guard may do work before returning:
+                // `if cond then PREFIX; return [X] end; REST`.  Re-nest the shared
+                // continuation into the exact structured form produced at inlined
+                // sites: `if not cond then REST else PREFIX; return X end`.  For a
+                // void return the terminal return is omitted; tail fall-through is
+                // equivalent and `PREFIX` remains in the else arm.
+                let guard: Option<(Vec<Statement>, Option<RValue>)> = {
+                    let then = f.then_block.lock();
+                    let els = f.else_block.lock();
+                    if els.0.is_empty() {
+                        match then.0.split_last() {
+                            Some((Statement::Return(r), prefix)) if r.values.is_empty() => {
+                                Some((prefix.to_vec(), None))
+                            }
+                            Some((Statement::Return(r), prefix)) if r.values.len() == 1 => {
+                                Some((prefix.to_vec(), Some(r.values[0].clone())))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((mut early_prefix, ret_val)) = guard {
+                    if i + 1 < stmts.len() {
+                        let cond = f.condition.clone();
+                        let suffix: Vec<Statement> = stmts.split_off(i + 1);
+                        let folded = unguard_reference(suffix);
+                        if let Some(x) = ret_val {
+                            early_prefix.push(Statement::Return(Return::new(vec![x])));
+                        }
+                        out.push(Statement::If(If::new(
+                            negate_canon(cond),
+                            Block(folded),
+                            Block(early_prefix),
+                        )));
+                        return out;
+                    }
+                } else if i + 1 < stmts.len() && is_open_guard(f) {
+                    let suffix: Vec<Statement> = stmts.split_off(i + 1);
+                    let folded = unguard_reference(suffix);
+                    out.extend(graft(vec![stmts[i].clone()], folded));
+                    return out;
+                }
+            }
+            out.push(stmts[i].clone());
+            i += 1;
+        }
+        out
+    }
+
+
+    fn local(name: &str) -> RcLocal {
+        RcLocal::new(Local::new(Some(name.to_string())))
+    }
+
+    fn global(name: &str) -> RValue {
+        RValue::Global(Global::from(name))
+    }
+
+    #[test]
+    fn speculative_moves_and_rollbacks_match_fresh_liveness_and_windows() {
+        let a = local("a");
+        let b = local("b");
+        let c = local("c");
+        let original = vec![
+            assign_local(&a, number(1.0), true),
+            assign_local(&b, local_value(&a), true),
+            assign_local(&c, local_value(&b), true),
+            if_stmt(global("ok"), vec![assign_local(&b, local_value(&c), false)], vec![]),
+            assign_local(&a, number(4.0), false),
+            return_one(local_value(&c)),
+        ];
+        for count in 1..=3 {
+            for from in 0..=original.len() - count {
+                for to in 0..=original.len() - count {
+                    let mut stmts = original.clone();
+                    let mut reference = original.clone();
+                    let mut cache = CanonCache::default();
+                    let mut live = Liveness::default();
+                    live.index = Some(build_last_occ(&stmts, 0));
+                    cache.windows.get(&stmts, 0, stmts.len(), || true);
+                    for (src, dst) in [(from, to), (to, from)] {
+                        let moved: Vec<_> = reference.drain(src..src + count).collect();
+                        reference.splice(dst..dst, moved);
+                        move_declarations(&mut stmts, src, dst, count, &mut cache, &mut live);
+                        // If::eq rejects even the same branch. Compare the tree
+                        // snapshots as in the canonical window tests below.
+                        assert_eq!(format!("{stmts:?}"), format!("{reference:?}"));
+                        assert_eq!(live.index.as_ref().unwrap(), &build_last_occ(&reference, 0));
+                        for start in 0..stmts.len() {
+                            let cached = cache.windows.get(&stmts, start, stmts.len() - start, || true);
+                            assert_eq!(format!("{cached:?}"), format!("{:?}", canon(&reference[start..])));
+                        }
+                    }
+                    assert_eq!(format!("{stmts:?}"), format!("{original:?}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duplicated_return_guard_checks_all_declarations_before_rebuilding_the_window() {
+        let held = local("held");
+        for location in 0..=4 {
+            let read = || return_one(local_value(&held));
+            let write = |here| if location == here {
+                assign_local(&held, number(1.0), true)
+            } else {
+                print_x()
+            };
+            let candidate = vec![
+                write(1),
+                if_stmt(global("condition"), vec![write(2), read()], vec![]),
+                if_stmt(global("other"), vec![write(3)], vec![]),
+                write(4), read(),
+            ];
+            let result = guarded_tail(&candidate, 0);
+            assert_eq!(result.is_some(), location == 0, "{location}");
+            if let Some((window, last)) = result {
+                assert!(std::ptr::eq(last, candidate.last().unwrap().as_return().unwrap()));
+                let split = window.last().unwrap().as_if().unwrap();
+                assert_eq!(split.then_block.lock().len(), 1);
+                assert_eq!(split.else_block.lock().len(), 2);
+            }
+        }
+        let differing = vec![
+            if_stmt(global("condition"), vec![return_one(number(-0.0))], vec![]),
+            print_x(), return_one(number(0.0)),
+        ];
+        assert!(guarded_tail(&differing, 0).is_none());
+    }
+
+    #[test]
+    fn joined_guard_keeps_test_order_and_every_alternative() {
+        let leaf = |v| vec![Statement::Return(Return::new(vec![number(v)]))];
+        let branch = if_stmt(global("c"), leaf(0.0), leaf(3.0));
+        assert!(guard_chain(branch.as_if().unwrap()).is_none());
+        let branch = if_stmt(global("b"), vec![branch], leaf(2.0));
+        let branch = if_stmt(global("a"), vec![branch], leaf(1.0));
+        let (test, body, others) = guard_chain(branch.as_if().unwrap()).unwrap();
+        let expected = bin(global("a"), BinaryOperation::And, bin(global("b"), BinaryOperation::And, global("c")));
+        assert!(rvalue_exact_eq(&test, &expected));
+        assert_eq!(body, leaf(0.0));
+        assert_eq!(others, vec![leaf(1.0), leaf(2.0), leaf(3.0)]);
+    }
+
+    fn string(value: &str) -> RValue {
+        RValue::Literal(Literal::String(value.as_bytes().to_vec()))
+    }
+
+    fn number(value: f64) -> RValue {
+        RValue::Literal(Literal::Number(value))
+    }
+
+    fn local_value(local: &RcLocal) -> RValue {
+        RValue::Local(local.clone())
+    }
+
+    fn add_one(local: &RcLocal) -> RValue {
+        RValue::Binary(Binary::new(
+            local_value(local),
+            number(1.0),
+            BinaryOperation::Add,
+        ))
+    }
+
+    fn assign_local(local: &RcLocal, value: RValue, prefix: bool) -> Statement {
+        Statement::Assign(Assign {
+            node_origin: Default::default(),
+            left: vec![LValue::Local(local.clone())],
+            right: vec![value],
+            prefix,
+            parallel: false, compound: false,
+        })
+    }
+
+    fn return_one(value: RValue) -> Statement {
+        Statement::Return(Return::new(vec![value]))
+    }
+
+    fn print_x() -> Statement {
+        Statement::Call(Call::new(global("print"), vec![string("x")]))
+    }
+
+    #[test]
+    fn stable_capture_snapshot_normalization_recovers_helper_calls() {
+        let (events, note, label) = (local("events"), local("note"), local("label"));
+        let snapshot = RcLocal::default();
+        let insert = |table: &RcLocal, value| Statement::Call(Call::new(
+            Index::new(global("table"), string("insert")).into(), vec![table.clone().into(), value]));
+        let mut declaration = helper_with(&note, std::slice::from_ref(&label), vec![
+            assign_local(&snapshot, events.clone().into(), true),
+            global_call("before", vec![]).into(),
+            insert(&snapshot, label.clone().into()),
+            global_call("after", vec![]).into(),
+        ]);
+        declaration.as_assign_mut().unwrap().right[0].as_closure_mut().unwrap()
+            .upvalues.push(Upvalue::Ref(events.clone()));
+        let mut body = Block(vec![
+            assign_local(&events, Table::default().into(), true), declaration,
+            global_call("before", vec![]).into(), insert(&events, string("entry")),
+            global_call("after", vec![]).into(),
+        ]);
+        deinline(&mut body);
+        let output = body.to_string();
+        assert!(output.contains("note(\"entry\") -- inferred equivalent call"), "{output}");
+        assert_eq!(count_local_reads(&body.0, &snapshot), 0);
+    }
+
+    #[test]
+    fn stable_capture_snapshot_normalization_keeps_import_and_effect_order() {
+        let (source, alias, callee, helper) = (local("source"), local("v"), local("callee"), local("helper"));
+        let mut declaration = helper_decl(&helper, vec![
+            assign_local(&alias, source.clone().into(), true),
+            assign_local(&callee, Index::new(global("table"), string("insert")).into(), true),
+            global_call("change", vec![]).into(),
+            Call::new(callee.clone().into(), vec![alias.clone().into(), string("entry")]).into(),
+        ]);
+        declaration.as_assign_mut().unwrap().right[0].as_closure_mut().unwrap()
+            .upvalues.push(Upvalue::Ref(source.clone()));
+        let mut body = Block(vec![assign_local(&source, Table::default().into(), true), declaration]);
+        let captures = crate::deinline_safety::CaptureSafety::new(&body);
+        assert!(normalize_stable_capture_snapshots(&mut body, &captures));
+        let output = body.to_string();
+        assert!(!output.contains("local v ="), "{output}");
+        assert!(output.find("local callee = table.insert").unwrap() < output.find("change()").unwrap(), "{output}");
+        assert!(output.contains("callee(source, \"entry\")"), "{output}");
+        let captures = crate::deinline_safety::CaptureSafety::new(&body);
+        assert!(!normalize_stable_capture_snapshots(&mut body, &captures));
+    }
+
+    #[test]
+    fn stable_closure_snapshot_normalization_recovers_helper_calls() {
+        for (shared, orphan) in [(false, false), (true, false), (false, true)] {
+            let (events, refresh, target, first, second) =
+                (local("events"), local("refresh"), local("target"), local("first"), local("second"));
+            let snapshot = RcLocal::default();
+            let literal = |target: &RcLocal, event_capture| closure_of(73, shared,
+                vec![Upvalue::Copy(target.clone()), event_capture], vec![return_one(bin(
+                    target.clone().into(), BinaryOperation::Concat,
+                    RValue::Unary(Unary { node_origin: Default::default(), value: Box::new(events.clone().into()),
+                        operation: UnaryOperation::Length }),
+                ))]);
+            let insert = |value| Statement::Call(Call::new(
+                Index::new(global("table"), string("insert")).into(), vec![events.clone().into(), value]));
+            let mut closure = literal(&target, Upvalue::Ref(events.clone()));
+            closure.as_closure_mut().unwrap().node_origin = crate::node_origins::Origin::synthesized("closure_snapshot_fixture");
+            let child = closure.as_closure().unwrap().function.clone();
+            let child_before = child.lock().body.to_string();
+            let mut call = insert(snapshot.clone().into());
+            call.as_call_mut().unwrap().reconstruction_event = 73;
+            let mut declaration = helper_with(&refresh, std::slice::from_ref(&target), vec![
+                assign_local(&snapshot, closure, true), call,
+            ]);
+            let helper = declaration.as_assign_mut().unwrap().right[0].as_closure_mut().unwrap();
+            helper.upvalues.push(Upvalue::Ref(events.clone()));
+            let function = helper.function.clone();
+            let mut orphans = Vec::new();
+            let mut body = Block(vec![assign_local(&events, Table::default().into(), true)]);
+            if orphan { orphans.push((refresh.clone(), helper.clone())); }
+            else { body.0.push(declaration); }
+            for (target, value) in [(&first, "x"), (&second, "y")] {
+                body.0.push(assign_local(target, string(value), true));
+                body.0.push(insert(literal(target, Upvalue::Copy(events.clone()))));
+            }
+            deinline_with_orphans(&mut body, &mut orphans);
+            let rebuilt = body.0.iter().filter_map(Statement::as_call).filter(|call| {
+                call.rebuilt.is_some() && matches!(&*call.value, RValue::Local(local) if local == &refresh)
+            }).count();
+            assert_eq!(rebuilt, if !shared && !orphan { 2 } else { 0 }, "{body}");
+            assert_eq!(child.lock().body.to_string(), child_before);
+            let helper = function.lock();
+            if orphan {
+                assert_eq!(helper.body.len(), 2);
+            } else {
+                let [Statement::Call(call)] = helper.body.0.as_slice() else { panic!("{}", helper.body) };
+                assert_eq!(call.reconstruction_event, 73);
+                let closure = call.arguments[1].as_closure().unwrap();
+                assert!(Arc::ptr_eq(&closure.function.0, &child.0));
+                assert_eq!(closure.upvalues, vec![Upvalue::Copy(target.clone()), Upvalue::Ref(events.clone())]);
+                assert!(closure.node_origin.0.as_ref().unwrap().inlined);
+                assert_eq!(closure.function.lock().closure_constant.is_some(), shared);
+            }
+        }
+    }
+
+    #[test]
+    fn stable_closure_snapshot_normalization_preserves_unproved_snapshots() {
+        for mode in ["source_write", "closure_write", "named", "protected", "multiple_reads",
+            "multiple_writes", "captured", "intervening", "retained_helper", "incomplete"] {
+            let source = local("source");
+            let snapshot = if mode == "named" { local("callback") } else { RcLocal::default() };
+            if mode == "protected" { snapshot.0.0.lock().4.conditional_result = true; }
+            let closure = closure_of(73, false, vec![Upvalue::Copy(source.clone())],
+                vec![return_one(source.clone().into())]);
+            if mode == "retained_helper" {
+                closure.as_closure().unwrap().function.lock().retain_for_reconstruction = true;
+            }
+            let mut arguments = vec![snapshot.clone().into()];
+            if mode == "multiple_reads" { arguments.push(snapshot.clone().into()); }
+            let mut body = Block(vec![assign_local(&source, string("before"), true),
+                assign_local(&snapshot, closure, true), global_call("store", arguments).into()]);
+            match mode {
+                "source_write" => body.0.push(assign_local(&source, string("after"), false)),
+                "closure_write" => body.0.push(return_one(closure_of(74, false, vec![Upvalue::Ref(source.clone())],
+                    vec![assign_local(&source, string("after"), false)]))),
+                "multiple_writes" => body.0.push(assign_local(&snapshot, global("other"), false)),
+                "captured" => body.0.push(return_one(closure_of(74, false, vec![Upvalue::Copy(snapshot.clone())],
+                    vec![return_one(snapshot.clone().into())]))),
+                "intervening" => body.0.insert(2, global_call("change", vec![]).into()),
+                _ => {}
+            }
+            let captures = if mode == "incomplete" { crate::deinline_safety::CaptureSafety::exhausted_for_tests() }
+                else { crate::deinline_safety::CaptureSafety::new(&body) };
+            let before = body.to_string();
+            assert!(!normalize_stable_capture_snapshots(&mut body, &captures), "{mode}");
+            assert_eq!(body.to_string(), before, "{mode}");
+        }
+    }
+
+    #[test]
+    fn stable_capture_snapshot_normalization_preserves_unproved_snapshots() {
+        for mode in ["source_write", "closure_write", "copy_destination", "ref_destination",
+            "named", "protected", "multiple_reads", "multiple_writes", "import", "incomplete"] {
+            let (source, helper) = (local("source"), local("helper"));
+            let alias = if mode == "named" { local("saved") } else { RcLocal::default() };
+            if mode == "protected" { alias.0.0.lock().4.conditional_result = true; }
+            let initializer = if mode == "import" { global("external") } else { source.clone().into() };
+            let mut statements = vec![assign_local(&alias, initializer, true),
+                global_call("change", vec![]).into(), return_one(alias.clone().into())];
+            if mode == "multiple_reads" {
+                statements[2] = Return::new(vec![alias.clone().into(), alias.clone().into()]).into();
+            }
+            if mode == "multiple_writes" {
+                statements.insert(2, assign_local(&alias, string("changed"), false));
+            }
+            if mode == "closure_write" {
+                statements.insert(1, assign_local(&source, string("changed"), false));
+            }
+            if mode.ends_with("_destination") {
+                let capture = if mode == "copy_destination" { Upvalue::Copy(alias.clone()) } else { Upvalue::Ref(alias.clone()) };
+                statements[2] = return_one(Closure { node_origin: Default::default(),
+                    function: ByAddress(Arc::new(Mutex::new(Function {
+                        body: Block(vec![return_one(alias.clone().into())]), ..Function::default()
+                    }))), upvalues: vec![capture],
+                }.into());
+            }
+            let mut declaration = helper_decl(&helper, statements);
+            declaration.as_assign_mut().unwrap().right[0].as_closure_mut().unwrap()
+                .upvalues.push(Upvalue::Ref(source.clone()));
+            let mut body = Block(vec![assign_local(&source, Table::default().into(), true), declaration]);
+            if mode == "source_write" { body.0.push(assign_local(&source, Table::default().into(), false)); }
+            let captures = if mode == "incomplete" { crate::deinline_safety::CaptureSafety::exhausted_for_tests() }
+                else { crate::deinline_safety::CaptureSafety::new(&body) };
+            let before = body.to_string();
+            assert!(!normalize_stable_capture_snapshots(&mut body, &captures), "mode {mode}");
+            assert_eq!(body.to_string(), before, "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn stable_capture_snapshot_normalization_skips_shared_and_cyclic_bodies() {
+        for cyclic in [false, true] {
+            let source = local("source");
+            let snapshot = RcLocal::default();
+            let function = ByAddress(Arc::new(Mutex::new(Function {
+                body: Block(vec![assign_local(&snapshot, source.clone().into(), true),
+                    return_one(snapshot.clone().into())]), ..Function::default()
+            })));
+            let closure = Closure { node_origin: Default::default(), function: function.clone(),
+                upvalues: vec![Upvalue::Ref(source.clone())] };
+            let mut body = Block(vec![assign_local(&source, Table::default().into(), true),
+                assign_local(&local("first"), closure.clone().into(), true)]);
+            if cyclic {
+                function.lock().body.0.push(return_one(closure.clone().into()));
+            } else {
+                body.0.push(assign_local(&local("second"), closure.clone().into(), true));
+            }
+            let captures = crate::deinline_safety::CaptureSafety::new(&body);
+            assert!(captures.complete());
+            assert!(!captures.unique_function_bodies());
+            let changed = normalize_stable_capture_snapshots(&mut body, &captures);
+            let retained = matches!(&function.lock().body[0], Statement::Assign(assign)
+                if assign.left[0].as_local() == Some(&snapshot));
+            // Release the test-only self-cycle before asserting or dropping it.
+            if cyclic { function.lock().body.0.pop(); }
+            assert!(!changed && retained, "cyclic={cyclic}");
+        }
+    }
+
+    #[test]
+    fn seeded_specialization_folds_proved_imports_without_mutating_the_helper() {
+        for (same_callee, orphan) in [(false, false), (true, false), (true, true)] {
+            let (note, label, error) = (local("note"), local("label"), local("raise"));
+            let helper = helper_with(&note, std::slice::from_ref(&label), vec![
+                global_call("record", vec![label.clone().into()]).into(),
+                if_stmt(bin(global("failure"), BinaryOperation::Equal, label.clone().into()), vec![
+                    assign_local(&error, global("error"), true),
+                    Call::new(error.into(), vec![bin(string("fault:"), BinaryOperation::Concat,
+                        label.clone().into()), number(0.0)]).into(),
+                ], vec![]),
+            ]);
+            let function = helper.as_assign().unwrap().right[0].as_closure().unwrap().function.clone();
+            {
+                let mut body = function.lock();
+                let record = body.body[0].as_call_mut().unwrap();
+                record.node_origin = crate::node_origins::Origin::synthesized("specialization_fixture");
+                record.reconstruction_event = 73;
+            }
+            let before = function.lock().body.to_string();
+            let mut orphans = Vec::new();
+            let mut body = Block::default();
+            if orphan {
+                orphans.push((note.clone(), helper.as_assign().unwrap().right[0].as_closure().unwrap().clone()));
+            } else {
+                body.0.push(helper);
+            }
+            body.0.extend([
+                global_call("record", vec![string("entry")]).into(),
+                if_stmt(bin(global("failure"), BinaryOperation::Equal, string("entry")), vec![
+                    global_call(if same_callee { "error" } else { "anotherError" }, vec![string("fault:entry"), number(0.0)]).into(),
+                ], vec![]),
+            ]);
+            if orphan { deinline_with_orphans(&mut body, &mut orphans); } else { deinline(&mut body); }
+            let output = body.to_string();
+            assert_eq!(output.contains("note(\"entry\") -- inferred equivalent call"), same_callee && !orphan, "{output}");
+            let function = function.lock();
+            assert_eq!(function.body.to_string(), before, "same_callee={same_callee}, orphan={orphan}");
+            let record = function.body[0].as_call().unwrap();
+            let origin = record.node_origin.0.as_ref().unwrap();
+            assert_eq!(record.reconstruction_event, 73);
+            assert_eq!(origin.synthesized, Some("specialization_fixture"));
+            assert!(!origin.cloned && !origin.inlined);
+        }
+    }
+
+    #[test]
+    fn specialized_concat_snapshot_recovers_discarded_calls_without_mutating_the_helper() {
+        let (events, f, parameter, snapshot) = (local("events"), local("f"), local("p"), RcLocal::default());
+        let concat = |value| bin(string("f"), BinaryOperation::Concat, value);
+        let insert = |value| Call::new(Index::new(global("table"), string("insert")).into(),
+            vec![events.clone().into(), value]);
+        let mut declaration = helper_with(&f, std::slice::from_ref(&parameter), vec![
+            assign_local(&snapshot, concat(parameter.clone().into()), true),
+            insert(snapshot.clone().into()).into(), return_one(parameter.clone().into()),
+        ]);
+        let closure = declaration.as_assign_mut().unwrap().right[0].as_closure_mut().unwrap();
+        closure.upvalues.push(Upvalue::Ref(events.clone()));
+        let function = closure.function.clone();
+        function.lock().body[1].as_call_mut().unwrap().reconstruction_event = 73;
+        let original = function.lock().body.to_string();
+        let mut body = Block(vec![assign_local(&events, Table::default().into(), true), declaration,
+            insert(concat(number(0.0))).into(), insert(concat(number(1.0))).into(),
+            return_one(events.clone().into())]);
+        deinline(&mut body);
+        let output = body.to_string();
+        for value in [0, 1] {
+            assert!(output.contains(&format!("f({value}) -- inferred equivalent call")), "{output}");
+        }
+        let function = function.lock();
+        assert_eq!(function.body.to_string(), original);
+        assert_eq!(function.body[1].as_call().unwrap().reconstruction_event, 73);
+    }
+
+    #[test]
+    fn specialized_concat_snapshot_refuses_unknown_and_observable_operands() {
+        let (parameter, snapshot, events) = (local("p"), RcLocal::default(), local("events"));
+        let concat = |value| bin(string("f"), BinaryOperation::Concat, value);
+        let insert = |value| Statement::Call(Call::new(Index::new(global("table"), string("insert")).into(),
+            vec![events.clone().into(), value]));
+        let pattern = vec![assign_local(&snapshot, concat(parameter.clone().into()), true), insert(snapshot.clone().into())];
+        let mut target = void_target(canon(&pattern), [snapshot].into_iter().collect());
+        target.params.insert(parameter.clone());
+        target.param_order = vec![parameter];
+        target.specializable = true;
+        target.specialized_floor = 0;
+        target.captures = std::rc::Rc::new(crate::deinline_safety::CaptureSafety::new(&Block(pattern)));
+        assert!(try_unify_specialized_site(&target, &[insert(concat(number(7.0)))], None).is_some());
+        for value in [local("unknown").into(), Table::default().into(), Literal::Nil.into(), Literal::Boolean(true).into(),
+            global("external"), global_call("effect", vec![]).into(), number(std::f64::consts::PI),
+            number(f64::INFINITY), number(f64::NAN), Literal::Vector(1.0, 2.0, 3.0).into()]
+        {
+            assert!(try_unify_specialized_site(&target, &[insert(concat(value.clone()))], None).is_none(), "{value}");
+        }
+        // The fresh strict retry must still reject a different effect.
+        assert!(try_unify_specialized_site(&target,
+            &[global_call("anotherInsert", vec![events.into(), concat(number(7.0))]).into()], None).is_none());
+    }
+
+    #[test]
+    fn specialized_concat_snapshot_preserves_unproved_bindings_and_orphans() {
+        for mode in ["named", "protected", "copy", "ref", "reassigned", "multiple_reads", "orphan", "incomplete"] {
+            let parameter = local("p");
+            let snapshot = if mode == "named" { local("saved") } else { RcLocal::default() };
+            if mode == "protected" { snapshot.0.0.lock().4.conditional_result = true; }
+            let concat = |value| bin(string("f"), BinaryOperation::Concat, value);
+            let mut arguments = vec![snapshot.clone().into()];
+            if mode == "multiple_reads" { arguments.push(snapshot.clone().into()); }
+            let pattern = vec![assign_local(&snapshot, concat(parameter.clone().into()), true),
+                global_call("consume", arguments).into()];
+            let mut full = Block(pattern.clone());
+            if mode == "reassigned" { full.0.push(assign_local(&snapshot, string("later"), false)); }
+            if mode == "copy" || mode == "ref" {
+                full.0.push(return_one(Closure { node_origin: Default::default(),
+                    function: ByAddress(Arc::new(Mutex::new(Function {
+                        body: Block(vec![return_one(snapshot.clone().into())]), ..Function::default()
+                    }))), upvalues: vec![if mode == "copy" { Upvalue::Copy(snapshot.clone()) } else { Upvalue::Ref(snapshot.clone()) }],
+                }.into()));
+            }
+            let mut target = void_target(canon(&pattern), [snapshot].into_iter().collect());
+            target.params.insert(parameter.clone());
+            target.param_order = vec![parameter.clone()];
+            target.specializable = true;
+            target.specialized_floor = 0;
+            target.captures = std::rc::Rc::new(if mode == "incomplete" {
+                crate::deinline_safety::CaptureSafety::exhausted_for_tests()
+            } else { crate::deinline_safety::CaptureSafety::new(&full) });
+            if mode == "orphan" { target.orphan = Some(None); }
+            let before = Block(target.pat.clone()).to_string();
+            let candidate = [global_call("consume", vec![concat(number(7.0))]).into()];
+            assert!(try_unify_specialized_site(&target, &candidate, None).is_none(), "{mode}");
+            assert_eq!(Block(target.pat.clone()).to_string(), before, "{mode}");
+            // Exercise the committed motion boundary even when seeding was refused.
+            let mut specialized = canon(&target.pat);
+            specialize_block(&mut specialized, &[(parameter, number(7.0))].into_iter().collect());
+            assert!(!fold_specialized_leading_concat(&target, &mut specialized), "{mode}");
+        }
+    }
+
+    /// Plan E2: with a fold context, a pattern value computed from
+    /// parameters only records an equation against a site number (or a
+    /// call of a pure helper on constants) instead of failing; `^`, a
+    /// builtin call, a value reading no parameter, strings and every match
+    /// without the context fail as before.
+    #[test]
+    fn fold_context_records_equations_only_for_foldable_values() {
+        let k = local("k");
+        let n = local("n");
+        let frames = local("frames");
+        let params: FxHashSet<RcLocal> = [k.clone()].into_iter().collect();
+        let locals = FxHashSet::default();
+        let helpers = {
+            let function = Arc::new(Mutex::new(Function {
+                parameters: vec![n.clone()],
+                body: Block(vec![return_one(RValue::Binary(Binary::new(local_value(&n), number(60.0), BinaryOperation::Div)))]),
+                bytecode_proto_id: Some(1),
+                ..Function::default()
+            }));
+            let counts: FxHashMap<RcLocal, usize> = [(frames.clone(), 1)].into_iter().collect();
+            fold::PureHelpers::of(&[(frames.clone(), function)], &counts)
+        };
+        assert!(helpers.get(&frames).is_some());
+        let with = MatchCtx { params: &params, locals: &locals, captures: None, fold: Some(&helpers), statement: false };
+        let without = MatchCtx { params: &params, locals: &locals, captures: None, fold: None, statement: true };
+        let one_minus_k = RValue::Binary(Binary::new(number(1.0), local_value(&k), BinaryOperation::Sub));
+        let mut b = Bindings::default();
+        assert!(unify_rvalue(&with, &one_minus_k, &number(0.5), &mut b).is_ok());
+        assert_eq!(b.equations.len(), 1);
+        assert!(unify_rvalue(&without, &one_minus_k, &number(0.5), &mut Bindings::default()).is_err());
+        // A rebuilt `frames(6)` stands for the 0.1 it computes.
+        let site_call = RValue::Call(Call::new(local_value(&frames), vec![number(6.0)]));
+        let mut b = Bindings::default();
+        assert!(unify_rvalue(&with, &one_minus_k, &site_call, &mut b).is_ok());
+        assert!(matches!(b.equations.as_slice(), [(_, Literal::Number(value))] if value.to_bits() == (6.0f64 / 60.0).to_bits()));
+        // A power Luau folded (`k ^ 2` as 9): an equation.
+        let pow = RValue::Binary(Binary::new(local_value(&k), number(2.0), BinaryOperation::Pow));
+        let mut b = Bindings::default();
+        assert!(unify_rvalue(&with, &pow, &number(9.0), &mut b).is_ok());
+        assert_eq!(b.equations.len(), 1);
+        // `math.pow(10, k)` as 100 is an equation; a copy still calling it
+        // with constants saw none (`math.pow(10, id(2))`): no copy.
+        let math_pow = |exponent: RValue| RValue::Call(Call::new(RValue::Index(Index::new(global("math"), string("pow"))), vec![number(10.0), exponent]));
+        let mut b = Bindings::default();
+        assert!(unify_rvalue(&with, &math_pow(local_value(&k)), &number(100.0), &mut b).is_ok());
+        assert_eq!(b.equations.len(), 1);
+        for ctx in [&with, &without] {
+            assert!(unify_rvalue(ctx, &math_pow(local_value(&k)), &math_pow(number(2.0)), &mut Bindings::default()).is_err());
+            assert!(unify_rvalue(ctx, &math_pow(number(2.0)), &math_pow(number(2.0)), &mut Bindings::default()).is_ok());
+        }
+        // Refused: `math.floor(k)`, a value reading no parameter, a string
+        // site of a concatenation with no text of its own.
+        let floor = RValue::Call(Call::new(RValue::Index(Index::new(global("math"), string("floor"))), vec![local_value(&k)]));
+        let constant = RValue::Binary(Binary::new(number(1.0), number(2.0), BinaryOperation::Sub));
+        for pattern in [&floor, &constant] {
+            assert!(unify_rvalue(&with, pattern, &number(9.0), &mut Bindings::default()).is_err());
+        }
+        let bare = RValue::Binary(Binary::new(local_value(&k), local_value(&k), BinaryOperation::Concat));
+        assert!(unify_rvalue(&with, &bare, &string("ab"), &mut Bindings::default()).is_err());
+        // A text the copy holds where the helper concatenates its own text
+        // (`"a" .. k` as `"ab"`): an equation.
+        let concat = RValue::Binary(Binary::new(string("a"), local_value(&k), BinaryOperation::Concat));
+        let mut b = Bindings::default();
+        assert!(unify_rvalue(&with, &concat, &string("ab"), &mut b).is_ok());
+        assert!(matches!(b.equations.as_slice(), [(_, Literal::String(text))] if text == b"ab"));
+    }
+
+    /// A rebuilt call leaving out parameters the body reads gets `nil` for
+    /// them after a last argument that may give several values, and only
+    /// there.
+    #[test]
+    fn left_out_read_parameters_get_nil_after_a_spreading_argument() {
+        let spreading = RValue::Call(Call::new(global("g"), vec![]));
+        let mut args = vec![spreading.clone()];
+        fill_left_out(&mut args, 2);
+        assert_eq!(args, vec![spreading.clone(), RValue::Literal(Literal::Nil)]);
+        let mut args = vec![number(1.0)];
+        fill_left_out(&mut args, 2);
+        assert_eq!(args.len(), 1);
+        let mut args = vec![spreading];
+        fill_left_out(&mut args, 1);
+        assert_eq!(args.len(), 1);
+    }
+
+    /// Plan E2 (c): a trailing flag is left out only where it switches
+    /// extra work on: `if flag then ... end` and nothing else reads it.
+    #[test]
+    fn a_flag_enables_only_through_ifs_without_else() {
+        let flag = local("flag");
+        let guard = |condition: RValue, otherwise: Vec<Statement>| {
+            Statement::If(If::new(condition, Block(vec![print_x()]), Block(otherwise)))
+        };
+        assert!(enables_only(&[print_x(), guard(local_value(&flag), vec![])], &flag));
+        // `if flag then ... else ... end`, `if not flag then`, `flag and 0 or 1`.
+        assert!(!enables_only(&[guard(local_value(&flag), vec![print_x()])], &flag));
+        let negated = RValue::Unary(Unary::new(local_value(&flag), UnaryOperation::Not));
+        assert!(!enables_only(&[guard(negated, vec![])], &flag));
+        let select = RValue::Binary(Binary::new(
+            RValue::Binary(Binary::new(local_value(&flag), number(0.0), BinaryOperation::And)),
+            number(1.0),
+            BinaryOperation::Or,
+        ));
+        let other = local("other");
+        assert!(!enables_only(&[guard(local_value(&flag), vec![]), assign_local(&other, select, true)], &flag));
+        assert!(!enables_only(&[print_x()], &flag));
+    }
+
+    fn void_target(pat: Vec<Statement>, locals: FxHashSet<RcLocal>) -> Target {
+        let pat0 = pat.first().expect("test pat must be non-empty");
+        let pat0_kind = std::mem::discriminant(pat0);
+        let pat0_anchor_key = stmt_anchor_key(pat0);
+        Target {
+            f_local: local("f"),
+            func_ptr: std::ptr::null::<Mutex<Function>>(),
+            kind: TKind::Void,
+            pat_raw_len: pat.len(),
+            pat_spine_len: tail_spine_len(&pat),
+            pat_nodes: 1,
+            focused: true,
+            value_anchor: ValueAnchor::AtResultDecl,
+            prefix_len: 0,
+            pat0_kind,
+            pat0_anchor_key,
+            pat,
+            params: FxHashSet::default(),
+            locals,
+            param_order: Vec::new(),
+            written_params: Vec::new(),
+            unread: FxHashSet::default(),
+            leading: std::cell::OnceCell::from(crate::evaluation_order::LeadingReads::default()),
+            free_cells: std::cell::OnceCell::from(Vec::new()),
+            specializable: false,
+            specialized_floor: 0,
+            truth_params: Vec::new(),
+            type_tested: Default::default(),
+            shape: Default::default(),
+            optional_params: Vec::new(),
+            specializations: Default::default(),
+            through: Default::default(),
+            falls_off: false,
+            cps_loop_return: false,
+            loop_exit_at: None,
+            returns: Vec::new(),
+            identity_params: Vec::new(),
+            discarded: false,
+            assigns: false,
+            returns_parameter: None,
+            single_valued: false,
+            hosted: false,
+            returns_cell: None,
+            inferred: None,
+            compared: None,
+            private_closures: Default::default(),
+            orphan: None,
+            earlier_body: false,
+            proto: None,
+            evidence: false,
+            hosted_only: false,
+            fold: None,
+            fold_roots: Vec::new(),
+            lines: None,
+            own_lines: Default::default(),
+            select_truthy: Vec::new(),
+            folds_truth: false,
+            constant_params: Vec::new(),
+            captures: Default::default(),
+            search: Default::default(),
+        }
+    }
+
+    #[test]
+    fn written_upvalues_are_not_local_binders() {
+        let state = local("state");
+        let other = local("other");
+        let pat = canon(&[print_x(), assign_local(&state, add_one(&state), false)]);
+
+        let mut declared = FxHashSet::default();
+        collect_declared_locals(&pat, &mut declared);
+        assert!(!declared.contains(&state));
+
+        let target = void_target(pat, declared);
+        let cand = canon(&[print_x(), assign_local(&other, add_one(&other), false)]);
+
+        assert!(try_unify_site(&target, &cand, None).is_none());
+    }
+
+    #[test]
+    fn written_argument_copies_keep_order_dependencies_without_truncation() {
+        let p = local("p"); let q = local("q"); let a = local("a"); let b = local("b");
+        let mut target = void_target(vec![print_x()], [p.clone(), q.clone()].into_iter().collect());
+        target.param_order = vec![p.clone(), q.clone()];
+        target.written_params = target.param_order.clone();
+        let mut bindings = Bindings::default();
+        bindings.locals.bind(&p, &a).unwrap();
+        bindings.locals.bind(&q, &b).unwrap();
+        let unified = finish_unified(&target, &[], bindings, None).unwrap();
+        let first: RValue = Call::new(global("first"), vec![]).into();
+        let last: RValue = Call::new(global("last"), vec![]).into();
+        let copy = |local: &RcLocal, init: RValue| assign_local(local, init, true);
+        let absorbed = |stmts: Vec<Statement>| {
+            let at = stmts.len() - 1;
+            absorb_arguments(&stmts, at, &target, Hit::call(&target, 1, unified.clone(), Vec::new()), &mut Liveness::default(), false)
+        };
+        // In parameter order, both copies go into the call. A non-variadic
+        // helper drops a trailing call's extra results itself.
+        let hit = absorbed(vec![copy(&a, first.clone()), copy(&b, last.clone()), print_x()]).unwrap();
+        assert_eq!(hit.absorbed, 2);
+        assert!(hit.args.iter().all(|v| matches!(v, RValue::Call(_))));
+        // Out of order, only the nearer one does; the other stays a caller
+        // local handed to its parameter, which keeps the evaluation order.
+        let hit = absorbed(vec![copy(&b, last.clone()), copy(&a, first.clone()), print_x()]).unwrap();
+        assert_eq!(hit.absorbed, 1);
+        assert!(matches!(&hit.args[1], RValue::Local(local) if *local == b));
+        // A copy initialised from another: the call would read the first
+        // parameter's local as the second argument. Refused.
+        assert!(absorbed(vec![copy(&a, first), copy(&b, a.clone().into()), print_x()]).is_none());
+    }
+
+    /// `local name = function() BODY end`
+    fn helper_decl(name: &RcLocal, body: Vec<Statement>) -> Statement {
+        let function = Function { body: Block(body), ..Function::default() };
+        assign_local(
+            name,
+            RValue::Closure(Closure {
+                node_origin: Default::default(),
+                function: ByAddress(Arc::new(Mutex::new(function))),
+                upvalues: Vec::new(),
+            }),
+            true,
+        )
+    }
+
+    fn global_call(name: &str, arguments: Vec<RValue>) -> Call {
+        Call::new(global(name), arguments)
+    }
+
+    #[test]
+    fn a_flagged_loop_exit_is_the_helpers_return_only_at_the_end() {
+        // local ok = true
+        // while c do if d then ok = false; break end end
+        // if ok then print("x") end
+        let ok = local("ok");
+        let exit = |flag: &RcLocal, tail: Vec<Statement>| {
+            let mut body = vec![Statement::If(If::new(
+                global("d"),
+                Block(vec![
+                    assign_local(flag, boolean(false), false),
+                    Statement::Break(Break {}),
+                ]),
+                Block::default(),
+            ))];
+            body.extend(tail);
+            vec![
+                assign_local(flag, boolean(true), true),
+                Statement::While(While::new(global("c"), Block(body))),
+                Statement::If(If::new(local_value(flag), Block(vec![print_x()]), Block::default())),
+            ]
+        };
+        let (unflagged, flags) = unflag_loop_exits(&exit(&ok, Vec::new())).expect("flag lowered");
+        assert!(flags.contains(&ok));
+        assert_eq!(
+            Block(unflagged).to_string(),
+            "while c do\n\tif d then\n\t\treturn\n\tend\nend\n\nprint(\"x\")"
+        );
+
+        // Something after the flagged `if` runs even when the flag is cleared.
+        let mut followed = exit(&ok, Vec::new());
+        followed.push(print_x());
+        assert!(unflag_loop_exits(&followed).is_none());
+        // A `break` that keeps the flag reaches REST, which a `return` skips.
+        let plain_break = exit(&ok, vec![Statement::Break(Break {})]);
+        assert!(unflag_loop_exits(&plain_break).is_none());
+        // REST reads the flag.
+        let reads = exit(&ok, Vec::new());
+        if let Statement::If(guard) = &reads[2] {
+            guard.then_block.lock().0.push(Statement::Call(Call::new(global("print"), vec![local_value(&ok)])));
+        }
+        assert!(unflag_loop_exits(&reads).is_none());
+    }
+
+    /// `local function findItem(items, name) for _, item in items do if
+    /// item.Name == name then return item end end return nil end`, inlined
+    /// into `local found = findItem(list, key)`: the store, a flag and a
+    /// `break` stand for the `return`; the helper's `return nil` is the
+    /// declaration's `nil`, its `return fallback` the flag's `if`.
+    #[test]
+    fn a_value_returned_from_inside_a_loop_rebuilds_from_its_flagged_exit() {
+        let (helper, items, name, item) = (local("findItem"), local("items"), local("name"), local("item"));
+        let named = |of: &RcLocal, name: RValue| {
+            RValue::Binary(Binary::new(
+                RValue::Index(crate::Index::new(local_value(of), string("Name"))),
+                name,
+                BinaryOperation::Equal,
+            ))
+        };
+        let helper_body = |tail: RValue| {
+            vec![
+                Statement::GenericFor(GenericFor::new(
+                    vec![local("_"), item.clone()],
+                    vec![local_value(&items)],
+                    Block(vec![Statement::If(If::new(
+                        named(&item, local_value(&name)),
+                        Block(vec![return_one(local_value(&item))]),
+                        Block::default(),
+                    ))]),
+                )),
+                return_one(tail),
+            ]
+        };
+        let declare = |helper_body: Vec<Statement>| {
+            let declaration = helper_decl(&helper, helper_body);
+            if let Statement::Assign(assign) = &declaration
+                && let RValue::Closure(closure) = &assign.right[0]
+            {
+                closure.function.lock().parameters = vec![items.clone(), name.clone()];
+            }
+            declaration
+        };
+        let (list, key, found, ok, x) = (local("list"), local("key"), local("found"), local("ok"), local("x"));
+        // `exit` is the loop body's leaving arm; `after` follows the loop.
+        let site = |exit: Vec<Statement>, after: Vec<Statement>| {
+            let mut found_declaration = Assign::new(vec![LValue::Local(found.clone())], vec![RValue::Literal(Literal::Nil)]);
+            found_declaration.prefix = true;
+            let mut block = vec![
+                found_declaration.into(),
+                assign_local(&ok, boolean(true), true),
+                Statement::GenericFor(GenericFor::new(
+                    vec![local("_"), x.clone()],
+                    vec![local_value(&list)],
+                    Block(vec![Statement::If(If::new(named(&x, local_value(&key)), Block(exit), Block::default()))]),
+                )),
+            ];
+            block.extend(after);
+            block.push(Statement::Call(global_call("print", vec![local_value(&found)])));
+            block
+        };
+        let leave = || {
+            vec![
+                assign_local(&found, local_value(&x), false),
+                assign_local(&ok, boolean(false), false),
+                Statement::Break(Break {}),
+            ]
+        };
+        let rebuilt = |helper_body: Vec<Statement>, site: Vec<Statement>| {
+            let mut block = Block(vec![declare(helper_body)]);
+            block.0.extend(site);
+            deinline(&mut block);
+            block.to_string()
+        };
+
+        let output = rebuilt(helper_body(RValue::Literal(Literal::Nil)), site(leave(), Vec::new()));
+        assert!(output.contains("print(findItem(list, key))"), "{output}");
+        assert!(!output.contains("break"), "{output}");
+
+        // The helper's `return fallback` runs where the flag is still set.
+        let fallback = |found: &RcLocal| {
+            Statement::If(If::new(
+                local_value(&ok),
+                Block(vec![assign_local(found, string("none"), false)]),
+                Block::default(),
+            ))
+        };
+        let output = rebuilt(helper_body(string("none")), site(leave(), vec![fallback(&found)]));
+        assert!(output.contains("print(findItem(list, key))"), "{output}");
+
+        // A store that keeps looping is not a `return`.
+        let keeps_looping = vec![assign_local(&found, local_value(&x), false)];
+        let output = rebuilt(helper_body(RValue::Literal(Literal::Nil)), site(keeps_looping, Vec::new()));
+        assert!(!output.contains("findItem(list"), "{output}");
+        // A `break` leaving without the flag reaches what the flag guards.
+        let mut plain_break = leave();
+        plain_break.remove(1);
+        let output = rebuilt(helper_body(RValue::Literal(Literal::Nil)), site(plain_break, Vec::new()));
+        assert!(!output.contains("findItem(list"), "{output}");
+        // The flag is read after the loop.
+        let read_flag = vec![Statement::Call(global_call("print", vec![local_value(&ok)]))];
+        let output = rebuilt(helper_body(RValue::Literal(Literal::Nil)), site(leave(), read_flag));
+        assert!(!output.contains("findItem(list"), "{output}");
+        // The fallback stores something else than the helper returns.
+        let output = rebuilt(helper_body(string("none")), site(leave(), Vec::new()));
+        assert!(!output.contains("findItem(list"), "{output}");
+    }
+
+    /// A numeric `for` returning from two guards (`if a then return "x" end;
+    /// if b then return "y" end`), copied with `break` exits the structurer
+    /// writes as `if a then … elseif b then … end`, and a helper falling off
+    /// its end (the declaration's `nil`), both rebuild.
+    #[test]
+    fn a_numeric_loop_with_two_returns_or_none_after_it_rebuilds() {
+        let (helper, list, i, n) = (local("classify"), local("list"), local("i"), local("n"));
+        let numeric = |counter: &RcLocal, body: Vec<Statement>| {
+            Statement::NumericFor(Box::new(NumericFor::new(
+                number(1.0),
+                RValue::Unary(Unary::new(local_value(&list), UnaryOperation::Length)),
+                number(1.0),
+                counter.clone(),
+                Block(body),
+            )))
+        };
+        let test = |name: &str, of: &RcLocal| RValue::Call(global_call(name, vec![local_value(of)]));
+        let guard = |condition: RValue, then_block: Vec<Statement>, else_block: Vec<Statement>| {
+            Statement::If(If::new(condition, Block(then_block), Block(else_block)))
+        };
+        let run = |helper_body: Vec<Statement>, site: Vec<Statement>| {
+            let declaration = helper_decl(&helper, helper_body);
+            if let Statement::Assign(assign) = &declaration
+                && let RValue::Closure(closure) = &assign.right[0]
+            {
+                closure.function.lock().parameters = vec![list.clone()];
+            }
+            let mut block = Block(vec![declaration]);
+            block.0.extend(site);
+            deinline(&mut block);
+            block.to_string()
+        };
+        let (r, ok) = (local("r"), local("ok"));
+        let declare_r = || {
+            let mut declaration = Assign::new(vec![LValue::Local(r.clone())], vec![RValue::Literal(Literal::Nil)]);
+            declaration.prefix = true;
+            Statement::from(declaration)
+        };
+        let leave = |value: RValue| vec![assign_local(&r, value, false), assign_local(&ok, boolean(false), false), Statement::Break(Break {})];
+        let use_r = || Statement::Call(global_call("print", vec![local_value(&r)]));
+
+        // for i = 1, #list do if a(i) then return "x" end if b(i) then return "y" end end return "none"
+        let helper_body = vec![
+            numeric(&i, vec![
+                guard(test("a", &i), vec![return_one(string("x"))], vec![]),
+                guard(test("b", &i), vec![return_one(string("y"))], vec![]),
+            ]),
+            return_one(string("none")),
+        ];
+        let site = vec![
+            declare_r(),
+            assign_local(&ok, boolean(true), true),
+            numeric(&n, vec![guard(test("a", &n), leave(string("x")), vec![guard(test("b", &n), leave(string("y")), vec![])])]),
+            guard(local_value(&ok), vec![assign_local(&r, string("none"), false)], vec![]),
+            use_r(),
+        ];
+        let output = run(helper_body, site);
+        assert!(output.contains("print(classify(list))"), "{output}");
+
+        // for i = 1, #list do if a(i) then return i end end (nothing after)
+        let helper_body = vec![numeric(&i, vec![guard(test("a", &i), vec![return_one(local_value(&i))], vec![])])];
+        let site = vec![
+            declare_r(),
+            assign_local(&ok, boolean(true), true),
+            numeric(&n, vec![guard(test("a", &n), leave(local_value(&n)), vec![])]),
+            use_r(),
+        ];
+        let output = run(helper_body, site);
+        // Falling off its end, the helper may return nothing: its call keeps
+        // the local where all of a value's results are taken.
+        assert!(output.contains("local r = classify(list)"), "{output}");
+    }
+
+    /// Luau folds the reads of a constant argument whose truth alone is
+    /// tested (`visible and 0 or 1` with `false` is `1`), leaving the copy no
+    /// trace of it: the constant that specializes the body into exactly the
+    /// copy is passed (`nil`, left out, for a parameter given a default).
+    #[test]
+    fn a_constant_argument_folded_away_is_inferred_from_its_truth() {
+        let declare = |helper: &RcLocal, parameters: Vec<RcLocal>, body: Vec<Statement>| {
+            let declaration = helper_decl(helper, body);
+            if let Statement::Assign(assign) = &declaration
+                && let RValue::Closure(closure) = &assign.right[0]
+            {
+                closure.function.lock().parameters = parameters;
+            }
+            declaration
+        };
+        let store = |object: &RcLocal, field: &str, value: RValue| {
+            Statement::Assign(Assign::new(
+                vec![LValue::Index(crate::Index::new(local_value(object), string(field)))],
+                vec![value],
+            ))
+        };
+        let method = |object: &RcLocal, name: &str| {
+            Statement::MethodCall(MethodCall::new(local_value(object), name.to_string(), Vec::new()))
+        };
+        let select = |condition: RValue, yes: RValue, no: RValue| {
+            RValue::Binary(Binary::new(RValue::Binary(Binary::new(condition, yes, BinaryOperation::And)), no, BinaryOperation::Or))
+        };
+        let run = |block: Vec<Statement>| {
+            let mut block = Block(block);
+            deinline(&mut block);
+            block.to_string()
+        };
+
+        // local function fade(frame, visible) frame.Transparency = visible and 0 or 1; frame:Play() end
+        let (fade, frame, visible, part) = (local("fade"), local("frame"), local("visible"), local("part"));
+        let fade_body = vec![
+            store(&frame, "Transparency", select(local_value(&visible), number(0.0), number(1.0))),
+            method(&frame, "Play"),
+        ];
+        let output = run(vec![
+            declare(&fade, vec![frame.clone(), visible.clone()], fade_body.clone()),
+            store(&part, "Transparency", number(1.0)),
+            method(&part, "Play"),
+            store(&part, "Transparency", number(0.0)),
+            method(&part, "Play"),
+        ]);
+        assert!(output.contains("fade(part, false)") && output.contains("fade(part, true)"), "{output}");
+        // A value neither constant gives keeps the copy.
+        let output = run(vec![
+            declare(&fade, vec![frame.clone(), visible.clone()], fade_body),
+            store(&part, "Transparency", number(0.5)),
+            method(&part, "Play"),
+        ]);
+        assert!(!output.contains("fade(part"), "{output}");
+
+        // local function attach(item, parent) item.Parent = parent or root; item:Init() end
+        let (attach, item, parent, root) = (local("attach"), local("item"), local("parent"), local("root"));
+        let output = run(vec![
+            declare(&attach, vec![item.clone(), parent.clone()], vec![
+                store(&item, "Parent", RValue::Binary(Binary::new(local_value(&parent), local_value(&root), BinaryOperation::Or))),
+                method(&item, "Init"),
+            ]),
+            store(&part, "Parent", local_value(&root)),
+            method(&part, "Init"),
+        ]);
+        assert!(output.contains("attach(part)"), "{output}");
+
+        // local function add(item, timeout) item:Init(); item.Ready = true; if timeout then item.Value = timeout end end:
+        // an optional value is left out, a flag is passed `false`.
+        let (add, timeout) = (local("add"), local("timeout"));
+        let output = run(vec![
+            declare(&add, vec![item.clone(), timeout.clone()], vec![
+                method(&item, "Init"),
+                store(&item, "Ready", RValue::Literal(Literal::Boolean(true))),
+                Statement::If(If::new(local_value(&timeout), Block(vec![store(&item, "Value", local_value(&timeout))]), Block::default())),
+            ]),
+            method(&part, "Init"),
+            store(&part, "Ready", RValue::Literal(Literal::Boolean(true))),
+        ]);
+        assert!(output.contains("add(part)"), "{output}");
+
+        // local function emit(enabled) if enabled then work("a", "b") end end:
+        // `false` leaves nothing, which no statement may stand for.
+        let (emit, enabled) = (local("emit"), local("enabled"));
+        let work_both = || Statement::Call(global_call("work", vec![string("a"), string("b")]));
+        let work = |name: &str| Statement::Call(global_call("work", vec![string(name)]));
+        let output = run(vec![
+            declare(&emit, vec![enabled.clone()], vec![Statement::If(If::new(local_value(&enabled), Block(vec![work_both()]), Block::default()))]),
+            print_x(),
+            work_both(),
+        ]);
+        assert!(output.contains("emit(true)") && !output.contains("emit(false)"), "{output}");
+        // A copy no larger than the call claiming it (`work("a")` for
+        // `emit(true)`) keeps its code.
+        let output = run(vec![
+            declare(&emit, vec![enabled.clone()], vec![Statement::If(If::new(local_value(&enabled), Block(vec![work("a")]), Block::default()))]),
+            print_x(),
+            work("a"),
+        ]);
+        assert!(!output.contains("emit(true)"), "{output}");
+
+        // local function start(time) cancel("x"); if time then work(time) end end:
+        // the whole copy `start(t)` wins over its prefix, `start(nil)`.
+        let (start, time, t) = (local("start"), local("time"), local("t"));
+        let cancel = || Statement::Call(global_call("cancel", vec![string("x")]));
+        let work = |of: &RcLocal| Statement::Call(global_call("work", vec![local_value(of)]));
+        let body = |time: &RcLocal| {
+            vec![cancel(), Statement::If(If::new(local_value(time), Block(vec![work(time)]), Block::default()))]
+        };
+        let mut site = body(&t);
+        site.insert(0, declare(&start, vec![time.clone()], body(&time)));
+        let output = run(site);
+        assert!(output.contains("start(t)") && output.matches("cancel(").count() == 1, "{output}");
+        // Where the copy goes on with the branch the constant removed (here
+        // under another condition), the prefix is no call with `nil`.
+        let now = local("now");
+        let mut site = vec![
+            cancel(),
+            Statement::If(If::new(local_value(&now), Block(vec![Statement::Call(global_call("work", vec![local_value(&now), number(1.0)]))]), Block::default())),
+        ];
+        site.insert(0, declare(&start, vec![time.clone()], body(&time)));
+        let output = run(site);
+        assert!(output.matches("cancel(").count() == 2, "{output}");
+    }
+
+    #[test]
+    fn a_local_the_until_condition_reads_is_not_the_helpers() {
+        // local helper = function() local ready = make("ready"); print(ready) end
+        // repeat local ready = make("ready"); print(ready) until ready
+        let body = |ready: &RcLocal| {
+            vec![
+                assign_local(ready, RValue::Call(global_call("make", vec![string("ready")])), true),
+                Statement::Call(global_call("print", vec![local_value(ready)])),
+            ]
+        };
+        let site = |condition: RValue, ready: &RcLocal| {
+            Statement::Repeat(Repeat::new(condition, Block(body(ready))))
+        };
+        let helper = local("helper");
+        let ready = local("ready");
+        let mut block = Block(vec![
+            helper_decl(&helper, body(&local("ready"))),
+            site(local_value(&ready), &ready),
+        ]);
+        deinline(&mut block);
+        assert_eq!(block.to_string().matches("helper()").count(), 1, "{block}");
+
+        // The same body is rebuilt where the condition reads something else.
+        let other = local("ready");
+        let mut block = Block(vec![
+            helper_decl(&helper, body(&local("ready"))),
+            site(global("done"), &other),
+        ]);
+        deinline(&mut block);
+        assert_eq!(block.to_string().matches("helper()").count(), 2, "{block}");
+    }
+
+    #[test]
+    fn a_rebuilt_value_keeps_the_locals_its_statement_still_uses() {
+        // local helper = function() local temp = source("key"); return temp ~= nil end
+        // local temp = source("key"); if temp ~= nil then print(temp) end
+        let helper = local("helper");
+        let pattern_temp = local("temp");
+        let source = |temp: &RcLocal| {
+            assign_local(temp, RValue::Call(global_call("source", vec![string("key")])), true)
+        };
+        let not_nil = |temp: &RcLocal| {
+            RValue::Binary(Binary::new(local_value(temp), RValue::Literal(Literal::Nil), BinaryOperation::NotEqual))
+        };
+        let helper_body = vec![source(&pattern_temp), return_one(not_nil(&pattern_temp))];
+        let temp = local("temp");
+        let use_temp = |then_block: Vec<Statement>| {
+            Statement::If(If::new(not_nil(&temp), Block(then_block), Block::default()))
+        };
+        let mut block = Block(vec![
+            helper_decl(&helper, helper_body.clone()),
+            source(&temp),
+            use_temp(vec![Statement::Call(global_call("print", vec![local_value(&temp)]))]),
+        ]);
+        deinline(&mut block);
+        assert_eq!(block.to_string().matches("helper()").count(), 1, "{block}");
+
+        let mut block = Block(vec![
+            helper_decl(&helper, helper_body),
+            source(&temp),
+            use_temp(vec![Statement::Call(global_call("print", vec![string("present")]))]),
+        ]);
+        deinline(&mut block);
+        assert!(block.to_string().contains("if helper() then"), "{block}");
+    }
+
+    /// `local at = find(value); if at then return sub(value, at), at end;
+    /// return value, 1` stores into the caller's locals, `at` sharing the
+    /// second result's register; the rebuilt call declares both.
+    #[test]
+    fn a_tuple_returned_through_branches_rebuilds_into_its_results() {
+        let (value, at) = (local("value"), local("at"));
+        let ret = |values: Vec<RValue>| Statement::Return(Return::new(values));
+        let find = |of: &RcLocal| RValue::Call(global_call("find", vec![local_value(of)]));
+        let sub = |of: &RcLocal, at: &RcLocal| RValue::Call(global_call("sub", vec![local_value(of), local_value(at)]));
+        let body = vec![
+            assign_local(&at, find(&value), true),
+            Statement::If(If::new(local_value(&at), Block(vec![ret(vec![sub(&value, &at), local_value(&at)])]), Block::default())),
+            ret(vec![local_value(&value), number(1.0)]),
+        ];
+        let (lowered, results) = branch_tuple_return(&body, &[value.clone()]).expect("branch tuple");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[1], at, "the returned local is the second result");
+        assert_eq!(
+            Block(lowered).to_string().replace(&results[0].to_string(), "name"),
+            "local at = find(value)\nlocal name\n\nif at then\n\tname = sub(value, at)\nelse\n\tname = value\n\tat = 1\nend"
+        );
+
+        // The site Luau inlines for `local name, position = split(text)`,
+        // with `name` and `position` read afterwards.
+        let helper = local("split");
+        let (text, name, position) = (local("text"), local("name"), local("position"));
+        let mut empty = Assign::new(vec![LValue::Local(name.clone())], Vec::new());
+        empty.prefix = true;
+        let mut block = Block(vec![
+            helper_decl(&helper, body.clone()),
+            assign_local(&position, find(&text), true),
+            empty.into(),
+            Statement::If(If::new(
+                local_value(&position),
+                Block(vec![assign_local(&name, sub(&text, &position), false)]),
+                Block(vec![assign_local(&name, local_value(&text), false), assign_local(&position, number(1.0), false)]),
+            )),
+            Statement::Call(global_call("print", vec![local_value(&name), local_value(&position)])),
+        ]);
+        // The helper's parameter is `value`.
+        if let Statement::Assign(declaration) = &block.0[0]
+            && let RValue::Closure(closure) = &declaration.right[0]
+        {
+            closure.function.lock().parameters = vec![value.clone()];
+        }
+        deinline(&mut block);
+        assert!(block.to_string().contains("local name, position = split(text)"), "{block}");
+
+        // A later result reading the local keeps it apart from the results:
+        // its store would overwrite what the later value reads.
+        let later = vec![
+            assign_local(&at, find(&value), true),
+            Statement::If(If::new(
+                local_value(&at),
+                Block(vec![ret(vec![local_value(&at), RValue::Binary(Binary::new(local_value(&at), number(1.0), BinaryOperation::Add))])]),
+                Block::default(),
+            )),
+            ret(vec![number(0.0), local_value(&value)]),
+        ];
+        let (_, results) = branch_tuple_return(&later, &[value.clone()]).expect("branch tuple");
+        assert_ne!(results[0], at);
+
+        // Every path must return the same number of values.
+        let refused = |body: Vec<Statement>| branch_tuple_return(&body, &[value.clone()]).is_none();
+        assert!(refused(vec![
+            Statement::If(If::new(local_value(&at), Block(vec![ret(vec![number(1.0), number(2.0)])]), Block::default())),
+            ret(vec![number(1.0)]),
+        ]));
+        // A path running off the end returns nothing.
+        assert!(refused(vec![Statement::If(If::new(
+            local_value(&at),
+            Block(vec![ret(vec![number(1.0), number(2.0)])]),
+            Block::default(),
+        ))]));
+        // The last value of a call spreads.
+        assert!(refused(vec![
+            Statement::If(If::new(local_value(&at), Block(vec![ret(vec![number(1.0), find(&value)])]), Block::default())),
+            ret(vec![number(1.0), number(2.0)]),
+        ]));
+    }
+
+    #[test]
+    fn a_helper_returning_its_own_locals_matches_its_body() {
+        // `local a = 1; local b = {}; return a, b`
+        let (a, b) = (local("a"), local("b"));
+        let body = vec![
+            assign_local(&a, number(1.0), true),
+            assign_local(&b, RValue::Table(Table::default()), true),
+            Statement::Return(Return::new(vec![local_value(&a), local_value(&b)])),
+        ];
+        let (rest, returned) = local_tuple_return(&body, &[]).expect("local tuple");
+        assert_eq!(rest.len(), 2);
+        assert_eq!(returned, vec![a.clone(), b.clone()]);
+
+        let refused = |body: Vec<Statement>| local_tuple_return(&body, &[]).is_none();
+        let ret = |values: Vec<RValue>| Statement::Return(Return::new(values));
+        // One value is a value target; a non-local is not the caller's local.
+        assert!(refused(vec![assign_local(&a, number(1.0), true), ret(vec![local_value(&a)])]));
+        assert!(refused(vec![assign_local(&a, number(1.0), true), ret(vec![local_value(&a), number(2.0)])]));
+        // A parameter, or the same local twice, is not one declaration each.
+        assert!(refused(vec![assign_local(&a, number(1.0), true), ret(vec![local_value(&a), local_value(&b)])]));
+        assert!(refused(vec![assign_local(&a, number(1.0), true), ret(vec![local_value(&a), local_value(&a)])]));
+        // Another return means a call may not reach this one.
+        let early = Statement::If(If::new(
+            local_value(&local("c")),
+            Block(vec![Statement::Return(Return::new(vec![]))]),
+            Block::default(),
+        ));
+        assert!(refused(vec![
+            early,
+            assign_local(&a, number(1.0), true),
+            assign_local(&b, number(2.0), true),
+            ret(vec![local_value(&a), local_value(&b)]),
+        ]));
+        // A closure capturing `a`, written after, would share it with the
+        // caller's code.
+        let capturing = RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(Function::default()))),
+            upvalues: vec![Upvalue::Ref(a.clone())],
+        });
+        assert!(refused(vec![
+            assign_local(&a, number(1.0), true),
+            assign_local(&b, capturing.clone(), true),
+            assign_local(&a, number(3.0), false),
+            ret(vec![local_value(&b), local_value(&a)]),
+        ]));
+        assert!(!refused(vec![
+            assign_local(&a, number(1.0), true),
+            assign_local(&b, capturing, true),
+            ret(vec![local_value(&b), local_value(&a)]),
+        ]));
+    }
+
+    #[test]
+    fn a_value_helper_that_falls_off_returns_nil_there() {
+        // `if c then return "a" end` and `if c then return "a" else return end`
+        let c = local("c");
+        let falls = vec![Statement::If(If::new(local_value(&c), Block(vec![return_one(string("a"))]), Block::default()))];
+        let void = vec![Statement::If(If::new(
+            local_value(&c),
+            Block(vec![return_one(string("a"))]),
+            Block(vec![Statement::Return(Return::new(vec![]))]),
+        ))];
+        for body in [falls, void] {
+            assert!(matches!(classify_returns(&body), Some((TKind::Value, true, _))));
+            assert_eq!(
+                Block(returning_nil(&body)).to_string(),
+                "if c then\n\treturn \"a\"\nelse\n\treturn nil\nend"
+            );
+        }
+    }
+
+    #[test]
+    fn value_return_inside_loop_is_not_a_terminal_leaf() {
+        let cond = local("cond");
+        let pred = local("pred");
+        let body = vec![
+            Statement::While(While::new(
+                local_value(&cond),
+                Block(vec![
+                    Statement::If(If::new(
+                        local_value(&pred),
+                        Block(vec![return_one(string("a"))]),
+                        Block::default(),
+                    )),
+                    Statement::Break(Break {}),
+                ]),
+            )),
+            return_one(string("b")),
+        ];
+
+        let pat = canon(&body);
+        assert!(!value_leaf_shape(&pat));
+        // Matched only where the copy leaves the loop through a flag
+        // (`match_value_loop`), never as a plain value region.
+        assert!(matches!(classify_returns(&body), Some((TKind::Value, false, _))));
+        assert_eq!(loop_return_split(&pat), Some(0));
+
+        // A `return` two loops deep leaves through two flags: refused.
+        let nested = vec![
+            Statement::While(While::new(local_value(&cond), Block(vec![body[0].clone()]))),
+            return_one(string("b")),
+        ];
+        assert!(loop_return_split(&canon(&nested)).is_none());
+        assert!(classify_returns(&nested).is_none());
+    }
+
+    #[test]
+    fn value_guard_return_canonicalizes_to_terminal_leaves() {
+        let pred = local("pred");
+        let body = vec![
+            Statement::If(If::new(
+                local_value(&pred),
+                Block(vec![return_one(string("a"))]),
+                Block::default(),
+            )),
+            return_one(string("b")),
+        ];
+
+        let pat = canon(&body);
+        assert!(value_leaf_shape(&pat));
+        assert!(matches!(classify_returns(&body), Some((TKind::Value, false, _))));
+    }
+
+    #[test]
+    fn void_guard_with_prefix_canonicalizes_all_early_returns() {
+        let body = vec![
+            Statement::If(If::new(
+                global("disabled"),
+                Block(vec![Statement::Return(Return::default())]),
+                Block::default(),
+            )),
+            print_x(),
+            Statement::If(If::new(
+                global("created"),
+                Block(vec![
+                    Statement::Call(Call::new(global("markCreated"), vec![])),
+                    Statement::Return(Return::default()),
+                ]),
+                Block::default(),
+            )),
+            Statement::If(If::new(
+                global("notDestroyed"),
+                Block(vec![
+                    Statement::If(If::new(
+                        global("disconnect"),
+                        Block(vec![Statement::Call(Call::new(
+                            global("markDisconnect"),
+                            vec![],
+                        ))]),
+                        Block::default(),
+                    )),
+                    Statement::Return(Return::default()),
+                ]),
+                Block::default(),
+            )),
+            Statement::Call(Call::new(global("markDestroyed"), vec![])),
+        ];
+
+        let canonical = canon(&body);
+        assert!(
+            !block_has_return(&canonical),
+            "all void early returns should become structured branches:\n{}",
+            Block(canonical)
+        );
+    }
+
+    #[test]
+    fn constant_specialized_void_site_refolds_after_verified_partial_evaluation() {
+        let debug = local("debug");
+        let event = local("event");
+        let key = local("key");
+        let raw = vec![
+            Statement::If(If::new(
+                RValue::Unary(Unary::new(local_value(&debug), UnaryOperation::Not)),
+                Block(vec![Statement::Return(Return::default())]),
+                Block::default(),
+            )),
+            Statement::Call(Call::new(
+                global("emit"),
+                vec![local_value(&event), local_value(&key)],
+            )),
+            Statement::If(If::new(
+                RValue::Binary(Binary::new(
+                    local_value(&event),
+                    string("CREATED"),
+                    BinaryOperation::Equal,
+                )),
+                Block(vec![
+                    Statement::Call(Call::new(global("markCreated"), vec![local_value(&key)])),
+                    Statement::Return(Return::default()),
+                ]),
+                Block::default(),
+            )),
+            Statement::Call(Call::new(global("markOther"), vec![local_value(&key)])),
+        ];
+        let pat = canon(&raw);
+        let mut params = FxHashSet::default();
+        params.insert(event.clone());
+        params.insert(key.clone());
+        let target = Target {
+            f_local: local("logEvent"),
+            func_ptr: std::ptr::null::<Mutex<Function>>(),
+            kind: TKind::Void,
+            pat_raw_len: raw.len(),
+            pat_spine_len: raw.len(),
+            pat_nodes: 1,
+            focused: true,
+            value_anchor: ValueAnchor::AtResultDecl,
+            prefix_len: 0,
+            pat0_kind: std::mem::discriminant(&pat[0]),
+            pat0_anchor_key: stmt_anchor_key(&pat[0]),
+            pat,
+            params,
+            locals: FxHashSet::default(),
+            param_order: vec![event, key],
+            written_params: Vec::new(),
+            unread: FxHashSet::default(),
+            leading: std::cell::OnceCell::from(crate::evaluation_order::LeadingReads::default()),
+            free_cells: std::cell::OnceCell::from(Vec::new()),
+            specializable: true,
+            specialized_floor: 0,
+            truth_params: Vec::new(),
+            type_tested: Default::default(),
+            shape: Default::default(),
+            optional_params: Vec::new(),
+            specializations: Default::default(),
+            through: Default::default(),
+            falls_off: false,
+            cps_loop_return: false,
+            loop_exit_at: None,
+            returns: Vec::new(),
+            identity_params: Vec::new(),
+            discarded: false,
+            assigns: false,
+            returns_parameter: None,
+            single_valued: false,
+            hosted: false,
+            returns_cell: None,
+            inferred: None,
+            compared: None,
+            private_closures: Default::default(),
+            orphan: None,
+            earlier_body: false,
+            proto: None,
+            evidence: false,
+            hosted_only: false,
+            fold: None,
+            fold_roots: Vec::new(),
+            lines: None,
+            own_lines: Default::default(),
+            select_truthy: Vec::new(),
+            folds_truth: false,
+            constant_params: Vec::new(),
+            captures: Default::default(),
+            search: Default::default(),
+        };
+
+        let caller_key = local("callerKey");
+        let candidate = canon(&[Statement::If(If::new(
+            local_value(&debug),
+            Block(vec![
+                Statement::Call(Call::new(
+                    global("emit"),
+                    vec![string("OTHER"), local_value(&caller_key)],
+                )),
+                Statement::Call(Call::new(
+                    global("markOther"),
+                    vec![local_value(&caller_key)],
+                )),
+            ]),
+            Block::default(),
+        ))]);
+
+        let unified = try_unify_site_any(&target, &candidate, None)
+            .expect("literal-specialized branch must refold only after exact verification");
+        assert_eq!(unified.args.len(), 2);
+        assert!(rvalue_exact_eq(&unified.args[0], &string("OTHER")));
+        assert!(rvalue_exact_eq(&unified.args[1], &local_value(&caller_key)));
+
+        let mut wrong = candidate.clone();
+        let Statement::If(node) = &mut wrong[0] else {
+            panic!()
+        };
+        node.then_block.lock().0[1] = Statement::Call(Call::new(
+            global("differentEffect"),
+            vec![local_value(&caller_key)],
+        ));
+        assert!(
+            try_unify_site_any(&target, &wrong, None).is_none(),
+            "a non-specialization body difference must remain refused"
+        );
+    }
+
+    #[test]
+    fn specialized_site_refuses_repeated_table_identity() {
+        let flag = local("flag");
+        let value = local("value");
+        let raw = vec![Statement::Call(Call::new(
+            global("consume"),
+            vec![local_value(&flag), local_value(&value), local_value(&value)],
+        ))];
+        let pat = canon(&raw);
+        let mut params = FxHashSet::default();
+        params.insert(flag.clone());
+        params.insert(value.clone());
+        let target = Target {
+            f_local: local("consumeTwice"),
+            func_ptr: std::ptr::null::<Mutex<Function>>(),
+            kind: TKind::Void,
+            pat_raw_len: raw.len(),
+            pat_spine_len: raw.len(),
+            pat_nodes: 1,
+            focused: true,
+            value_anchor: ValueAnchor::AtResultDecl,
+            prefix_len: 0,
+            pat0_kind: std::mem::discriminant(&pat[0]),
+            pat0_anchor_key: stmt_anchor_key(&pat[0]),
+            pat,
+            params,
+            locals: FxHashSet::default(),
+            param_order: vec![flag, value],
+            written_params: Vec::new(),
+            unread: FxHashSet::default(),
+            leading: std::cell::OnceCell::from(crate::evaluation_order::LeadingReads::default()),
+            free_cells: std::cell::OnceCell::from(Vec::new()),
+            specializable: true,
+            specialized_floor: 0,
+            truth_params: Vec::new(),
+            type_tested: Default::default(),
+            shape: Default::default(),
+            optional_params: Vec::new(),
+            specializations: Default::default(),
+            through: Default::default(),
+            falls_off: false,
+            cps_loop_return: false,
+            loop_exit_at: None,
+            returns: Vec::new(),
+            identity_params: Vec::new(),
+            discarded: false,
+            assigns: false,
+            returns_parameter: None,
+            single_valued: false,
+            hosted: false,
+            returns_cell: None,
+            inferred: None,
+            compared: None,
+            private_closures: Default::default(),
+            orphan: None,
+            earlier_body: false,
+            proto: None,
+            evidence: false,
+            hosted_only: false,
+            fold: None,
+            fold_roots: Vec::new(),
+            lines: None,
+            own_lines: Default::default(),
+            select_truthy: Vec::new(),
+            folds_truth: false,
+            constant_params: Vec::new(),
+            captures: Default::default(),
+            search: Default::default(),
+        };
+        let candidate = canon(&[Statement::Call(Call::new(
+            global("consume"),
+            vec![
+                string("enabled"),
+                RValue::Table(Table::default()),
+                RValue::Table(Table::default()),
+            ],
+        ))]);
+
+        assert!(
+            try_unify_specialized_site(&target, &candidate, None).is_none(),
+            "two fresh tables must never collapse into one reconstructed argument"
+        );
+    }
+
+    #[test]
+    fn vector_equality_is_not_partially_evaluated() {
+        let vector = Literal::Vector(1.0, 2.0, 3.0);
+        assert_eq!(runtime_literal_equal(&vector, &vector), None);
+
+        let mut expression = RValue::Binary(Binary::new(
+            RValue::Literal(vector.clone()),
+            RValue::Literal(vector),
+            BinaryOperation::Equal,
+        ));
+        specialize_rvalue(&mut expression, &FxHashMap::default());
+        assert!(matches!(expression, RValue::Binary(_)));
+    }
+
+    #[test]
+    fn statement_deinline_refuses_metamethod_risk_argument() {
+        let parameter = local("parameter");
+        let raw = vec![
+            print_x(),
+            Statement::Call(Call::new(global("consume"), vec![local_value(&parameter)])),
+        ];
+        let pat = canon(&raw);
+        let mut params = FxHashSet::default();
+        params.insert(parameter.clone());
+        let target = Target {
+            f_local: local("effectThenConsume"),
+            func_ptr: std::ptr::null::<Mutex<Function>>(),
+            kind: TKind::Void,
+            pat_raw_len: raw.len(),
+            pat_spine_len: raw.len(),
+            pat_nodes: 1,
+            focused: true,
+            value_anchor: ValueAnchor::AtResultDecl,
+            prefix_len: 0,
+            pat0_kind: std::mem::discriminant(&pat[0]),
+            pat0_anchor_key: stmt_anchor_key(&pat[0]),
+            pat,
+            params,
+            locals: FxHashSet::default(),
+            param_order: vec![parameter],
+            written_params: Vec::new(),
+            unread: FxHashSet::default(),
+            leading: std::cell::OnceCell::from(crate::evaluation_order::LeadingReads::default()),
+            free_cells: std::cell::OnceCell::from(Vec::new()),
+            specializable: false,
+            specialized_floor: 0,
+            truth_params: Vec::new(),
+            type_tested: Default::default(),
+            shape: Default::default(),
+            optional_params: Vec::new(),
+            specializations: Default::default(),
+            through: Default::default(),
+            falls_off: false,
+            cps_loop_return: false,
+            loop_exit_at: None,
+            returns: Vec::new(),
+            identity_params: Vec::new(),
+            discarded: false,
+            assigns: false,
+            returns_parameter: None,
+            single_valued: false,
+            hosted: false,
+            returns_cell: None,
+            inferred: None,
+            compared: None,
+            private_closures: Default::default(),
+            orphan: None,
+            earlier_body: false,
+            proto: None,
+            evidence: false,
+            hosted_only: false,
+            fold: None,
+            fold_roots: Vec::new(),
+            lines: None,
+            own_lines: Default::default(),
+            select_truthy: Vec::new(),
+            folds_truth: false,
+            constant_params: Vec::new(),
+            captures: Default::default(),
+            search: Default::default(),
+        };
+        let left = local("left");
+        let right = local("right");
+        let candidate = canon(&[
+            print_x(),
+            Statement::Call(Call::new(
+                global("consume"),
+                vec![RValue::Binary(Binary::new(
+                    local_value(&left),
+                    local_value(&right),
+                    BinaryOperation::Add,
+                ))],
+            )),
+        ]);
+
+        assert!(
+            try_unify_site(&target, &candidate, None).is_none(),
+            "moving a potentially metamethod-backed operator before print is unsound"
+        );
+    }
+
+    #[test]
+    fn loop_return_cps_site_requires_exact_caller_continuation() {
+        let frames = local("frames");
+        let frame = local("frame");
+        let existing = local("existing");
+        let loop_guard = Statement::If(If::new(
+            RValue::Binary(Binary::new(
+                local_value(&existing),
+                local_value(&frame),
+                BinaryOperation::Equal,
+            )),
+            Block(vec![Statement::Return(Return::default())]),
+            Block::default(),
+        ));
+        let raw = vec![Statement::If(If::new(
+            local_value(&frame),
+            Block(vec![
+                Statement::GenericFor(GenericFor::new(
+                    vec![existing.clone()],
+                    vec![local_value(&frames)],
+                    Block(vec![loop_guard]),
+                )),
+                Statement::Call(Call::new(
+                    global("insertFrame"),
+                    vec![local_value(&frames), local_value(&frame)],
+                )),
+            ]),
+            Block::default(),
+        ))];
+        let pat = canon(&raw);
+        let mut params = FxHashSet::default();
+        params.insert(frame.clone());
+        let mut locals = FxHashSet::default();
+        collect_declared_locals(&pat, &mut locals);
+        let target = Target {
+            f_local: local("addFrame"),
+            func_ptr: std::ptr::null::<Mutex<Function>>(),
+            kind: TKind::Void,
+            pat_raw_len: raw.len(),
+            pat_spine_len: raw.len(),
+            pat_nodes: 1,
+            focused: true,
+            value_anchor: ValueAnchor::AtResultDecl,
+            prefix_len: 0,
+            pat0_kind: std::mem::discriminant(&pat[0]),
+            pat0_anchor_key: stmt_anchor_key(&pat[0]),
+            pat,
+            params,
+            locals,
+            param_order: vec![frame],
+            written_params: Vec::new(),
+            unread: FxHashSet::default(),
+            leading: std::cell::OnceCell::from(crate::evaluation_order::LeadingReads::default()),
+            free_cells: std::cell::OnceCell::from(Vec::new()),
+            specializable: false,
+            specialized_floor: 0,
+            truth_params: Vec::new(),
+            type_tested: Default::default(),
+            shape: Default::default(),
+            optional_params: Vec::new(),
+            specializations: Default::default(),
+            through: Default::default(),
+            falls_off: false,
+            cps_loop_return: true,
+            loop_exit_at: None,
+            returns: Vec::new(),
+            identity_params: Vec::new(),
+            discarded: false,
+            assigns: false,
+            returns_parameter: None,
+            single_valued: false,
+            hosted: false,
+            returns_cell: None,
+            inferred: None,
+            compared: None,
+            private_closures: Default::default(),
+            orphan: None,
+            earlier_body: false,
+            proto: None,
+            evidence: false,
+            hosted_only: false,
+            fold: None,
+            fold_roots: Vec::new(),
+            lines: None,
+            own_lines: Default::default(),
+            select_truthy: Vec::new(),
+            folds_truth: false,
+            constant_params: Vec::new(),
+            captures: Default::default(),
+            search: Default::default(),
+        };
+
+        let actual = local("actual");
+        let caller_existing = local("callerExisting");
+        let continuation = vec![
+            Statement::Call(Call::new(global("afterHelper"), vec![local_value(&actual)])),
+            Statement::Return(Return::default()),
+        ];
+        let mut loop_body = vec![Statement::If(If::new(
+            RValue::Binary(Binary::new(
+                local_value(&caller_existing),
+                local_value(&actual),
+                BinaryOperation::NotEqual,
+            )),
+            Block(vec![Statement::Continue(crate::Continue {})]),
+            Block::default(),
+        ))];
+        loop_body.extend(continuation.clone());
+        let mut normal_path = vec![
+            Statement::GenericFor(GenericFor::new(
+                vec![caller_existing.clone()],
+                vec![local_value(&frames)],
+                Block(loop_body),
+            )),
+            Statement::Call(Call::new(
+                global("insertFrame"),
+                vec![local_value(&frames), local_value(&actual)],
+            )),
+        ];
+        // Luau clones K after both the loop-return edge and the helper's normal
+        // fallthrough.  The enclosing empty arm reaches the external K directly.
+        normal_path.extend(continuation.clone());
+        let window = vec![Statement::If(If::new(local_value(&actual), Block(normal_path), Block::default()))];
+        let candidate = canon(&window);
+
+        let unified = try_unify_cps_site(&target, &window, &candidate, &continuation, None)
+            .expect("verified cloned continuation should recover the loop-return helper");
+        assert!(rvalue_exact_eq(&unified.args[0], &local_value(&actual)));
+
+        let structured_loop_body = vec![Statement::If(If::new(
+            RValue::Binary(Binary::new(
+                local_value(&caller_existing),
+                local_value(&actual),
+                BinaryOperation::Equal,
+            )),
+            Block(continuation.clone()),
+            Block::default(),
+        ))];
+        let mut structured_normal_path = vec![
+            Statement::GenericFor(GenericFor::new(
+                vec![caller_existing],
+                vec![local_value(&frames)],
+                Block(structured_loop_body),
+            )),
+            Statement::Call(Call::new(
+                global("insertFrame"),
+                vec![local_value(&frames), local_value(&actual)],
+            )),
+        ];
+        structured_normal_path.extend(continuation.clone());
+        let structured_window =
+            vec![Statement::If(If::new(local_value(&actual), Block(structured_normal_path), Block::default()))];
+        let structured_candidate = canon(&structured_window);
+        let structured = try_unify_cps_site(&target, &structured_window, &structured_candidate, &continuation, None)
+            .expect("pre-guard-continue structured loop exit should also refold");
+        assert!(rvalue_exact_eq(&structured.args[0], &local_value(&actual)));
+
+        let wrong_continuation = vec![
+            Statement::Call(Call::new(
+                global("differentAfter"),
+                vec![local_value(&actual)],
+            )),
+            Statement::Return(Return::default()),
+        ];
+        assert!(
+            try_unify_cps_site(&target, &window, &candidate, &wrong_continuation, None).is_none(),
+            "a different caller continuation must refuse CPS refolding"
+        );
+    }
+
+    #[test]
+    fn cps_continuation_is_only_accepted_at_true_tail_positions() {
+        let target = void_target(vec![print_x()], FxHashSet::default());
+        let continuation = vec![
+            Statement::Call(Call::new(global("after"), Vec::new())),
+            Statement::Return(Return::default()),
+        ];
+        let pattern = vec![
+            Statement::If(If::new(
+                RValue::Literal(Literal::Boolean(true)),
+                Block(vec![Statement::Call(Call::new(
+                    global("inside"),
+                    Vec::new(),
+                ))]),
+                Block::default(),
+            )),
+            Statement::Call(Call::new(global("laterInCallee"), Vec::new())),
+        ];
+        let mut nested = vec![Statement::Call(Call::new(global("inside"), Vec::new()))];
+        nested.extend(continuation.clone());
+        let candidate = vec![
+            Statement::If(If::new(
+                RValue::Literal(Literal::Boolean(true)),
+                Block(nested),
+                Block::default(),
+            )),
+            Statement::Call(Call::new(global("laterInCallee"), Vec::new())),
+        ];
+
+        assert!(!cps_unify_block(
+            &target,
+            &pattern,
+            &candidate,
+            &continuation,
+            true,
+            &mut Bindings::default(),
+        ));
+    }
+
+    #[test]
+    fn cps_exact_loop_return_cannot_skip_caller_continuation() {
+        let target = void_target(vec![print_x()], FxHashSet::default());
+        let continuation = vec![Statement::Return(Return::default())];
+        let pattern = vec![Statement::While(While::new(
+            RValue::Literal(Literal::Boolean(true)),
+            Block(vec![Statement::Return(Return::default())]),
+        ))];
+        let candidate = canon(&pattern);
+
+        assert!(!cps_unify_block(
+            &target,
+            &pattern,
+            &candidate,
+            &continuation,
+            true,
+            &mut Bindings::default(),
+        ));
+    }
+
+    #[test]
+    fn cps_exact_repeat_return_cannot_skip_caller_continuation() {
+        let target = void_target(vec![print_x()], FxHashSet::default());
+        let continuation = vec![Statement::Return(Return::default())];
+        let pattern = vec![Statement::Repeat(Repeat::new(
+            RValue::Literal(Literal::Boolean(false)),
+            Block(vec![Statement::Return(Return::default())]),
+        ))];
+        let candidate = canon(&pattern);
+
+        assert!(!cps_unify_block(
+            &target,
+            &pattern,
+            &candidate,
+            &continuation,
+            true,
+            &mut Bindings::default(),
+        ));
+    }
+
+    #[test]
+    fn cps_continuation_requires_return_not_loop_control() {
+        assert!(!sequence_has_return_tail(&[Statement::Break(Break {})]));
+        assert!(!sequence_has_return_tail(&[Statement::Continue(
+            crate::Continue {},
+        )]));
+        assert!(sequence_has_return_tail(&[Statement::Return(
+            Return::default(),
+        )]));
+
+        let mixed = vec![
+            Statement::If(If::new(
+                RValue::Literal(Literal::Boolean(true)),
+                Block(vec![Statement::Break(Break {})]),
+                Block::default(),
+            )),
+            Statement::Return(Return::default()),
+        ];
+        assert!(sequence_has_return_tail(&mixed));
+        assert!(has_depth_zero_loop_control(&mixed, 0));
+    }
+
+    /// P7-A: a call/method-call leaf (`return g(x)`) is an admissible Value leaf —
+    /// the single-LHS `RESULT = g(x)` inlined site truncates it to one value, so
+    /// the candidate shape proves the arity. (Refused pre-P7-A.)
+    #[test]
+    fn call_leaf_is_an_admissible_value_leaf_p7a() {
+        let c = local("c");
+        let body = vec![Statement::If(If::new(
+            local_value(&c),
+            Block(vec![return_one(RValue::Call(Call::new(
+                global("g"),
+                vec![local_value(&c)],
+            )))]),
+            Block(vec![return_one(RValue::Literal(Literal::Nil))]),
+        ))];
+        let pat = canon(&body);
+        assert!(value_leaf_shape(&pat), "call leaf must be admissible");
+        assert!(matches!(classify_returns(&body), Some((TKind::Value, false, _))));
+    }
+
+    /// P7-A boundary: a bare `...` (vararg) leaf is STILL refused — its multi-value
+    /// spread has no provable single-value truncation point. Likewise a 2-value
+    /// `return a, b` stays refused (returns_bad's multi-value arm).
+    #[test]
+    fn vararg_and_multivalue_leaves_still_refused_p7a() {
+        let vararg_body = vec![Statement::Return(Return::new(vec![RValue::VarArg(
+            crate::VarArg,
+        )]))];
+        assert!(
+            classify_returns(&vararg_body).is_none(),
+            "a bare vararg return must stay refused"
+        );
+
+        let multi_body = vec![Statement::Return(Return::new(vec![
+            string("a"),
+            string("b"),
+        ]))];
+        assert!(
+            classify_returns(&multi_body).is_none(),
+            "a 2-value return must stay refused"
+        );
+    }
+
+    // === Soundness-boundary tripwires (lock in the SKIP decisions; guard the
+    //     P6/P7 widenings from ever matching an unsound shape) ===
+
+    /// P3: the `anchors_in_block < 2` readability gate keeps a trivial body
+    /// (`return x + 1`, 0 anchors) out — de-inlining it to `f(x)` would be LESS
+    /// readable than the inlined form. Lowering this gate is the report's
+    /// largest-recall idea but is refused on readability grounds.
+    #[test]
+    fn anchor_gate_refuses_trivial_body_p3() {
+        let x = local("x");
+        let trivial = canon(&[return_one(add_one(&x))]); // `return x + 1`
+        assert!(
+            anchors_in_block(&trivial) < 2,
+            "a trivial add-one helper must stay below the anchor floor"
+        );
+    }
+
+    /// P12: `unify_local` injectivity must refuse mapping TWO distinct callee
+    /// locals onto ONE caller local — coalescing two simultaneously-live locals
+    /// into one would assert shared storage the original did not have.
+    #[test]
+    fn injectivity_two_locals_one_caller_refused_p12() {
+        let a = local("a");
+        let b = local("b");
+        let mut locals = FxHashSet::default();
+        locals.insert(a.clone());
+        locals.insert(b.clone());
+        let pat = vec![
+            Statement::Call(Call::new(global("print"), vec![local_value(&a)])),
+            Statement::Call(Call::new(global("print"), vec![local_value(&b)])),
+        ];
+        let t = void_target(pat, locals);
+
+        let c = local("c");
+        let cand = vec![
+            Statement::Call(Call::new(global("print"), vec![local_value(&c)])),
+            Statement::Call(Call::new(global("print"), vec![local_value(&c)])),
+        ];
+        assert!(
+            try_unify_site(&t, &cand, None).is_none(),
+            "two callee locals mapping to one caller local must be refused"
+        );
+    }
+
+    /// P11-A: a window covering a function's ENTIRE top-level body is refused (the
+    /// thin-wrapper / mutual-clone hazard — a whole-body structural match is the
+    /// least-evidential match for the -O2 marker). The same window matches fine
+    /// when it is NOT the whole body.
+    #[test]
+    fn whole_body_wrapper_refused_p11a() {
+        let pat = vec![print_x(), Statement::Call(Call::new(global("foo"), vec![]))];
+        let t = void_target(pat, FxHashSet::default());
+        let cand = vec![print_x(), Statement::Call(Call::new(global("foo"), vec![]))];
+        let mut canon_cache = CanonCache::default();
+
+        // is_func_body_top = true AND the window is the whole body -> refused.
+        assert!(
+            match_void(&cand, 0, &t, false, true, &[], false, &mut Liveness::default(), &mut canon_cache, None).is_none(),
+            "replacing a function's entire body with one call must be refused"
+        );
+        // Not the whole body (is_func_body_top = false) -> matches.
+        assert!(
+            match_void(&cand, 0, &t, false, false, &[], false, &mut Liveness::default(), &mut canon_cache, None).is_some(),
+            "the same region matches when it is not the whole body"
+        );
+    }
+
+    /// P8: a mutable-parameter accumulator (`p = math.max(p, 0)`, p used as LHS)
+    /// must NOT de-inline. Register coalescing makes it `arg = math.max(arg, 0)` on
+    /// a caller-visible local in place — `f(arg)` would be wrong (the call does not
+    /// write arg). `unify_local`'s param-identity requirement refuses it, which the
+    /// P6 prefix widening must not loosen.
+    #[test]
+    fn mutable_param_accumulator_refused_p8() {
+        let p = local("p");
+        let math_max = |v: RValue| {
+            RValue::Call(Call::new(
+                RValue::Index(Index::new(global("math"), string("max"))),
+                vec![v, number(0.0)],
+            ))
+        };
+        // helper body: `p = math.max(p, 0) ; return p` (p is a PARAMETER).
+        let pat = canon(&[
+            assign_local(&p, math_max(local_value(&p)), false),
+            return_one(local_value(&p)),
+        ]);
+        let pat0_kind = std::mem::discriminant(&pat[0]);
+        let pat0_anchor_key = stmt_anchor_key(&pat[0]);
+        let mut params = FxHashSet::default();
+        params.insert(p.clone());
+        let t = Target {
+            f_local: local("f"),
+            func_ptr: std::ptr::null::<Mutex<Function>>(),
+            kind: TKind::Value,
+            pat_raw_len: 2,
+            pat_spine_len: 2,
+            pat_nodes: 1,
+            focused: true,
+            value_anchor: ValueAnchor::AtPrefix,
+            prefix_len: 1,
+            pat0_kind,
+            pat0_anchor_key,
+            pat,
+            params,
+            locals: FxHashSet::default(),
+            param_order: vec![p.clone()],
+            written_params: Vec::new(),
+            unread: FxHashSet::default(),
+            leading: std::cell::OnceCell::from(crate::evaluation_order::LeadingReads::default()),
+            free_cells: std::cell::OnceCell::from(Vec::new()),
+            specializable: false,
+            specialized_floor: 0,
+            truth_params: Vec::new(),
+            type_tested: Default::default(),
+            shape: Default::default(),
+            optional_params: Vec::new(),
+            specializations: Default::default(),
+            through: Default::default(),
+            falls_off: false,
+            cps_loop_return: false,
+            loop_exit_at: None,
+            returns: Vec::new(),
+            identity_params: Vec::new(),
+            discarded: false,
+            assigns: false,
+            returns_parameter: None,
+            single_valued: false,
+            hosted: false,
+            returns_cell: None,
+            inferred: None,
+            compared: None,
+            private_closures: Default::default(),
+            orphan: None,
+            earlier_body: false,
+            proto: None,
+            evidence: false,
+            hosted_only: false,
+            fold: None,
+            fold_roots: Vec::new(),
+            lines: None,
+            own_lines: Default::default(),
+            select_truthy: Vec::new(),
+            folds_truth: false,
+            constant_params: Vec::new(),
+            captures: Default::default(),
+            search: Default::default(),
+        };
+
+        let arg = local("arg");
+        let v = local("v");
+        let cand = vec![
+            assign_local(&arg, math_max(local_value(&arg)), false),
+            init_less_decl(&v),
+            assign_local(&v, local_value(&arg), false),
+            print_x(),
+        ];
+        assert!(
+            match_value_prefixed(&cand, 0, &t, None, false, &mut Liveness::default(), usize::MAX).is_none(),
+            "an in-place accumulator with a param-LHS must not de-inline"
+        );
+    }
+
+    /// F2: a candidate region carrying TWO interposed `Empty`s must still match.
+    /// The old raw ceiling `pat_raw_len + 1` capped the window at 4 raw
+    /// statements — one short of the 5 needed (3 calls + 2 trivia) — silently
+    /// missing the reconstruction; the effective-count ceiling (trivia don't
+    /// consume the budget) reaches it.
+    #[test]
+    fn void_region_with_two_interposed_trivia_matches_f2() {
+        let mk = || Statement::Empty(Empty {});
+        let call = |s: &str| Statement::Call(Call::new(global("print"), vec![string(s)]));
+        let pat = vec![call("a"), call("b"), call("c")];
+        let t = void_target(pat, FxHashSet::default());
+        let cand = vec![
+            call("a"),
+            mk(),
+            call("b"),
+            mk(),
+            call("c"),
+            print_x(), // trailing real stmt: the window must stop before it (canon != kc)
+        ];
+        let mut canon_cache = CanonCache::default();
+        let hit = match_void(&cand, 0, &t, false, false, &[], false, &mut Liveness::default(), &mut canon_cache, None)
+            .expect("two interposed trivia must not exceed the effective window ceiling");
+        assert_eq!(
+            hit.consume, 5,
+            "window spans the 3 calls + 2 interior trivia"
+        );
+    }
+
+    /// Build a Void target with the given param order and a set of NEVER-read params
+    /// (F6a). `print(read_param)` twice is the body; the read param binds, the unread
+    /// ones are supplied as `nil` (trailing ones trimmed) by `try_unify_site`.
+    fn unused_param_void_target(
+        param_order: Vec<RcLocal>,
+        read: &RcLocal,
+        unread: &[RcLocal],
+    ) -> Target {
+        let pat = vec![
+            Statement::Call(Call::new(global("print"), vec![local_value(read)])),
+            Statement::Call(Call::new(global("print"), vec![local_value(read)])),
+        ];
+        let pat0_kind = std::mem::discriminant(&pat[0]);
+        let pat0_anchor_key = stmt_anchor_key(&pat[0]);
+        let params: FxHashSet<RcLocal> = param_order.iter().cloned().collect();
+        let unread_set: FxHashSet<RcLocal> = unread.iter().cloned().collect();
+        Target {
+            f_local: local("f"),
+            func_ptr: std::ptr::null::<Mutex<Function>>(),
+            kind: TKind::Void,
+            // These F6a tests call `try_unify_site` directly (which never reads
+            // `pat_raw_len`); canon len == raw len == 2 here, so the nominal value is
+            // fine. A window-scan (match_void) test would need the RAW body length.
+            pat_raw_len: pat.len(),
+            pat_spine_len: tail_spine_len(&pat),
+            pat_nodes: 1,
+            focused: true,
+            value_anchor: ValueAnchor::AtResultDecl,
+            prefix_len: 0,
+            pat0_kind,
+            pat0_anchor_key,
+            pat,
+            params,
+            locals: FxHashSet::default(),
+            param_order,
+            written_params: Vec::new(),
+            unread: unread_set,
+            leading: std::cell::OnceCell::from(crate::evaluation_order::LeadingReads::default()),
+            free_cells: std::cell::OnceCell::from(Vec::new()),
+            specializable: false,
+            specialized_floor: 0,
+            truth_params: Vec::new(),
+            type_tested: Default::default(),
+            shape: Default::default(),
+            optional_params: Vec::new(),
+            specializations: Default::default(),
+            through: Default::default(),
+            falls_off: false,
+            cps_loop_return: false,
+            loop_exit_at: None,
+            returns: Vec::new(),
+            identity_params: Vec::new(),
+            discarded: false,
+            assigns: false,
+            returns_parameter: None,
+            single_valued: false,
+            hosted: false,
+            returns_cell: None,
+            inferred: None,
+            compared: None,
+            private_closures: Default::default(),
+            orphan: None,
+            earlier_body: false,
+            proto: None,
+            evidence: false,
+            hosted_only: false,
+            fold: None,
+            fold_roots: Vec::new(),
+            lines: None,
+            own_lines: Default::default(),
+            select_truthy: Vec::new(),
+            folds_truth: false,
+            constant_params: Vec::new(),
+            captures: Default::default(),
+            search: Default::default(),
+        }
+    }
+
+    /// F6a: a TRAILING never-read parameter no longer blocks de-inline; the dropped
+    /// arg is trimmed (`f(a, unused)` called `f(x, 999)` reconstructs as `f(x)`).
+    #[test]
+    fn unused_trailing_param_de_inlines_with_trimmed_arg_f6a() {
+        let a = local("a");
+        let unused = local("u");
+        let t = unused_param_void_target(vec![a.clone(), unused.clone()], &a, &[unused.clone()]);
+        let c = local("c");
+        let cand = vec![
+            Statement::Call(Call::new(global("print"), vec![local_value(&c)])),
+            Statement::Call(Call::new(global("print"), vec![local_value(&c)])),
+        ];
+        let u = try_unify_site(&t, &cand, None).expect("unused trailing param must not block de-inline");
+        assert_eq!(
+            u.args.len(),
+            1,
+            "trailing nil for the unused param is trimmed"
+        );
+        assert!(matches!(&u.args[0], RValue::Local(l) if l == &c));
+    }
+
+    /// F6a: an INTERIOR never-read parameter is preserved as `nil` to keep positions
+    /// (`f(unused, b)` called `f(999, x)` reconstructs as `f(nil, x)`).
+    #[test]
+    fn unused_interior_param_de_inlines_with_nil_f6a() {
+        let unused = local("u");
+        let b = local("b");
+        let t = unused_param_void_target(vec![unused.clone(), b.clone()], &b, &[unused.clone()]);
+        let c = local("c");
+        let cand = vec![
+            Statement::Call(Call::new(global("print"), vec![local_value(&c)])),
+            Statement::Call(Call::new(global("print"), vec![local_value(&c)])),
+        ];
+        let u = try_unify_site(&t, &cand, None).expect("interior unused param must not block de-inline");
+        assert_eq!(u.args.len(), 2);
+        assert!(
+            matches!(&u.args[0], RValue::Literal(Literal::Nil)),
+            "interior unused param -> nil placeholder"
+        );
+        assert!(matches!(&u.args[1], RValue::Local(l) if l == &c));
+    }
+
+    /// F6a soundness boundary: a param that the body READS but that fails to bind
+    /// (genuine mismatch) still refuses the whole site — only NEVER-read params get
+    /// the nil treatment.
+    #[test]
+    fn read_param_that_fails_to_bind_still_refused_f6a() {
+        let a = local("a");
+        // `a` IS read by the body but is NOT in `unread`.
+        let t = unused_param_void_target(vec![a.clone()], &a, &[]);
+        // candidate whose second print reads a DIFFERENT local than the first ->
+        // `a` binds to the first, the second occurrence mismatches -> refuse.
+        let c = local("c");
+        let d = local("d");
+        let cand = vec![
+            Statement::Call(Call::new(global("print"), vec![local_value(&c)])),
+            Statement::Call(Call::new(global("print"), vec![local_value(&d)])),
+        ];
+        assert!(
+            try_unify_site(&t, &cand, None).is_none(),
+            "a read param with inconsistent bindings must refuse, never default to nil"
+        );
+    }
+
+    // === §8: call-site value de-inline with an interposed RESULT decl ===
+
+    fn boolean(b: bool) -> RValue {
+        RValue::Literal(Literal::Boolean(b))
+    }
+
+    fn field(obj: RValue, name: &str) -> RValue {
+        RValue::Index(Index::new(obj, string(name)))
+    }
+
+    fn bin(left: RValue, op: BinaryOperation, right: RValue) -> RValue {
+        RValue::Binary(Binary::new(left, right, op))
+    }
+
+    fn call1(callee: RValue, arg: RValue) -> RValue {
+        RValue::Call(Call::new(callee, vec![arg]))
+    }
+
+    fn not_rv(v: RValue) -> RValue {
+        RValue::Unary(Unary {
+            node_origin: Default::default(),
+            value: Box::new(v),
+            operation: UnaryOperation::Not,
+        })
+    }
+
+    fn if_stmt(cond: RValue, then_b: Vec<Statement>, else_b: Vec<Statement>) -> Statement {
+        Statement::If(If::new(cond, Block(then_b), Block(else_b)))
+    }
+
+    #[test]
+    fn shape_filter_preserves_every_alignment_including_early_returns_and_empty_arms() {
+        let (flag, mode, result) = (local("flag"), local("mode"), local("result"));
+        let store = assign_local(&result, number(1.0), false);
+        let early = if_stmt(local_value(&mode), vec![return_one(number(1.0))], vec![]);
+        let branch = if_stmt(local_value(&flag), vec![print_x(), early.clone()], vec![store.clone()]);
+        let mut target = void_target(vec![branch.clone(), print_x(), return_one(number(2.0))], Default::default());
+        target.params = [flag, mode].into_iter().collect();
+        let choices = [print_x(), store, if_stmt(number(1.0), vec![], vec![]), print_local(&result), init_less_decl(&result)];
+        let mut accepted = 0;
+        let mut pruned = 0;
+        for length in 0..=4 {
+            for mut index in 0..choices.len().pow(length) {
+                let site: Vec<_> = (0..length).map(|_| {
+                    let value = choices[index % choices.len()].clone();
+                    index /= choices.len();
+                    value
+                }).collect();
+                let mut budget = ALIGN_BUDGET;
+                let found = align_seed(&target, &target.ctx(), &target.pat, None, &site, Bindings::default(), vec![], &mut budget);
+                let possible = target.shape.may_align(&target, &site);
+                assert!(possible || found.is_none(), "missed {site:?}");
+                accepted += usize::from(found.is_some());
+                pruned += usize::from(!possible);
+            }
+        }
+        assert!(accepted > 3 && pruned > 600);
+        let table = assign_local(&result, RValue::Table(Table::default()), true);
+        let pattern = void_target(vec![table, print_x()], Default::default());
+        let folded = RValue::Table(Table::new(vec![(Some(string("first")), number(1.0))]));
+        assert!(pattern.shape.may_align(&pattern, &[assign_local(&result, folded, true)]));
+        // More states than fit must leave the decision to the original matcher.
+        let large = void_target(vec![print_x(); 64], Default::default());
+        assert!(large.shape.may_align(&large, &[]));
+    }
+
+    /// init-less `local l` (a RESULT-register declaration).
+    fn init_less_decl(l: &RcLocal) -> Statement {
+        Statement::Assign(Assign {
+            node_origin: Default::default(),
+            left: vec![LValue::Local(l.clone())],
+            right: vec![],
+            prefix: true,
+            parallel: false, compound: false,
+        })
+    }
+
+    fn void_return() -> Statement {
+        Statement::Return(Return::default())
+    }
+
+    /// Build an `AtPrefix` Value target directly from a callee body whose canon is
+    /// `[<one prefix Assign>, <value branch>]` (mirrors `collect_targets`).
+    fn value_prefix_target(body: &[Statement]) -> Target {
+        let pat = canon(body);
+        assert_eq!(pat.len(), 2, "test body must canon to [prefix, branch]");
+        assert!(
+            matches!(pat[0], Statement::Assign(_)),
+            "prefix must be an Assign"
+        );
+        let mut locals = FxHashSet::default();
+        collect_declared_locals(&pat, &mut locals);
+        let pat0_kind = std::mem::discriminant(&pat[0]);
+        let pat0_anchor_key = stmt_anchor_key(&pat[0]);
+        Target {
+            f_local: local("f"),
+            func_ptr: std::ptr::null::<Mutex<Function>>(),
+            kind: TKind::Value,
+            pat_raw_len: body.len(),
+            pat_spine_len: body.len(),
+            pat_nodes: 1,
+            focused: true,
+            value_anchor: ValueAnchor::AtPrefix,
+            prefix_len: 1,
+            pat0_kind,
+            pat0_anchor_key,
+            pat,
+            params: FxHashSet::default(),
+            locals,
+            param_order: Vec::new(),
+            written_params: Vec::new(),
+            unread: FxHashSet::default(),
+            leading: std::cell::OnceCell::from(crate::evaluation_order::LeadingReads::default()),
+            free_cells: std::cell::OnceCell::from(Vec::new()),
+            specializable: false,
+            specialized_floor: 0,
+            truth_params: Vec::new(),
+            type_tested: Default::default(),
+            shape: Default::default(),
+            optional_params: Vec::new(),
+            specializations: Default::default(),
+            through: Default::default(),
+            falls_off: false,
+            cps_loop_return: false,
+            loop_exit_at: None,
+            returns: Vec::new(),
+            identity_params: Vec::new(),
+            discarded: false,
+            assigns: false,
+            returns_parameter: None,
+            single_valued: false,
+            hosted: false,
+            returns_cell: None,
+            inferred: None,
+            compared: None,
+            private_closures: Default::default(),
+            orphan: None,
+            earlier_body: false,
+            proto: None,
+            evidence: false,
+            hosted_only: false,
+            fold: None,
+            fold_roots: Vec::new(),
+            lines: None,
+            own_lines: Default::default(),
+            select_truthy: Vec::new(),
+            folds_truth: false,
+            constant_params: Vec::new(),
+            captures: Default::default(),
+            search: Default::default(),
+        }
+    }
+
+    /// P6: build an `AtPrefix` Value target with K>=1 leading non-branch prefix
+    /// statements (`prefix_len == pat.len() - 1`), mirroring `collect_targets`.
+    fn value_prefix_target_k(body: &[Statement]) -> Target {
+        let pat = canon(body);
+        let k = pat.len() - 1;
+        assert!(k >= 1, "need at least one prefix statement");
+        assert!(
+            pat[..k].iter().all(|s| matches!(
+                s,
+                Statement::Assign(_) | Statement::Call(_) | Statement::MethodCall(_)
+            )),
+            "prefix statements must be non-branch"
+        );
+        let mut locals = FxHashSet::default();
+        collect_declared_locals(&pat, &mut locals);
+        let pat0_kind = std::mem::discriminant(&pat[0]);
+        let pat0_anchor_key = stmt_anchor_key(&pat[0]);
+        Target {
+            f_local: local("f"),
+            func_ptr: std::ptr::null::<Mutex<Function>>(),
+            kind: TKind::Value,
+            pat_raw_len: body.len(),
+            pat_spine_len: body.len(),
+            pat_nodes: 1,
+            focused: true,
+            value_anchor: ValueAnchor::AtPrefix,
+            prefix_len: k,
+            pat0_kind,
+            pat0_anchor_key,
+            pat,
+            params: FxHashSet::default(),
+            locals,
+            param_order: Vec::new(),
+            written_params: Vec::new(),
+            unread: FxHashSet::default(),
+            leading: std::cell::OnceCell::from(crate::evaluation_order::LeadingReads::default()),
+            free_cells: std::cell::OnceCell::from(Vec::new()),
+            specializable: false,
+            specialized_floor: 0,
+            truth_params: Vec::new(),
+            type_tested: Default::default(),
+            shape: Default::default(),
+            optional_params: Vec::new(),
+            specializations: Default::default(),
+            through: Default::default(),
+            falls_off: false,
+            cps_loop_return: false,
+            loop_exit_at: None,
+            returns: Vec::new(),
+            identity_params: Vec::new(),
+            discarded: false,
+            assigns: false,
+            returns_parameter: None,
+            single_valued: false,
+            hosted: false,
+            returns_cell: None,
+            inferred: None,
+            compared: None,
+            private_closures: Default::default(),
+            orphan: None,
+            earlier_body: false,
+            proto: None,
+            evidence: false,
+            hosted_only: false,
+            fold: None,
+            fold_roots: Vec::new(),
+            lines: None,
+            own_lines: Default::default(),
+            select_truthy: Vec::new(),
+            folds_truth: false,
+            constant_params: Vec::new(),
+            captures: Default::default(),
+            search: Default::default(),
+        }
+    }
+
+    /// The flagship AfkClient `isAfkEnabled` case: a guard-leading value callee with
+    /// a callee-prefix local before the interposed RESULT decl. Exercises BOTH §8
+    /// changes — the prefix-aware window AND the guard-polarity flip (the inline
+    /// copy's `if Enabled == false then v2=false …` is the NEGATED+SWAPPED mirror of
+    /// the canon'd pattern's `if Enabled ~= false then … else return false`).
+    #[test]
+    fn afk_value_prefix_guard_flip_matches() {
+        let afk = local("afkConfig"); // external/upvalue — same RcLocal both sides
+        let place_id = local("placeId");
+        let body = vec![
+            assign_local(
+                &place_id,
+                call1(global("tonumber"), field(local_value(&afk), "PlaceId")),
+                true,
+            ),
+            if_stmt(
+                bin(
+                    field(local_value(&afk), "Enabled"),
+                    BinaryOperation::Equal,
+                    boolean(false),
+                ),
+                vec![return_one(boolean(false))],
+                vec![],
+            ),
+            if_stmt(
+                bin(
+                    local_value(&place_id),
+                    BinaryOperation::And,
+                    bin(
+                        local_value(&place_id),
+                        BinaryOperation::GreaterThan,
+                        number(0.0),
+                    ),
+                ),
+                vec![return_one(bin(
+                    field(global("game"), "PlaceId"),
+                    BinaryOperation::Equal,
+                    local_value(&place_id),
+                ))],
+                vec![return_one(bin(
+                    field(global("game"), "PlaceId"),
+                    BinaryOperation::Equal,
+                    number(0.0),
+                ))],
+            ),
+        ];
+        let t = value_prefix_target(&body);
+
+        let v = local("v");
+        let v2 = local("v2");
+        let candidate = vec![
+            assign_local(
+                &v,
+                call1(global("tonumber"), field(local_value(&afk), "PlaceId")),
+                true,
+            ),
+            init_less_decl(&v2),
+            if_stmt(
+                bin(
+                    field(local_value(&afk), "Enabled"),
+                    BinaryOperation::Equal,
+                    boolean(false),
+                ),
+                vec![assign_local(&v2, boolean(false), false)],
+                vec![if_stmt(
+                    bin(
+                        local_value(&v),
+                        BinaryOperation::And,
+                        bin(local_value(&v), BinaryOperation::GreaterThan, number(0.0)),
+                    ),
+                    vec![assign_local(
+                        &v2,
+                        bin(
+                            field(global("game"), "PlaceId"),
+                            BinaryOperation::Equal,
+                            local_value(&v),
+                        ),
+                        false,
+                    )],
+                    vec![assign_local(
+                        &v2,
+                        bin(
+                            field(global("game"), "PlaceId"),
+                            BinaryOperation::Equal,
+                            number(0.0),
+                        ),
+                        false,
+                    )],
+                )],
+            ),
+            if_stmt(not_rv(local_value(&v2)), vec![void_return()], vec![]),
+        ];
+
+        let hit = match_value_prefixed(&candidate, 0, &t, None, false, &mut Liveness::default(), usize::MAX)
+            .expect("isAfkEnabled prefix + guard-polarity flip should match");
+        assert_eq!(hit.consume, 3, "consume prefix + decl + value branch");
+        assert_eq!(hit.results, vec![v2]);
+        assert!(hit.args.is_empty(), "isAfkEnabled has no parameters");
+    }
+
+    /// An if/else value callee (non-empty else, NOT a guard) keeps the SAME polarity
+    /// on both sides, so the prefix fix alone suffices and the flip is a no-op.
+    #[test]
+    fn value_prefix_if_else_matches_without_flip() {
+        let obj = local("obj");
+        let k = local("k");
+        let body = vec![
+            assign_local(&k, field(local_value(&obj), "Field"), true),
+            if_stmt(
+                bin(local_value(&k), BinaryOperation::Equal, number(1.0)),
+                vec![return_one(string("a"))],
+                vec![return_one(string("b"))],
+            ),
+        ];
+        let t = value_prefix_target(&body);
+
+        let k2 = local("k2");
+        let v = local("v");
+        let candidate = vec![
+            assign_local(&k2, field(local_value(&obj), "Field"), true),
+            init_less_decl(&v),
+            if_stmt(
+                bin(local_value(&k2), BinaryOperation::Equal, number(1.0)),
+                vec![assign_local(&v, string("a"), false)],
+                vec![assign_local(&v, string("b"), false)],
+            ),
+            print_x(), // trailing stmt: window isn't whole-body; doesn't read k2
+        ];
+
+        let hit = match_value_prefixed(&candidate, 0, &t, None, false, &mut Liveness::default(), usize::MAX)
+            .expect("if/else value prefix should match without a flip");
+        assert_eq!(hit.consume, 3);
+        assert_eq!(hit.results, vec![v]);
+    }
+
+    /// F10a hardening: a value-return result-write leaf carrying `prefix = true` (a
+    /// `local v = X` redeclaration rather than the plain `v = X` reassignment the
+    /// single-declaration invariant guarantees) must NOT unify as the result lane —
+    /// splicing it would change `v`'s scope. The (Return, Assign) arm now requires
+    /// `!prefix && !parallel`, mirroring `result_decl` and the (Assign, Assign) arm.
+    #[test]
+    fn value_leaf_with_prefix_redeclaration_refused_f10a() {
+        let obj = local("obj");
+        let k = local("k");
+        let body = vec![
+            assign_local(&k, field(local_value(&obj), "Field"), true),
+            if_stmt(
+                bin(local_value(&k), BinaryOperation::Equal, number(1.0)),
+                vec![return_one(string("a"))],
+                vec![return_one(string("b"))],
+            ),
+        ];
+        let t = value_prefix_target(&body);
+
+        let k2 = local("k2");
+        let v = local("v");
+        let candidate = vec![
+            assign_local(&k2, field(local_value(&obj), "Field"), true),
+            init_less_decl(&v),
+            if_stmt(
+                bin(local_value(&k2), BinaryOperation::Equal, number(1.0)),
+                // result-write leaves as `local v = …` (prefix=true) -> refused.
+                vec![assign_local(&v, string("a"), true)],
+                vec![assign_local(&v, string("b"), true)],
+            ),
+            print_x(),
+        ];
+
+        assert!(
+            match_value_prefixed(&candidate, 0, &t, None, false, &mut Liveness::default(), usize::MAX).is_none(),
+            "a prefix=true result-write leaf must not unify as the result lane (F10a)"
+        );
+    }
+
+    /// P1 regression: an `Empty` between the callee-prefix statement and the
+    /// interposed `local RESULT` decl must NOT break the AtPrefix match. The old
+    /// `d = i + p` offset pointed at it (`result_decl` -> None -> bail), silently
+    /// killing chained reconstruction; `nth_effective_index` skips the trivia
+    /// and still finds the decl, and the `consume` span removes it along with
+    /// the window.
+    #[test]
+    fn value_prefix_trivia_between_prefix_and_result_decl_still_matches() {
+        let obj = local("obj");
+        let k = local("k");
+        let body = vec![
+            assign_local(&k, field(local_value(&obj), "Field"), true),
+            if_stmt(
+                bin(local_value(&k), BinaryOperation::Equal, number(1.0)),
+                vec![return_one(string("a"))],
+                vec![return_one(string("b"))],
+            ),
+        ];
+        let t = value_prefix_target(&body);
+
+        let k2 = local("k2");
+        let v = local("v");
+        let candidate = vec![
+            assign_local(&k2, field(local_value(&obj), "Field"), true),
+            Statement::Empty(Empty {}), // left by the structurer
+            init_less_decl(&v),
+            if_stmt(
+                bin(local_value(&k2), BinaryOperation::Equal, number(1.0)),
+                vec![assign_local(&v, string("a"), false)],
+                vec![assign_local(&v, string("b"), false)],
+            ),
+            print_x(), // trailing stmt: window isn't whole-body; doesn't read k2
+        ];
+
+        let hit = match_value_prefixed(&candidate, 0, &t, None, false, &mut Liveness::default(), usize::MAX)
+            .expect("interposed trivia must not break the AtPrefix match");
+        // span = prefix(0) + trivia(1) + decl(2) + region-if(3): removes 4 stmts,
+        // leaving the trailing print.
+        assert_eq!(hit.consume, 4);
+        assert_eq!(hit.results, vec![v]);
+    }
+
+    /// P6: a Value helper with TWO leading non-branch prefix statements (K==2)
+    /// inlines as `<prefix1> ; <prefix2> ; local RESULT ; <value branch>`. The
+    /// generalised `prefix_len = pat.len()-1` + logical-index RESULT lookup must
+    /// match it (the old K==1 scope refused everything but a single prefix stmt).
+    #[test]
+    fn value_prefix_k2_matches() {
+        let obj = local("obj");
+        let a = local("a");
+        let b = local("b");
+        let body = vec![
+            assign_local(&a, field(local_value(&obj), "A"), true),
+            assign_local(&b, field(local_value(&obj), "B"), true),
+            if_stmt(
+                bin(
+                    local_value(&a),
+                    BinaryOperation::GreaterThan,
+                    local_value(&b),
+                ),
+                vec![return_one(local_value(&a))],
+                vec![return_one(local_value(&b))],
+            ),
+        ];
+        let t = value_prefix_target_k(&body);
+        assert_eq!(t.prefix_len, 2);
+
+        let a2 = local("a2");
+        let b2 = local("b2");
+        let v = local("v");
+        let candidate = vec![
+            assign_local(&a2, field(local_value(&obj), "A"), true),
+            assign_local(&b2, field(local_value(&obj), "B"), true),
+            init_less_decl(&v),
+            if_stmt(
+                bin(
+                    local_value(&a2),
+                    BinaryOperation::GreaterThan,
+                    local_value(&b2),
+                ),
+                vec![assign_local(&v, local_value(&a2), false)],
+                vec![assign_local(&v, local_value(&b2), false)],
+            ),
+            print_x(), // trailing: window isn't whole-body
+        ];
+
+        let hit = match_value_prefixed(&candidate, 0, &t, None, false, &mut Liveness::default(), usize::MAX)
+            .expect("K==2 value prefix should match");
+        // span = prefix a2(0) + prefix b2(1) + RESULT decl(2) + value-if(3).
+        assert_eq!(hit.consume, 4);
+        assert_eq!(hit.results, vec![v]);
+    }
+
+    /// P9: a guard whose condition is RELATIONAL (`<`) IS now polarity-flipped.
+    /// The flip is the value-exact, NaN-safe identity `if C then A else B ≡
+    /// if not C then B else A` realised by a structural `not`-wrap — it never
+    /// rewrites `not (k < 0)` into the NaN-unsafe `k >= 0`, so it is sound for any
+    /// condition. (Was `refuse_relational_guard_not_flipped` pre-P9.)
+    #[test]
+    fn relational_guard_is_polarity_flipped() {
+        let obj = local("obj");
+        let k = local("k");
+        let body = vec![
+            assign_local(&k, field(local_value(&obj), "Field"), true),
+            if_stmt(
+                bin(local_value(&k), BinaryOperation::LessThan, number(0.0)),
+                vec![return_one(boolean(false))],
+                vec![],
+            ),
+            return_one(local_value(&k)),
+        ];
+        let t = value_prefix_target(&body); // pat = [assign k, If(not(k<0), [return k], [return false])]
+
+        let k2 = local("k2");
+        let v = local("v");
+        let candidate = vec![
+            assign_local(&k2, field(local_value(&obj), "Field"), true),
+            init_less_decl(&v),
+            if_stmt(
+                bin(local_value(&k2), BinaryOperation::LessThan, number(0.0)),
+                vec![assign_local(&v, boolean(false), false)],
+                vec![assign_local(&v, local_value(&k2), false)],
+            ),
+            print_x(),
+        ];
+
+        // f(obj) = k=obj.Field; if k<0 then return false end; return k. The
+        // candidate computes v = (k2<0) ? false : k2 == f(obj). The flip negates
+        // the candidate's `k2<0` to `not (k2<0)` (NOT `k2>=0`) and swaps branches.
+        let hit = match_value_prefixed(&candidate, 0, &t, None, false, &mut Liveness::default(), usize::MAX)
+            .expect("relational guard condition IS polarity-flipped under P9");
+        assert_eq!(hit.consume, 3); // prefix k2(0) + RESULT decl(1) + value-if(2)
+        assert_eq!(hit.results, vec![v]);
+    }
+
+    /// Red-team: the polarity flip lines the diamond up correctly, but a leaf value
+    /// DIVERGES from the pattern. Exact unification must still refuse — the flip is
+    /// only a structural re-orientation, never a relaxation of value equality.
+    #[test]
+    fn flip_with_divergent_leaf_is_refused() {
+        let afk = local("afkConfig");
+        let place_id = local("placeId");
+        let body = vec![
+            assign_local(
+                &place_id,
+                call1(global("tonumber"), field(local_value(&afk), "PlaceId")),
+                true,
+            ),
+            if_stmt(
+                bin(
+                    field(local_value(&afk), "Enabled"),
+                    BinaryOperation::Equal,
+                    boolean(false),
+                ),
+                vec![return_one(boolean(false))],
+                vec![],
+            ),
+            if_stmt(
+                bin(
+                    local_value(&place_id),
+                    BinaryOperation::And,
+                    bin(
+                        local_value(&place_id),
+                        BinaryOperation::GreaterThan,
+                        number(0.0),
+                    ),
+                ),
+                vec![return_one(bin(
+                    field(global("game"), "PlaceId"),
+                    BinaryOperation::Equal,
+                    local_value(&place_id),
+                ))],
+                vec![return_one(bin(
+                    field(global("game"), "PlaceId"),
+                    BinaryOperation::Equal,
+                    number(0.0),
+                ))],
+            ),
+        ];
+        let t = value_prefix_target(&body);
+
+        let v = local("v");
+        let v2 = local("v2");
+        let candidate = vec![
+            assign_local(
+                &v,
+                call1(global("tonumber"), field(local_value(&afk), "PlaceId")),
+                true,
+            ),
+            init_less_decl(&v2),
+            if_stmt(
+                bin(
+                    field(local_value(&afk), "Enabled"),
+                    BinaryOperation::Equal,
+                    boolean(false),
+                ),
+                // DIVERGENT: pattern's early-return value is `false`, here it is `true`.
+                vec![assign_local(&v2, boolean(true), false)],
+                vec![if_stmt(
+                    bin(
+                        local_value(&v),
+                        BinaryOperation::And,
+                        bin(local_value(&v), BinaryOperation::GreaterThan, number(0.0)),
+                    ),
+                    vec![assign_local(
+                        &v2,
+                        bin(
+                            field(global("game"), "PlaceId"),
+                            BinaryOperation::Equal,
+                            local_value(&v),
+                        ),
+                        false,
+                    )],
+                    vec![assign_local(
+                        &v2,
+                        bin(
+                            field(global("game"), "PlaceId"),
+                            BinaryOperation::Equal,
+                            number(0.0),
+                        ),
+                        false,
+                    )],
+                )],
+            ),
+            if_stmt(not_rv(local_value(&v2)), vec![void_return()], vec![]),
+        ];
+
+        assert!(
+            match_value_prefixed(&candidate, 0, &t, None, false, &mut Liveness::default(), usize::MAX).is_none(),
+            "a divergent leaf literal must be refused even when the flip aligns the diamond"
+        );
+    }
+
+    // === DeInlineReview fixes ===
+
+    /// F4 FIX 1: `rvalue_exact_eq` is sign-of-zero / NaN bit-exact, unlike the
+    /// derived `==` the return-folding and arg-consistency gates previously used.
+    #[test]
+    fn interpolated_constant_strings_go_into_the_text() {
+        let text = |value: &str| RValue::Literal(Literal::String(value.as_bytes().to_vec()));
+        let format = |template: &str, arguments: Vec<RValue>| crate::MethodCall::new(text(template), "format".to_string(), arguments);
+        let x = local("x");
+        // A string with `%` goes in escaped; a number stays a hole.
+        let folded = interpolated_constants(&format("%* of %%%* (%*)", vec![RValue::Local(x.clone()), text("50%"), RValue::Literal(Literal::Number(1.0))]));
+        let Some(RValue::MethodCall(folded)) = folded else { panic!("{folded:?}") };
+        assert!(matches!(folded.value.as_ref(), RValue::Literal(Literal::String(t)) if t == b"%* of %%50%% (%*)"));
+        assert_eq!(folded.arguments.len(), 2);
+        // Every hole a string: the text itself.
+        assert!(matches!(interpolated_constants(&format("a%*b%%", vec![text("c")])), Some(RValue::Literal(Literal::String(t))) if t == b"acb%"));
+        // The holes of a pattern's text in a copy's.
+        let holes = interpolation_holes(&format("#%* to %* (%*)", vec![RValue::Local(x.clone()), RValue::Local(x.clone()), RValue::Local(x.clone())]),
+            &format("#%* to spr.stop (50%% off)", vec![RValue::Literal(Literal::Number(1.0))])).expect("aligned");
+        assert_eq!(holes, vec![None, Some(b"spr.stop".to_vec()), Some(b"50% off".to_vec())]);
+    }
+
+    #[test]
+    fn rvalue_exact_eq_signed_zero_and_nan() {
+        assert!(!rvalue_exact_eq(&number(0.0), &number(-0.0)));
+        assert!(rvalue_exact_eq(&number(0.0), &number(0.0)));
+        // derived `f64` eq says `NaN != NaN`; bit-exact (same payload) says equal —
+        // this only RE-ENABLES correct de-inlines, never an unsound one.
+        assert!(rvalue_exact_eq(&number(f64::NAN), &number(f64::NAN)));
+        // recursion still distinguishes a nested ±0.0.
+        assert!(!rvalue_exact_eq(
+            &bin(number(1.0), BinaryOperation::Add, number(0.0)),
+            &bin(number(1.0), BinaryOperation::Add, number(-0.0)),
+        ));
+    }
+
+    #[test]
+    fn call_matching_retains_native_paths_and_required_callee_grouping() {
+        let params = FxHashSet::default();
+        let locals = FxHashSet::default();
+        let ctx = MatchCtx { params: &params, locals: &locals, captures: None, fold: None, statement: true };
+        let call = |flags: u8| {
+            let mut call = Call::new(Index::new(global("Vector3"), string("new")).into(), vec![number(1.0), number(2.0), number(3.0)]);
+            call.builtin_fastcall = (flags & 1 != 0).then_some((54, 2));
+            call.group_callee = flags & 2 != 0;
+            call
+        };
+        for left in 0..4 {
+            for right in 0..4 {
+                assert_eq!(unify_call(&ctx, &call(left), &call(right), &mut Bindings::default()).is_ok(), left == right);
+                for scalar in [false, true] {
+                    let value = |flags| if scalar { RValue::Select(Select::Call(call(flags))) } else { RValue::Call(call(flags)) };
+                    let (left_value, right_value) = (value(left), value(right));
+                    assert_eq!(rvalue_exact_eq(&left_value, &right_value), left == right);
+                    assert_eq!(unify_rvalue(&ctx, &left_value, &right_value, &mut Bindings::default()).is_ok(), left == right);
+                }
+            }
+        }
+    }
+
+    /// F4 FIX 1 in the return-folding gate: an early `return +0.0` must not be
+    /// treated as equal to a tail `return -0.0` (they differ as `1/x`).
+    #[test]
+    fn value_tail_signed_zero_returns_refused() {
+        let body = vec![if_stmt(
+            local_value(&local("pred")),
+            vec![return_one(number(0.0))],
+            vec![],
+        )];
+        assert!(!all_returns_are(&body, &number(-0.0)));
+        assert!(all_returns_are(&body, &number(0.0)));
+    }
+
+    /// F4 FIX 2: a parameter occurring twice, bound to two DISTINCT table
+    /// constructors, is refused (different table identities); a repeated bare local
+    /// (same value) is fine — and a single-use table never reaches the repeat path.
+    #[test]
+    fn repeated_identity_arg_refused_local_ok() {
+        let p = local("p");
+        let mut params = FxHashSet::default();
+        params.insert(p.clone());
+        let locals = FxHashSet::default();
+        let ctx = MatchCtx {
+            params: &params,
+            locals: &locals,
+            captures: None,
+            fold: None,
+            statement: true,
+        };
+
+        let mut b = Bindings::default();
+        assert!(
+            unify_rvalue(
+                &ctx,
+                &local_value(&p),
+                &RValue::Table(Table::default()),
+                &mut b
+            )
+            .is_ok()
+        );
+        assert!(
+            unify_rvalue(
+                &ctx,
+                &local_value(&p),
+                &RValue::Table(Table::default()),
+                &mut b
+            )
+            .is_err(),
+            "two distinct `{{}}` arguments must not be shared across param occurrences"
+        );
+
+        let x = local("x");
+        let mut b2 = Bindings::default();
+        assert!(unify_rvalue(&ctx, &local_value(&p), &local_value(&x), &mut b2).is_ok());
+        assert!(unify_rvalue(&ctx, &local_value(&p), &local_value(&x), &mut b2).is_ok());
+    }
+
+    /// F3 boundary: a synthetic closure has no bytecode provenance, including
+    /// when hidden in an if-expression, and therefore remains unsafe.
+    #[test]
+    fn body_unsafe_sees_closure_inside_if_expression() {
+        let closure = RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(Function::default()))),
+            upvalues: Vec::new(),
+        });
+        let unsafe_body = vec![Statement::Return(Return::new(vec![RValue::IfExpression(
+            crate::IfExpression::new(local_value(&local("c")), closure, boolean(false)),
+        )]))];
+        assert!(body_unsafe(&unsafe_body));
+
+        let safe_body = vec![Statement::Return(Return::new(vec![RValue::IfExpression(
+            crate::IfExpression::new(local_value(&local("c")), number(1.0), boolean(false)),
+        )]))];
+        assert!(!body_unsafe(&safe_body));
+    }
+
+    #[test]
+    fn bytecode_closure_unifies_by_proto_capture_mode_and_mapping() {
+        let parameter = local("parameter");
+        let argument = local("argument");
+        let make = |proto, upvalue| Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(Function {
+                bytecode_proto_id: Some(proto),
+                ..Function::default()
+            }))),
+            upvalues: vec![upvalue],
+        };
+        let pattern = RValue::Closure(make(41, Upvalue::Copy(parameter.clone())));
+        let candidate = RValue::Closure(make(41, Upvalue::Copy(argument.clone())));
+        let mut params = FxHashSet::default();
+        params.insert(parameter.clone());
+        let locals = FxHashSet::default();
+        let ctx = MatchCtx {
+            params: &params,
+            locals: &locals,
+            captures: None,
+            fold: None,
+            statement: true,
+        };
+        let mut bindings = Bindings::default();
+
+        unify_rvalue(&ctx, &pattern, &candidate, &mut bindings)
+            .expect("same bytecode proto and Copy capture must unify");
+        assert!(rvalue_exact_eq(
+            bindings.params.get(&parameter).unwrap(),
+            &local_value(&argument)
+        ));
+
+        let wrong_mode = RValue::Closure(make(41, Upvalue::Ref(argument.clone())));
+        assert!(unify_rvalue(&ctx, &pattern, &wrong_mode, &mut Bindings::default()).is_err());
+
+        let wrong_proto = RValue::Closure(make(42, Upvalue::Copy(argument)));
+        assert!(unify_rvalue(&ctx, &pattern, &wrong_proto, &mut Bindings::default()).is_err());
+    }
+
+    #[test]
+    fn body_unsafe_allows_only_bytecode_proven_nested_closures() {
+        let callback = |proto| {
+            RValue::Closure(Closure {
+                node_origin: Default::default(),
+                function: ByAddress(Arc::new(Mutex::new(Function {
+                    bytecode_proto_id: proto,
+                    ..Function::default()
+                }))),
+                upvalues: Vec::new(),
+            })
+        };
+        let body = |value| vec![Statement::Call(Call::new(global("spawn"), vec![value]))];
+
+        assert!(!body_unsafe(&body(callback(Some(7)))));
+        assert!(body_unsafe(&body(callback(None))));
+    }
+
+    /// [`collapse_use`] in the chunk, with `single_valued`: every local of it
+    /// a register that reads the same before and after a call (`stable`), or
+    /// nothing known (an exhausted census).
+    fn collapse_in_chunk(s: &Statement, v: &RcLocal, call: &RValue, single_valued: &FxHashSet<RcLocal>, stable: bool) -> Option<Statement> {
+        let captures = if stable {
+            crate::deinline_safety::CaptureSafety::default()
+        } else {
+            crate::deinline_safety::CaptureSafety::exhausted_for_tests()
+        };
+        collapse_use(s, v, call, &Collapse { single_valued, captures: &captures, function: None, holders: None })
+    }
+
+    /// F2: an indexed-LHS value collapse is refused when it would reorder the
+    /// target prefix relative to the moved-in call; a bare-local LHS still
+    /// collapses, and so does an address that reads the same either way.
+    #[test]
+    fn collapse_refuses_indexed_lhs_keeps_local_lhs() {
+        let v = local("v");
+        let t = local("t");
+        let call = call1(global("f"), number(1.0));
+
+        let indexed = Statement::Assign(Assign {
+            node_origin: Default::default(),
+            left: vec![LValue::Index(Index::new(local_value(&t), string("field")))],
+            right: vec![local_value(&v)],
+            prefix: false,
+            parallel: false, compound: false,
+        });
+        let empty = FxHashSet::default();
+        assert!(collapse_in_chunk(&indexed, &v, &call, &empty, false).is_none());
+        // Store mode: an address that reads the same before and after the call
+        // (a register base, a constant key) takes the call in.
+        match collapse_in_chunk(&indexed, &v, &call, &empty, true).expect("a stable address collapses") {
+            Statement::Assign(a) => assert!(matches!(a.right[0], RValue::Call(_)) && matches!(a.left[0], LValue::Index(_))),
+            _ => panic!("expected an Assign"),
+        }
+        // Never into one of several targets: their stores have an order of their own.
+        let two = Statement::Assign(Assign {
+            node_origin: Default::default(),
+            left: vec![LValue::Index(Index::new(local_value(&t), string("field"))), LValue::Local(local("w"))],
+            right: vec![local_value(&v)],
+            prefix: false,
+            parallel: false, compound: false,
+        });
+        let proven: FxHashSet<RcLocal> = [local("f")].into_iter().collect();
+        assert!(collapse_in_chunk(&two, &v, &call, &proven, true).is_none());
+
+        let x = local("x");
+        let local_lhs = assign_local(&x, local_value(&v), false);
+        match collapse_in_chunk(&local_lhs, &v, &call, &empty, false).expect("local LHS must collapse") {
+            Statement::Assign(a) => assert!(matches!(a.right[0], RValue::Call(_))),
+            _ => panic!("expected an Assign"),
+        }
+    }
+
+    /// P7-A regression: only a helper proven to return exactly one value (its
+    /// binder is in `single_valued`) is collapsed into a multi-value context.
+    /// `local v = helper(args); return v` keeps its form otherwise (a bare
+    /// `return helper(args)` would propagate ALL of the helper's values, or none,
+    /// where `local v =` adjusted to one); same for a MULTI-LHS `a, b = v`.
+    /// Single-value contexts (`if v`, single-LHS `x = v`) collapse for any helper.
+    #[test]
+    fn multivalue_helper_not_spread_into_multivalue_context_p7a() {
+        let helper = local("helper");
+        let v = local("v");
+        let call = call1(local_value(&helper), number(1.0));
+        let mut proven = FxHashSet::default();
+        proven.insert(helper.clone());
+        let unknown = FxHashSet::default();
+
+        // `return v` — multi-value context: only a proven single-value helper.
+        let ret = Statement::Return(Return::new(vec![local_value(&v)]));
+        assert!(collapse_in_chunk(&ret, &v, &call, &unknown, false).is_none(), "return v must NOT collapse an unproven helper");
+        assert!(collapse_in_chunk(&ret, &v, &call, &proven, false).is_some(), "return v DOES collapse a single-value helper");
+
+        // MULTI-LHS `a, b = v` — multi-value context.
+        let a = local("a");
+        let b = local("b");
+        let multi_lhs = Statement::Assign(Assign {
+            node_origin: Default::default(),
+            left: vec![LValue::Local(a.clone()), LValue::Local(b.clone())],
+            right: vec![local_value(&v)],
+            prefix: false,
+            parallel: false, compound: false,
+        });
+        assert!(collapse_in_chunk(&multi_lhs, &v, &call, &unknown, false).is_none(), "multi-LHS a,b = v must NOT collapse an unproven helper");
+
+        // SINGLE-LHS `x = v` and `if v` truncate to one value for any helper.
+        let x = local("x");
+        let single_lhs = assign_local(&x, local_value(&v), false);
+        assert!(collapse_in_chunk(&single_lhs, &v, &call, &unknown, false).is_some(), "single-LHS x = v collapses any helper (truncates)");
+        let if_v = if_stmt(local_value(&v), vec![print_x()], vec![]);
+        assert!(collapse_in_chunk(&if_v, &v, &call, &unknown, false).is_some(), "if v collapses any helper (single-value condition)");
+    }
+
+    /// Second review, item 1: the arity proof is read off the declarations
+    /// before any rewrite. A declaration rebuilt into `local f = factory()` no
+    /// longer shows `f`'s body, which returns `produce(...)`'s results; a
+    /// collapse after it must not turn `local r = f(); return r` (one value)
+    /// into `return f()`.
+    #[test]
+    fn closures_are_equal_only_with_the_same_captures() {
+        let function = ByAddress(Arc::new(Mutex::new(Function::default())));
+        let (a, b) = (local("a"), local("b"));
+        let closure = |upvalue: Upvalue| {
+            RValue::Closure(Closure { node_origin: Default::default(), function: function.clone(), upvalues: vec![upvalue] })
+        };
+        assert!(rvalue_exact_eq(&closure(Upvalue::Copy(a.clone())), &closure(Upvalue::Copy(a.clone()))));
+        assert!(!rvalue_exact_eq(&closure(Upvalue::Copy(a.clone())), &closure(Upvalue::Copy(b))));
+        assert!(!rvalue_exact_eq(&closure(Upvalue::Copy(a.clone())), &closure(Upvalue::Ref(a))));
+    }
+
+    #[test]
+    fn a_helper_returning_a_call_is_never_proven_single_valued() {
+        let produce = |tag: &str| RValue::Call(Call::new(global("produce"), vec![string(tag)]));
+        assert!(!returns_exactly_one(&[Statement::Return(Return::new(vec![produce("tag")]))]));
+        let one = RValue::Select(crate::Select::Call(Call::new(global("produce"), vec![string("tag")])));
+        assert!(returns_exactly_one(&[Statement::Return(Return::new(vec![one]))]));
+        // Falls off the end when `c` fails: no value at all.
+        let c = local("c");
+        let falls = Statement::If(If::new(local_value(&c), Block(vec![return_one(number(1.0))]), Block::default()));
+        assert!(!returns_exactly_one(&[falls]));
+        assert!(returns_exactly_one(&[return_one(number(1.0))]));
+    }
+
+    /// The de-inliner puts no marker statement in the tree (a rebuilt call
+    /// carries its attribute), so any comment in a body refuses it, while
+    /// `canon_top` drops `Empty` trivia so a pattern stays length-aligned
+    /// with its candidates.
+    #[test]
+    fn comments_refuse_a_body_and_canon_drops_empty_trivia() {
+        let padded = vec![print_x(), Statement::Empty(Empty {})];
+        assert!(!body_unsafe(&padded));
+
+        let real_comment = vec![
+            print_x(),
+            Statement::Comment(Comment::new(" a real source comment".to_string())),
+        ];
+        assert!(body_unsafe(&real_comment));
+
+        assert_eq!(canon_top(&padded, true).len(), 1, "Empty dropped by canon_top");
+    }
+
+    #[test]
+    fn canon_preserves_generic_for_provenance() {
+        let origin = ForOrigin {
+            prep_pc: 10,
+            step_pc: 20,
+            body_pc: 21,
+            follow_pc: 22,
+            prep_kind: ForPrepKind::Generic,
+            base_register: 0,
+            result_count: 1,
+            aux: 1,
+            bytecode_version: 6,
+            vm_profile: VmProfileId::Luau,
+            explicit_nil_args: false,
+        };
+        let statement = GenericFor {
+            res_locals: vec![local("value")],
+            right: vec![global("items")],
+            block: Arc::new(Mutex::new(Block::default())),
+            origin: Some(origin),
+        }
+        .into();
+
+        let canonical = canon(&[statement]);
+        assert_eq!(
+            canonical[0]
+                .as_generic_for()
+                .expect("canonicalization retains the loop")
+                .origin,
+            Some(origin)
+        );
+    }
+
+    #[test]
+    fn canonical_windows_are_lazy_and_match_the_uncached_form_after_splices() {
+        let make = |kind: usize| match kind % 8 {
+            0 => Statement::Empty(Empty {}),
+            1 => print_x(),
+            2 => void_return(),
+            3 => return_one(number(1.0)),
+            4 => if_stmt(global("condition"), vec![return_one(number(2.0))], vec![]),
+            5 => if_stmt(global("condition"), vec![print_x()], vec![print_x()]),
+            6 => if_stmt(global("condition"), vec![if_stmt(global("inner"), vec![return_one(number(3.0))], vec![])], vec![]),
+            _ => Statement::While(While::new(global("running"), Block(vec![print_x(), void_return()]))),
+        };
+        for seed in 0..64usize {
+            let mut statements: Vec<_> = (0..8).map(|i| make(seed.rotate_right(i as u32) + i)).collect();
+            let mut returned_only = CanonCache::default();
+            let tail = returned_only.windows.returned(&statements[6..]);
+            assert_eq!(format!("{:?}", tail), format!("{:?}", canon(&statements[6..])));
+            assert_eq!(returned_only.returned_nodes(&statements[6..]), statements[6..].iter().map(dbg_stmt_node_count).sum::<usize>());
+            assert!(returned_only.windows.materialized() == 0 && returned_only.nodes.is_empty(),
+                "a returned suffix must not normalize or count the unrelated prefix");
+            let mut cache = CanonCache::default();
+            let singleton = cache.windows.get(&statements, 5, 1, || true);
+            assert_eq!(format!("{:?}", singleton), format!("{:?}", canon(&statements[5..6])));
+            assert!(cache.windows.materialized() <= 1, "a singleton must not normalize unrelated statements");
+            for revision in 0..3 {
+                let original = format!("{statements:?}");
+                for start in 0..statements.len() {
+                    cache.clear();
+                    for width in 1..=statements.len() - start {
+                        let got = cache.windows.get(&statements, start, width, || true);
+                        let expected = canon(&statements[start..start + width]);
+                        assert_eq!(format!("{:?}", got), format!("{expected:?}"), "seed={seed} start={start} width={width}");
+                    }
+                    let first = cache.windows.returned(&statements[start..]);
+                    assert_eq!(format!("{first:?}"), format!("{:?}", canon(&statements[start..])));
+                    let address = first.as_ptr();
+                    let again = cache.windows.returned(&statements[start..]);
+                    assert_eq!(address, again.as_ptr());
+                    assert_eq!(cache.returned_nodes(&statements[start..]), statements[start..].iter().map(dbg_stmt_node_count).sum::<usize>());
+                }
+                assert_eq!(format!("{statements:?}"), original, "matching must leave the source tree alone");
+                let replacement = vec![make(seed + revision), make(seed + revision + 3)];
+                statements.splice(2..5, replacement);
+                cache.spliced(&statements, 2, 3, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn plain_windows_borrow_source_and_charge_only_a_successful_miss() {
+        let mut cache = windows::Windows::default();
+        let block = [Statement::Empty(Empty {}), print_x(), print_x(), void_return()];
+        assert!(cache.get(&block, 0, 4, || false).is_empty());
+        let mut charged = false;
+        let got = cache.get(&block, 0, 4, || { charged = true; true });
+        assert!(charged);
+        assert!(std::ptr::eq(got, &block[1..3]));
+        assert_eq!(cache.materialized(), 0);
+        let same = cache.get(&block, 0, 4, || panic!("duplicate charge"));
+        assert!(std::ptr::eq(same, &block[1..3]));
+        cache.clear();
+        assert!(cache.get(&block, 0, 4, || false).is_empty());
+        let unchanged = [if_stmt(global("flag"), vec![print_x()], vec![print_x()])];
+        assert!(std::ptr::eq(cache.get(&unchanged, 0, 1, || true), &unchanged[..]));
+        let local = local("temp");
+        let diamond = [if_stmt(global("flag"),
+            vec![assign_local(&local, number(1.0), false)],
+            vec![assign_local(&local, number(2.0), false)])];
+        cache.spliced(&diamond, 0, 1, 1);
+        let got = cache.get(&diamond, 0, 1, || true);
+        assert!(!std::ptr::eq(got, &diamond[..]));
+        assert_eq!(format!("{got:?}"), format!("{:?}", canon(&diamond)));
+    }
+
+    #[test]
+    fn canonical_windows_handle_shared_branch_blocks() {
+        let mut branch = If::new(
+            global("flag"),
+            Block(vec![return_one(number(2.0))]),
+            Block::default(),
+        );
+        branch.else_block = branch.then_block.clone();
+        let nodes = [Statement::If(branch), return_one(number(3.0))];
+        assert!(!is_foldable_guard(&nodes[0]));
+        assert!(!is_distributing_if(nodes[0].as_if().unwrap()));
+        let expected = canon(&nodes);
+        let mut cache = windows::Windows::default();
+        let view = cache.get(&nodes, 0, 2, || true);
+        assert_eq!(format!("{view:?}"), format!("{expected:?}"));
+        assert_eq!(view.len(), 2);
+    }
+
+    #[test]
+    fn borrowed_arms_respect_the_tail_of_each_requested_window() {
+        let x = local("x");
+        let y = local("y");
+        let arms = vec![
+            vec![],
+            vec![print_x()],
+            vec![void_return()],
+            vec![return_one(local_value(&x))],
+            vec![assign_local(&x, number(2.0), false)],
+            vec![assign_local(&y, number(3.0), false)],
+            vec![assign_local(&x, number(4.0), true)],
+            vec![print_x(), return_one(number(2.0))],
+            vec![Statement::Empty(Empty {}), print_x()],
+            vec![assign_local(&x, number(2.0), true), return_one(RValue::Binary(
+                Binary::new(local_value(&x), number(3.0), BinaryOperation::Or),
+            ))],
+            vec![if_stmt(global("b"), vec![return_one(number(1.0))], vec![])],
+            vec![if_stmt(global("c"), vec![return_one(number(1.0))], vec![]), print_x()],
+        ];
+        for left in &arms {
+            for right in &arms {
+                let branch = if_stmt(global("test"), left.clone(), right.clone());
+                for first in [branch.clone(), crate::While::new(global("condition"), Block(vec![branch])).into()] {
+                    let nodes = [first, print_x(), return_one(number(1.0)), void_return()];
+                    let before = format!("{nodes:?}");
+                    let mut cache = windows::Windows::default();
+                    for width in [1, 2, 1, 4, 3, 2, 4, 1] {
+                        let expected = format!("{:?}", canon(&nodes[..width]));
+                        let window = cache.get(&nodes, 0, width, || true);
+                        assert_eq!(format!("{window:?}"), expected);
+                        let mut suffix = windows::Windows::default();
+                        assert_eq!(format!("{:?}", suffix.returned(&nodes[..width])), expected);
+                    }
+                    assert_eq!(format!("{nodes:?}"), before);
+                }
+            }
+        }
+        let nodes = [if_stmt(global("test"), vec![return_one(number(1.0))], vec![]), print_x()];
+        let mut cache = windows::Windows::default();
+        assert!(std::ptr::eq(cache.get(&nodes, 0, 1, || true), &nodes[..1]));
+        assert_eq!(cache.get(&nodes, 0, 2, || true).len(), 1);
+        assert!(std::ptr::eq(cache.get(&nodes, 0, 1, || true), &nodes[..1]));
+    }
+
+    #[test]
+    fn overlapping_windows_share_a_normalized_loop_until_it_changes() {
+        let held = local("held");
+        let loop_at = |value| crate::While::new(
+            global("running"),
+            Block(vec![if_stmt(
+                global("flag"),
+                vec![assign_local(&held, number(value), false)],
+                vec![assign_local(&held, number(2.0), false)],
+            )]),
+        ).into();
+        let body = |statement: &Statement| match statement {
+            Statement::While(node) => node.block.clone(),
+            _ => panic!("expected a while loop"),
+        };
+        for singleton_first in [false, true] {
+            let mut nodes = vec![print_x(), loop_at(1.0), print_x()];
+            let mut cache = windows::Windows::default();
+            let read = |cache: &mut windows::Windows, nodes: &[Statement], single| {
+                let (start, width, offset) = if single { (1, 1, 0) } else { (0, 3, 1) };
+                let window = cache.get(nodes, start, width, || true);
+                assert_eq!(format!("{window:?}"), format!("{:?}", canon(&nodes[start..start + width])));
+                body(&window[offset])
+            };
+            let first = read(&mut cache, &nodes, singleton_first);
+            assert!(!Arc::ptr_eq(&first, &body(&nodes[1])));
+            cache.clear();
+            assert!(Arc::ptr_eq(&first, &read(&mut cache, &nodes, !singleton_first)));
+            nodes[1] = loop_at(3.0);
+            cache.spliced(&nodes, 1, 1, 1);
+            assert!(!Arc::ptr_eq(&first, &read(&mut cache, &nodes, true)));
+            nodes.insert(0, print_x());
+            cache.spliced(&nodes, 0, 0, 1);
+            assert!(matches!(cache.get(&nodes, 1, 1, || true), [Statement::Call(_)]));
+            let moved = cache.get(&nodes, 2, 1, || true);
+            assert_eq!(format!("{moved:?}"), format!("{:?}", canon(&nodes[2..3])));
+        }
+    }
+
+    #[test]
+    fn changing_the_last_if_does_not_rewrite_another_windows_middle() {
+        let branch = || if_stmt(global("condition"), vec![return_one(number(1.0))], vec![return_one(number(2.0))]);
+        let mut block = vec![print_x(), print_x(), branch(), print_x(), branch(), print_x()];
+        let mut cache = windows::Windows::default();
+        for (width, materialized) in [(3, 3), (3, 3), (4, 5), (3, 5)] {
+            let got = cache.get(&block, 0, width, || true);
+            assert_eq!(format!("{got:?}"), format!("{:?}", canon(&block[..width])));
+            // Only the fourth statement requires the if's middle form.
+            assert_eq!(cache.materialized(), materialized);
+        }
+        for (at, removed, added) in [(0,0,2), (2,1,1), (4,2,0), (1,1,2)] {
+            let n = block.len();
+            // Exercise both cache-hit orders and leave a tail installed when editing.
+            for width in (1..=n).chain((1..=n).rev()).chain([3]) {
+                let got = cache.get(&block, 0, width, || true);
+                assert_eq!(format!("{got:?}"), format!("{:?}", canon(&block[..width])));
+            }
+            block.splice(at..at+removed, (0..added).map(|_| branch()));
+            cache.spliced(&block, at, removed, added);
+            for from in (0..block.len()).rev() {
+                let got = cache.get(&block, from, block.len()-from, || true);
+                assert_eq!(format!("{got:?}"), format!("{:?}", canon(&block[from..])));
+            }
+        }
+    }
+
+    #[test]
+    fn returned_prefix_cache_includes_misses_and_is_invalidated_on_edit() {
+        let mut statements = vec![print_x(), return_one(number(1.0))];
+        let mut cache = CanonCache::default();
+        assert!(cache.returned_prefix(&statements, 0).is_none());
+        assert!(matches!(cache.returned_prefix, Some(None)));
+        statements[1] = Return::new(vec![number(7.0), number(1.0)]).into();
+        cache.spliced(&statements, 1, 1, 1);
+        let first = cache.returned_prefix(&statements, 0).unwrap();
+        let again = cache.returned_prefix(&statements, 0).unwrap();
+        assert!(std::rc::Rc::ptr_eq(&first, &again));
+        assert_eq!(first.1, vec![number(7.0)]);
+        cache.clear();
+        let next = cache.returned_prefix(&statements, 1).unwrap();
+        assert_eq!(next.0.len(), 1);
+    }
+
+    #[test]
+    fn consuming_unguard_matches_reference_shape_origins_and_owners() {
+        use crate::{node_origins, Traverse, Upvalue};
+        type OriginSnapshot = Option<(Vec<std::sync::Arc<node_origins::Input>>, bool, bool, bool, Option<&'static str>)>;
+        fn origin(origin: &node_origins::Origin, out: &mut Vec<OriginSnapshot>) {
+            out.push(origin.0.as_ref().map(|data| (data.inputs.clone(), data.inlined,
+                data.cloned, data.incomplete, data.synthesized)));
+        }
+        fn snapshot_value(value: &RValue, tags: &mut Vec<OriginSnapshot>, numbers: &mut Vec<u64>) {
+            if let Some(value) = node_origins::value(value) { origin(value, tags); }
+            if let RValue::Literal(Literal::Number(value)) = value { numbers.push(value.to_bits()); }
+            if let RValue::Closure(closure) = value {
+                snapshot(&closure.function.0.lock().body.0, tags, numbers);
+            }
+            value.visit_rvalues(&mut |value| { snapshot_value(value, tags, numbers); true });
+        }
+        fn snapshot(statements: &[Statement], tags: &mut Vec<OriginSnapshot>, numbers: &mut Vec<u64>) {
+            for statement in statements {
+                if let Some(value) = node_origins::statement(statement) { origin(value, tags); }
+                for value in stmt_rvalues(statement) { snapshot_value(value, tags, numbers); }
+                match statement {
+                    Statement::If(node) => {
+                        snapshot(&node.then_block.lock().0, tags, numbers);
+                        snapshot(&node.else_block.lock().0, tags, numbers);
+                    }
+                    Statement::While(node) => snapshot(&node.block.lock().0, tags, numbers),
+                    Statement::Repeat(node) => snapshot(&node.block.lock().0, tags, numbers),
+                    Statement::NumericFor(node) => snapshot(&node.block.lock().0, tags, numbers),
+                    Statement::GenericFor(node) => snapshot(&node.block.lock().0, tags, numbers),
+                    _ => {}
+                }
+            }
+        }
+        fn new_origin(index: &mut usize) -> node_origins::Origin {
+            *index += 1;
+            let mut origin = node_origins::Origin::input(node_origins::Input {
+                function: "unguard_differential".into(), block: *index / 4,
+                statement: *index, value: Some(*index % 4),
+            });
+            let data = origin.0.as_mut().unwrap();
+            data.inlined = *index & 1 != 0;
+            data.cloned = *index & 2 != 0;
+            data.incomplete = *index & 4 != 0;
+            if *index & 8 != 0 { data.synthesized = Some("test_origin"); }
+            origin
+        }
+        fn annotate_value(value: &mut RValue, index: &mut usize) {
+            if let Some(origin) = node_origins::value_mut(value) { *origin = new_origin(index); }
+            if let RValue::Closure(closure) = value {
+                annotate(&mut closure.function.0.lock().body.0, index);
+            }
+            value.visit_rvalues_mut(&mut |value| { annotate_value(value, index); true });
+        }
+        fn annotate(statements: &mut [Statement], index: &mut usize) {
+            for statement in statements {
+                if let Some(origin) = node_origins::statement_mut(statement) { *origin = new_origin(index); }
+                for value in stmt_rvalues_mut(statement) { annotate_value(value, index); }
+                match statement {
+                    Statement::If(node) => {
+                        annotate(&mut node.then_block.lock().0, index);
+                        annotate(&mut node.else_block.lock().0, index);
+                    }
+                    Statement::While(node) => annotate(&mut node.block.lock().0, index),
+                    Statement::Repeat(node) => annotate(&mut node.block.lock().0, index),
+                    _ => {}
+                }
+            }
+        }
+        let binding = local("value");
+        for seed in 0..1024usize {
+            let function = Arc::new(Mutex::new(Function {
+                bytecode_proto_id: Some(7),
+                body: Block(vec![return_one(add_one(&binding))]),
+                ..Default::default()
+            }));
+            let closure = || RValue::Closure(Closure {
+                node_origin: Default::default(), function: ByAddress(function.clone()),
+                upvalues: vec![Upvalue::Ref(binding.clone()), Upvalue::Copy(binding.clone())],
+            });
+            let condition = |choice: usize| {
+                let comparison: RValue = Binary::new(local_value(&binding),
+                    number(f64::from_bits(0x7ff8_0000_0000_1234)),
+                    [BinaryOperation::Equal, BinaryOperation::NotEqual,
+                        BinaryOperation::LessThan, BinaryOperation::LessThanOrEqual][choice % 4]).into();
+                if choice & 4 == 0 { comparison }
+                else { Unary::new(comparison, UnaryOperation::Not).into() }
+            };
+            let mut source = Vec::new();
+            let mut choices = seed;
+            for at in 0..7 {
+                let choice = (choices + at) % 10;
+                choices = choices / 7 + 3;
+                source.push(match choice {
+                    0 => print_x(),
+                    1 => Statement::Call(Call::new(global("consume"), vec![closure(), string("a\0\u{ff}7")])),
+                    2 => void_return(),
+                    3 => return_one(number(-0.0)),
+                    4 => if_stmt(condition(seed + at), vec![void_return()], vec![]),
+                    5 => if_stmt(condition(seed + at), vec![print_x(), return_one(add_one(&binding))], vec![]),
+                    6 => if_stmt(condition(seed + at), vec![return_one(closure())], vec![]),
+                    7 => if_stmt(condition(seed + at), vec![void_return()], vec![print_x()]),
+                    8 => if_stmt(condition(seed + at), vec![return_one(number(2.0)), print_x()], vec![]),
+                    _ => Statement::While(While::new(condition(seed + at), Block(vec![
+                        if_stmt(condition(seed), vec![void_return()], vec![]), print_x()]))),
+                });
+            }
+            annotate(&mut source, &mut 0);
+            let (mut source_tags, mut source_numbers) = (Vec::new(), Vec::new());
+            snapshot(&source, &mut source_tags, &mut source_numbers);
+            // This is unguard's exact production precondition: canon_top has
+            // already cloned retained statements, but still shares block/body Arcs.
+            let actual = unguard(source.clone());
+            let shape = format!("{actual:?}");
+            let rendered = Block(actual.clone()).to_string();
+            let (mut tags, mut numbers) = (Vec::new(), Vec::new());
+            snapshot(&actual, &mut tags, &mut numbers);
+            let owners = (Arc::count(&binding.0.0), Arc::strong_count(&function));
+            drop(actual);
+            let expected = unguard_reference(source.clone());
+            assert_eq!(format!("{expected:?}"), shape, "seed {seed}: shape");
+            assert_eq!(Block(expected.clone()).to_string(), rendered, "seed {seed}: source");
+            let (mut expected_tags, mut expected_numbers) = (Vec::new(), Vec::new());
+            snapshot(&expected, &mut expected_tags, &mut expected_numbers);
+            assert_eq!(expected_tags, tags, "seed {seed}: full origins");
+            assert_eq!(expected_numbers, numbers, "seed {seed}: float bits");
+            assert_eq!((Arc::count(&binding.0.0), Arc::strong_count(&function)), owners,
+                "seed {seed}: local and closure ownership");
+            let (mut after_tags, mut after_numbers) = (Vec::new(), Vec::new());
+            snapshot(&source, &mut after_tags, &mut after_numbers);
+            assert_eq!(after_tags, source_tags, "seed {seed}: shared inputs unchanged");
+            assert_eq!(after_numbers, source_numbers);
+        }
+    }
+
+    #[test]
+    fn consuming_unguard_reuses_already_cloned_operand_and_literal_storage() {
+        fn storage(statements: &[Statement]) -> Vec<(usize, usize)> {
+            statements.iter().map(|statement| {
+                let Statement::Call(call) = statement else { unreachable!() };
+                let RValue::Literal(Literal::String(bytes)) = &call.arguments[0] else { unreachable!() };
+                (call.value.as_ref() as *const RValue as usize, bytes.as_ptr() as usize)
+            }).collect()
+        }
+        for count in [64, 256, 1024] {
+            let source: Vec<_> = (0..count).map(|_| Statement::Call(Call::new(
+                global("observe"), vec![Literal::String(vec![0xff; 128]).into()]))).collect();
+            let prepared = source.clone();
+            let before = storage(&prepared);
+            assert_eq!(storage(&unguard(prepared)), before);
+            let reference_input = source.clone();
+            let before = storage(&reference_input);
+            let after = storage(&unguard_reference(reference_input));
+            assert!(before.iter().zip(&after).all(|(a, b)| a.0 != b.0 && a.1 != b.1));
+        }
+    }
+
+    /// Exhaustive equivalence: `canon_top_len(stmts, tail) == canon_top(stmts, tail).len()`
+    /// over EVERY sequence of length 0..=4 from a canon-relevant alphabet (Empty
+    /// trivia / source comment; plain / void-return / value-return
+    /// statements; foldable + several non-foldable guard shapes; an `if` a value
+    /// return is distributed into; a 2-value return), for both tail values — ~57k
+    /// cases. Computes the real length via `canon_top` directly
+    /// (independent of the in-function debug_assert), pinning the non-allocating length
+    /// mirror to `canon_top` even for release builds where the debug_assert is gone.
+    #[test]
+    fn canon_top_len_mirrors_canon_top_exhaustively() {
+        let make = |sym: u8| -> Statement {
+            match sym {
+                0 => Statement::Empty(Empty {}),
+                1 => Statement::Comment(Comment::trailing(" note".to_string())),     // NOT trivia
+                2 => Statement::Comment(Comment::new(" source".to_string())),        // NOT trivia
+                3 => print_x(),                                                      // plain stmt
+                4 => void_return(),                                                  // void return
+                5 => return_one(number(1.0)),                                        // value return
+                6 => if_stmt(global("c"), vec![void_return()], vec![]), // foldable void guard
+                7 => if_stmt(global("c"), vec![return_one(number(2.0))], vec![]), // foldable value guard
+                8 => if_stmt(global("c"), vec![void_return()], vec![print_x()]),  // else nonempty
+                9 => if_stmt(global("c"), vec![print_x(), void_return()], vec![]), // then len 2
+                10 => if_stmt(global("c"), vec![print_x()], vec![]),              // then non-return
+                // two open ends and a return: takes a following value return (E1)
+                11 => if_stmt(global("c"), vec![if_stmt(global("d"), vec![return_one(number(3.0))], vec![])], vec![]),
+                _ => if_stmt(
+                    global("c"),
+                    vec![Statement::Return(Return::new(vec![
+                        number(1.0),
+                        number(2.0),
+                    ]))],
+                    vec![],
+                ), // 2-value return then-block
+            }
+        };
+        const ALPHA: u8 = 13;
+        for len in 0..=4usize {
+            let mut idx = vec![0u8; len];
+            loop {
+                let stmts: Vec<Statement> = idx.iter().map(|&s| make(s)).collect();
+                for &tail in &[false, true] {
+                    assert_eq!(
+                        canon_top_len(&stmts, tail),
+                        canon_top(&stmts, tail).len(),
+                        "canon_top_len mismatch: tail={} seq={:?}",
+                        tail,
+                        idx
+                    );
+                }
+                if len == 0 {
+                    break;
+                }
+                let mut p = len - 1;
+                loop {
+                    idx[p] += 1;
+                    if idx[p] < ALPHA {
+                        break;
+                    }
+                    idx[p] = 0;
+                    if p == 0 {
+                        break;
+                    }
+                    p -= 1;
+                }
+                if idx.iter().all(|&x| x == 0) {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// P-perf prefilter: `stmt_anchor_key` must give EQUAL keys for equal fixed names
+    /// and DISTINCT keys for distinct names (a method name, or a global-call callee),
+    /// and `None` where there is no fixed name (a local-callee call, a non-call). This
+    /// is the contract the name prefilter relies on for false-negative freedom.
+    #[test]
+    fn stmt_anchor_key_contract() {
+        let recv = local("o");
+        let mc = |m: &str| {
+            Statement::MethodCall(MethodCall {
+                node_origin: Default::default(),
+                value: Box::new(local_value(&recv)),
+                method: m.to_string(),
+                arguments: vec![],
+            })
+        };
+        assert!(stmt_anchor_key(&mc("Foo")).is_some());
+        assert_eq!(stmt_anchor_key(&mc("Foo")), stmt_anchor_key(&mc("Foo")));
+        assert_ne!(stmt_anchor_key(&mc("Foo")), stmt_anchor_key(&mc("Bar")));
+
+        let gc = |g: &str| Statement::Call(Call::new(global(g), vec![]));
+        assert!(stmt_anchor_key(&gc("foo")).is_some());
+        assert_ne!(stmt_anchor_key(&gc("foo")), stmt_anchor_key(&gc("bar")));
+        // method vs global with same text are distinct (kind-tagged).
+        assert_ne!(stmt_anchor_key(&mc("foo")), stmt_anchor_key(&gc("foo")));
+
+        // no fixed name -> None (the prefilter then never skips).
+        assert!(stmt_anchor_key(&Statement::Call(Call::new(local_value(&recv), vec![]))).is_none());
+        assert!(stmt_anchor_key(&void_return()).is_none());
+        assert!(stmt_anchor_key(&print_x()).is_some()); // print(...) is a global call
+    }
+
+    // ---- ROADMAP C: canon/shape extensions ----
+
+    fn print_local(l: &RcLocal) -> Statement {
+        Statement::Call(Call::new(global("print"), vec![local_value(l)]))
+    }
+
+
+    #[test]
+    fn tail_spine_len_counts_lifted_arms() {
+        // `a; if c then x; y end; return` -> at a site: `a; if not c then return end; x; y; return`
+        let c = local("c");
+        let body = vec![
+            print_x(),
+            if_stmt(local_value(&c), vec![print_x(), print_x()], vec![]),
+            Statement::Return(Return::default()),
+        ];
+        assert_eq!(tail_spine_len(&body), 3 + 2);
+        // nested tail `if`s lift recursively
+        let nested = vec![if_stmt(
+            local_value(&c),
+            vec![print_x(), if_stmt(local_value(&c), vec![print_x()], vec![print_x()])],
+            vec![],
+        )];
+        assert_eq!(tail_spine_len(&nested), 1 + 2 + 1 + 1);
+    }
+
+    #[test]
+    fn void_return_after_statement_makes_it_tail() {
+        assert!(continues_with_void_return_only(&[Statement::Return(Return::default())]));
+        assert!(continues_with_void_return_only(&[
+            Statement::Empty(Empty {}),
+            Statement::Return(Return::default()),
+        ]));
+        assert!(!continues_with_void_return_only(&[]));
+        assert!(!continues_with_void_return_only(&[print_x(), Statement::Return(Return::default())]));
+        assert!(!continues_with_void_return_only(&[return_one(number(1.0))]));
+        assert!(!continues_with_void_return_only(&[Statement::Break(Break {})]));
+        // The backward pass agrees with scanning every suffix.
+        let empty = || Statement::Empty(Empty {});
+        let void = || Statement::Return(Return::default());
+        let blocks = [
+            vec![print_x(), empty(), void(), empty()],
+            vec![void(), empty(), void()],
+            vec![empty(), empty(), print_x()],
+            vec![print_x(), return_one(number(1.0)), empty()],
+        ];
+        for block in blocks {
+            let expected: Vec<bool> = (0..block.len()).map(|j| continues_with_void_return_only(&block[j + 1..])).collect();
+            let (last, tails) = void_return_tails(&block);
+            assert_eq!(last, block.iter().rposition(|s| !is_match_trivia(s)));
+            assert_eq!((0..block.len()).map(|j| tails.contains(&j)).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn arm_tail_ret_requires_every_path_to_return_the_value() {
+        let clone = local("clone");
+        let c = local("c");
+        let window = vec![if_stmt(
+            local_value(&c),
+            vec![print_x(), return_one(local_value(&clone))],
+            vec![return_one(local_value(&clone))],
+        )];
+        let ret = arm_tail_ret(&window, 0, 1, true).expect("both arms return `clone`");
+        assert!(rvalue_exact_eq(&ret, &local_value(&clone)));
+        // not at the block end / not func tail -> refused
+        assert!(arm_tail_ret(&window, 0, 1, false).is_none());
+        // a fall-through arm -> refused
+        let falls = vec![if_stmt(
+            local_value(&c),
+            vec![print_x()],
+            vec![return_one(local_value(&clone))],
+        )];
+        assert!(arm_tail_ret(&falls, 0, 1, true).is_none());
+        // the value must not be written inside the window
+        let written = vec![if_stmt(
+            local_value(&c),
+            vec![assign_local(&clone, number(1.0), false), return_one(local_value(&clone))],
+            vec![return_one(local_value(&clone))],
+        )];
+        assert!(arm_tail_ret(&written, 0, 1, true).is_none());
+    }
+
+    #[test]
+    fn alias_result_leaves_rewrites_early_result_write() {
+        // if c then RESULT = create(); use(RESULT) else RESULT = x end
+        let r = local("result");
+        let c = local("c");
+        let x = local("x");
+        let region = vec![if_stmt(
+            local_value(&c),
+            vec![
+                assign_local(&r, RValue::Call(Call::new(global("create"), vec![])), false),
+                print_local(&r),
+            ],
+            vec![assign_local(&r, local_value(&x), false)],
+        )];
+        let rewritten = alias_result_leaves(&region, &r, true).expect("then-leaf is the alias shape");
+        let Statement::If(f) = &rewritten[0] else {
+            panic!()
+        };
+        let then = f.then_block.lock();
+        assert_eq!(then.0.len(), 3);
+        let Statement::Assign(decl) = &then.0[0] else {
+            panic!()
+        };
+        assert!(decl.prefix, "the early write becomes a fresh local decl");
+        let LValue::Local(t) = &decl.left[0] else {
+            panic!()
+        };
+        assert_ne!(t, &r);
+        assert_eq!(count_local_reads(&then.0[1..2], t), 1, "uses are redirected to the temp");
+        let Statement::Assign(last) = &then.0[2] else {
+            panic!()
+        };
+        assert!(!last.prefix && matches!(&last.left[0], LValue::Local(l) if l == &r));
+        // the else leaf already ends in the result write: untouched
+        assert_eq!(f.else_block.lock().0.len(), 1);
+        // a leaf already ending in `RESULT = X` everywhere -> nothing to do
+        let plain = vec![if_stmt(
+            local_value(&c),
+            vec![assign_local(&r, number(1.0), false)],
+            vec![assign_local(&r, local_value(&x), false)],
+        )];
+        assert!(alias_result_leaves(&plain, &r, true).is_none());
+        // RESULT read before its write -> refused (left unchanged)
+        let read_first = vec![if_stmt(
+            local_value(&c),
+            vec![print_local(&r), assign_local(&r, number(1.0), false), print_local(&r)],
+            vec![assign_local(&r, local_value(&x), false)],
+        )];
+        assert!(alias_result_leaves(&read_first, &r, true).is_none());
+    }
+
+    #[test]
+    fn merged_result_keeps_default_on_unwritten_branch() {
+        let result = local("result");
+        let candidate = local("candidate");
+        let condition = local("condition");
+        let original = vec![
+            assign_local(&result, number(10.0), false),
+            assign_local(&candidate, add_one(&result), true),
+            if_stmt(local_value(&condition),
+                vec![assign_local(&result, local_value(&candidate), false)], vec![]),
+        ];
+        let before = Block(original.clone()).to_string();
+        let rewritten = alias_result_leaves(&original, &result, true).expect("merged default");
+        let Statement::Assign(first) = &rewritten[0] else { panic!() };
+        assert!(first.prefix);
+        let LValue::Local(temp) = &first.left[0] else { panic!() };
+        assert_ne!(temp, &result);
+        assert_eq!(count_local_reads(&rewritten[1..2], temp), 1);
+        assert!(!block_reads_local(&rewritten, &result));
+        let Statement::If(branch) = &rewritten[2] else { panic!() };
+        let otherwise = branch.else_block.lock();
+        assert!(matches!(otherwise.0.as_slice(), [Statement::Assign(assign)]
+            if matches!(assign.left.as_slice(), [LValue::Local(local)] if local == &result)
+                && matches!(assign.right.as_slice(), [RValue::Local(local)] if local == temp)));
+        assert_eq!(Block(original.clone()).to_string(), before, "shared input blocks stay untouched");
+        assert!(alias_result_leaves(&original, &result, false).is_none(),
+            "a captured result cannot delay its intermediate store");
+    }
+
+    #[test]
+    fn merged_result_refuses_preexisting_reads_nonterminal_writes_and_loop_exits() {
+        let result = local("result");
+        let condition = local("condition");
+        let tail = if_stmt(local_value(&condition),
+            vec![assign_local(&result, number(20.0), false)], vec![]);
+        for prefix in [
+            vec![print_local(&result), assign_local(&result, number(10.0), false)],
+            vec![assign_local(&result, add_one(&result), false)],
+            vec![assign_local(&result, number(10.0), false), assign_local(&result, number(11.0), false)],
+            vec![assign_local(&result, number(10.0), false),
+                if_stmt(local_value(&condition), vec![crate::Continue {}.into()], vec![])],
+        ] {
+            let mut region = prefix;
+            region.push(tail.clone());
+            assert!(alias_result_leaves(&region, &result, true).is_none(), "{}", Block(region));
+        }
+        let mut compound = assign_local(&result, number(10.0), false);
+        let Statement::Assign(assign) = &mut compound else { panic!() };
+        assign.compound = true;
+        assert!(alias_result_leaves(&[compound, tail], &result, true).is_none());
+    }
+
+    #[test]
+    fn written_param_binds_through_prefix_copy() {
+        // helper(p, v): if p then v = v + 1 end; print(v)   -- `v` is WRITTEN
+        let p = local("p");
+        let v = local("v");
+        let pat = canon(&[
+            if_stmt(local_value(&p), vec![assign_local(&v, add_one(&v), false)], vec![]),
+            print_local(&v),
+        ]);
+        let pat0_kind = std::mem::discriminant(&pat[0]);
+        let mut locals = FxHashSet::default();
+        locals.insert(v.clone());
+        let t = Target {
+            f_local: local("f"),
+            func_ptr: std::ptr::null::<Mutex<Function>>(),
+            kind: TKind::Void,
+            pat_raw_len: 2,
+            pat_spine_len: tail_spine_len(&pat),
+            pat_nodes: 1,
+            focused: true,
+            value_anchor: ValueAnchor::AtResultDecl,
+            prefix_len: 0,
+            pat0_kind,
+            pat0_anchor_key: None,
+            pat,
+            params: [p.clone()].into_iter().collect(),
+            locals,
+            param_order: vec![p.clone(), v.clone()],
+            written_params: vec![v.clone()],
+            unread: FxHashSet::default(),
+            leading: std::cell::OnceCell::from(crate::evaluation_order::LeadingReads::default()),
+            free_cells: std::cell::OnceCell::from(Vec::new()),
+            specializable: false,
+            specialized_floor: 0,
+            truth_params: Vec::new(),
+            type_tested: Default::default(),
+            shape: Default::default(),
+            optional_params: Vec::new(),
+            specializations: Default::default(),
+            through: Default::default(),
+            falls_off: false,
+            cps_loop_return: false,
+            loop_exit_at: None,
+            returns: Vec::new(),
+            identity_params: Vec::new(),
+            discarded: false,
+            assigns: false,
+            returns_parameter: None,
+            single_valued: false,
+            hosted: false,
+            returns_cell: None,
+            inferred: None,
+            compared: None,
+            private_closures: Default::default(),
+            orphan: None,
+            earlier_body: false,
+            proto: None,
+            evidence: false,
+            hosted_only: false,
+            fold: None,
+            fold_roots: Vec::new(),
+            lines: None,
+            own_lines: Default::default(),
+            select_truthy: Vec::new(),
+            folds_truth: false,
+            constant_params: Vec::new(),
+            captures: Default::default(),
+            search: Default::default(),
+        };
+        // site: local L = 7; if q then L = L + 1 end; print(L)
+        let q = local("q");
+        let l = local("L");
+        let body = vec![
+            if_stmt(local_value(&q), vec![assign_local(&l, add_one(&l), false)], vec![]),
+            print_local(&l),
+        ];
+        let u = try_unify_site(&t, &canon(&body), None).expect("the written param binds to the site's local");
+        assert_eq!(u.args.len(), 2);
+        assert!(rvalue_exact_eq(&u.args[0], &local_value(&q)));
+        assert!(rvalue_exact_eq(&u.args[1], &local_value(&l)));
+        assert!(u.callee_locals.contains(&l), "the copy is a callee temp (must be dead after)");
+        let site = |before: Statement| [vec![before], body.clone()].concat();
+        let absorbed = |stmts: &[Statement], t: &Target| {
+            absorb_arguments(stmts, 1, t, Hit::call(t, 2, u.clone(), Vec::new()), &mut Liveness::default(), false)
+        };
+        // The copy right before the window goes into the call.
+        let hit = absorbed(&site(assign_local(&l, number(7.0), true)), &t).expect("the copy is the argument");
+        assert_eq!(hit.absorbed, 1);
+        assert!(rvalue_exact_eq(&hit.args[1], &number(7.0)));
+        // Without one, `L` is the caller local SSA coalesced the copy into:
+        // dead after the window (the callee-local check) and captured by
+        // nothing, the parameter's writes are its own. A declaration binding
+        // no parameter stays where it is.
+        let stray = site(assign_local(&local("other"), number(1.0), true));
+        let hit = absorbed(&stray, &t).expect("an uncaptured dead local stands for the parameter");
+        assert_eq!(hit.absorbed, 0);
+        assert!(rvalue_exact_eq(&hit.args[1], &local_value(&l)));
+        // A closure reading `L` could see the parameter's writes: refused.
+        let reader = Statement::Call(Call::new(
+            RValue::Closure(Closure {
+                node_origin: Default::default(),
+                function: ByAddress(Arc::new(Mutex::new(Function { body: Block(vec![print_local(&l)]), ..Function::default() }))),
+                upvalues: vec![Upvalue::Ref(l.clone())],
+            }),
+            vec![],
+        ));
+        let captured = Target { captures: std::rc::Rc::new(crate::deinline_safety::CaptureSafety::new(&Block(vec![reader]))), ..t };
+        assert!(absorbed(&stray, &captured).is_none());
+    }
+
+    /// A target built as `collect_targets` builds one, from a raw body.
+    fn helper_target(kind: TKind, body: &[Statement], parameters: &[RcLocal]) -> Target {
+        let params: FxHashSet<RcLocal> = parameters.iter().cloned().collect();
+        let common = TargetCommon {
+            f_local: &local("f"),
+            func_ptr: std::ptr::null::<Mutex<Function>>(),
+            parameters,
+            params: &params,
+            written_params: &[],
+            unread: &FxHashSet::default(),
+            captures: &Default::default(),
+            proto: None,
+            lines: None,
+            own_lines: Default::default(),
+        };
+        let mut target = common.target(kind, canon(body), body);
+        let mut leaves = Vec::new();
+        value_leaves(&target.pat, &mut leaves);
+        target.identity_params =
+            parameters.iter().filter(|p| leaves.iter().any(|leaf| matches!(leaf, RValue::Local(l) if l == *p))).cloned().collect();
+        target
+    }
+
+    #[test]
+    fn a_select_fallback_alone_cannot_claim_an_omitted_argument_call() {
+        let flag = local("flag");
+        let mut target = helper_target(
+            TKind::Value,
+            &[return_one(Binary::new(
+                Binary::new(local_value(&flag), field(local_value(&flag), "code"), BinaryOperation::And).into(),
+                number(0.0),
+                BinaryOperation::Or,
+            ).into())],
+            std::slice::from_ref(&flag),
+        );
+        // Simulate a helper with independent evidence of other copies.
+        target.hosted = true;
+        target.fold = Some(Default::default());
+        let zero = number(0.0);
+        let mut bindings = Bindings::default();
+        unify_returned_value(&target.ctx(), target.returned_expression().unwrap(), &zero, &mut bindings).unwrap();
+        assert_eq!(bindings.truths, [flag]);
+        let result = local("result");
+        let scope = crate::reconstruction_stats::enter(true);
+        assert!(finish_hosted(&target, &zero, &result, bindings, None).is_none());
+        let store = assign_local(&result, zero, false);
+        assert!(try_unify_site(&target, &[store], None).is_none());
+        let stats = scope.finish(&Block::default());
+        assert_eq!(stats.refused_sites.get("specialization_no_larger_than_call"), Some(&2), "{:?}", stats.refused_sites);
+    }
+
+    #[test]
+    fn a_false_constant_alone_cannot_claim_a_call_given_false() {
+        // `return p and p.kind` gives `false` for it, as does any `false`.
+        let p = local("p");
+        let mut target = helper_target(
+            TKind::Value,
+            &[return_one(Binary::new(local_value(&p), field(local_value(&p), "kind"), BinaryOperation::And).into())],
+            std::slice::from_ref(&p),
+        );
+        target.hosted = true;
+        target.fold = Some(Default::default());
+        let constant = RValue::Literal(Literal::Boolean(false));
+        let mut bindings = Bindings::default();
+        unify_returned_value(&target.ctx(), target.returned_expression().unwrap(), &constant, &mut bindings).unwrap();
+        assert_eq!(bindings.params.get(&p), Some(&constant));
+        let result = local("result");
+        assert!(finish_hosted(&target, &constant, &result, bindings, None).is_none());
+        assert!(try_unify_site(&target, &[assign_local(&result, constant, false)], None).is_none());
+    }
+
+    #[test]
+    fn specialization_requirements_survive_only_unconditional_declarations() {
+        let (x, y, flag) = (local("x"), local("y"), local("flag"));
+        let head = assign_local(&x, field(global("object"), "key"), true);
+        let second = assign_local(&y, add_one(&x), true);
+        let branch = if_stmt(local_value(&flag), vec![print_x()], vec![]);
+        let target = |a: Statement, b: Statement| {
+            let helper = helper_target(TKind::Void, &[a, b, branch.clone()], std::slice::from_ref(&flag));
+            required::Prefix::of(&helper)
+        };
+        let pair = target(head.clone(), second.clone());
+        assert!(!pair.possible(&[head.clone()], false));
+        assert!(!pair.possible(&[head.clone(), print_x()], false));
+        assert!(pair.possible(&[head.clone(), second.clone(), print_x()], false));
+        assert!(pair.possible(&[branch.clone()], true));
+        // Neither a declaration folded to a literal nor one hidden in
+        // a pruned branch can be required at a specialized site.
+        for first in [
+            assign_local(&x, local_value(&flag), true),
+            assign_local(&x, call1(global("type"), local_value(&flag)), true),
+            assign_local(&x, call1(local_value(&flag), number(1.0)), true),
+            branch.clone(),
+        ] {
+            assert!(target(first, second.clone()).possible(&[print_x()], false));
+        }
+        let mut bare = Assign::new(vec![x.clone().into()], vec![]);
+        bare.prefix = true;
+        let bare = Statement::Assign(bare);
+        let prefix = target(bare.clone(), second);
+        assert!(!prefix.possible(&[print_x()], false));
+        assert!(prefix.possible(&[head.clone(), bare], false));
+        assert!(prefix.possible(&vec![head; 9], true));
+    }
+
+    fn method_call(object: RValue, name: &str, arguments: Vec<RValue>) -> RValue {
+        RValue::MethodCall(MethodCall { node_origin: Default::default(), value: Box::new(object), method: name.into(), arguments })
+    }
+
+    #[test]
+    fn a_discard_body_keeps_only_what_luau_evaluates_for_an_unused_result() {
+        let (c, x, log) = (local("c"), local("x"), local("log"));
+        let insert = Statement::Call(Call::new(global("insert"), vec![local_value(&log), local_value(&x)]));
+        let leaf = |value: RValue| Return::new(vec![value]).into();
+        // A local, a global, a constant: nothing; a call: the call.
+        let body = vec![
+            if_stmt(local_value(&c), vec![leaf(local_value(&x))], vec![]),
+            insert.clone(),
+            leaf(call1(global("tostring"), local_value(&x))),
+        ];
+        let discarded = canon(&discard_body(&body).expect("locals and calls have a discard body"));
+        let expected = canon(&[
+            if_stmt(local_value(&c), vec![void_return()], vec![]),
+            insert.clone(),
+            Statement::Call(Call::new(global("tostring"), vec![local_value(&x)])),
+        ]);
+        // Compound statements compare their blocks by identity: compare the trees.
+        assert_eq!(format!("{discarded:?}"), format!("{expected:?}"));
+        for value in [global("VERSION"), number(1.0), RValue::Literal(Literal::Nil)] {
+            assert!(discard_body(&[insert.clone(), leaf(value)]).is_some());
+        }
+        // An index is still evaluated, for its `__index`: no discard body.
+        assert!(discard_body(&[insert.clone(), leaf(field(local_value(&x), "count"))]).is_none());
+        // Nor for a `return` from inside a loop, which leaves the loop too.
+        let looped = Statement::While(While::new(local_value(&c), Block(vec![leaf(local_value(&x))])));
+        assert!(discard_body(&[looped, leaf(local_value(&x))]).is_none());
+    }
+
+    #[test]
+    fn an_identity_leaf_is_elided_only_through_its_pre_bound_parameter() {
+        // better(current, candidate): if candidate.score > current.score then
+        // return candidate end; return current
+        let (current, candidate) = (local("current"), local("candidate"));
+        let score = |l: &RcLocal| field(local_value(l), "score");
+        let body = vec![
+            if_stmt(bin(score(&candidate), BinaryOperation::GreaterThan, score(&current)), vec![return_one(local_value(&candidate))], vec![]),
+            return_one(local_value(&current)),
+        ];
+        let t = helper_target(TKind::Value, &body, &[current.clone(), candidate.clone()]);
+        assert_eq!(t.identity_params, vec![current.clone(), candidate.clone()]);
+        // top = better(top, item): `if item.score > top.score then top = item end`.
+        let (top, item, other) = (local("top"), local("item"), local("other"));
+        let site = canon(&[if_stmt(
+            bin(score(&item), BinaryOperation::GreaterThan, score(&top)),
+            vec![assign_local(&top, local_value(&item), false)],
+            vec![],
+        )]);
+        let seed = |result: &RcLocal, elide: Option<&RcLocal>| {
+            let mut b = Bindings { result: Some(result.clone()), assigned: true, ..Bindings::default() };
+            if let Some(param) = elide {
+                b.params.insert(param.clone(), local_value(result));
+                b.elide = Some(param.clone());
+            }
+            b
+        };
+        let u = try_unify_seeded(&t, &site, None, seed(&top, Some(&current))).expect("current stands for top");
+        assert!(rvalue_exact_eq(&u.args[0], &local_value(&top)) && rvalue_exact_eq(&u.args[1], &local_value(&item)));
+        // No elision without the pre-binding, nor with another parameter or
+        // result: an empty block proves nothing on its own.
+        assert!(try_unify_seeded(&t, &site, None, seed(&top, None)).is_none());
+        assert!(try_unify_seeded(&t, &site, None, seed(&top, Some(&candidate))).is_none());
+        assert!(try_unify_seeded(&t, &site, None, seed(&other, Some(&current))).is_none());
+    }
+
+    #[test]
+    fn an_assigned_result_is_written_only_by_its_leaves() {
+        let (r, c, x) = (local("r"), local("c"), local("x"));
+        let store = |value: RValue| assign_local(&r, value, false);
+        assert!(result_writes_are_terminal(&[if_stmt(local_value(&c), vec![store(number(1.0))], vec![])], &r));
+        assert!(result_writes_are_terminal(&[print_local(&x), store(local_value(&x))], &r));
+        // A store something reads after, or one before the end of the region.
+        assert!(!result_writes_are_terminal(&[store(number(1.0)), print_local(&r)], &r));
+        assert!(!result_writes_are_terminal(&[if_stmt(local_value(&c), vec![store(number(1.0)), print_local(&r)], vec![])], &r));
+        assert!(!result_writes_are_terminal(&[store(number(1.0)), if_stmt(local_value(&c), vec![store(number(2.0))], vec![])], &r));
+    }
+
+    #[test]
+    fn an_argument_temp_that_is_the_result_becomes_its_declaration() {
+        let (source, t, e, user) = (local("source"), local("t"), local("e"), local("user"));
+        let target = helper_target(TKind::Value, &[return_one(method_call(local_value(&source), "Clone", vec![]))], &[source.clone()]);
+        let unified = Unified {
+            args: vec![local_value(&t)],
+            result: Some(t.clone()),
+            callee_locals: FxHashSet::default(),
+            returned: Vec::new(),
+            inferred: None,
+            written: Vec::new(),
+            first_moved: None,
+        };
+        let hit = || Hit { assign: true, ..Hit::call(&target, 1, unified.clone(), vec![t.clone()]) };
+        let init = call1(global("make"), local_value(&e));
+        let window = assign_local(&t, method_call(local_value(&t), "Clone", vec![]), false);
+        // `local t = make(e); t = t:Clone(); use(t)` is `local t = f(make(e))`.
+        let read_after = vec![assign_local(&t, init.clone(), true), window.clone(), print_local(&t)];
+        let declared = absorb_arguments(&read_after, 1, &target, hit(), &mut Liveness::default(), false).unwrap();
+        assert!(!declared.assign && declared.results == vec![t.clone()] && declared.absorbed == 1);
+        assert!(rvalue_exact_eq(&declared.args[0], &init));
+        // Read nowhere after: the call is for its effects only.
+        let dead = vec![assign_local(&t, init.clone(), true), window.clone(), print_local(&user)];
+        let effects = absorb_arguments(&dead, 1, &target, hit(), &mut Liveness::default(), false).unwrap();
+        assert!(!effects.assign && effects.results.is_empty() && effects.absorbed == 1);
+        // Not right before the window: the result stays assigned.
+        let apart = vec![assign_local(&t, init, true), print_local(&user), window, print_local(&t)];
+        let assigned = absorb_arguments(&apart, 2, &target, hit(), &mut Liveness::default(), false).unwrap();
+        assert!(assigned.assign && assigned.absorbed == 0 && rvalue_exact_eq(&assigned.args[0], &local_value(&t)));
+    }
+
+    #[test]
+    fn a_handle_or_a_named_local_the_source_declared_stays_declared() {
+        let named = |name: &str, debug: Option<&str>| {
+            let local = local(name);
+            if let Some(debug) = debug {
+                local.0.lock().add_source_binding(crate::SourceBinding {
+                    origin: crate::BindingOrigin::DebugLocal { prototype: 0, register: 0, start_pc: 0, end_pc: 9 },
+                    name: debug.into(),
+                });
+            }
+            local
+        };
+        let s = named("s", Some("s"));
+        let target = helper_target(TKind::Void, &[print_local(&s)], &[s.clone()]);
+        let absorbed = |h: &RcLocal, init: RValue| {
+            let unified = Unified {
+                args: vec![local_value(h)],
+                result: None,
+                callee_locals: FxHashSet::default(),
+                returned: Vec::new(),
+                inferred: None,
+                written: Vec::new(),
+                first_moved: None,
+            };
+            let site = vec![assign_local(h, init, true), print_local(h)];
+            absorb_arguments(&site, 1, &target, Hit::call(&target, 1, unified, Vec::new()), &mut Liveness::default(), false)
+                .unwrap()
+                .absorbed
+        };
+        let service = method_call(global("game"), "GetService", vec![string("Lighting")]);
+        let module = call1(global("require"), global("script"));
+        let made = call1(global("make"), number(1.0));
+        // A service or module handle, as the SSA inliner keeps it (D4).
+        assert_eq!(absorbed(&named("h", None), service), 0);
+        assert_eq!(absorbed(&named("h", None), module), 0);
+        // A local with a debug name of its own.
+        assert_eq!(absorbed(&named("h", Some("Lighting")), made.clone()), 0);
+        // The register Luau named after the parameter, or a temp with no
+        // name: the argument.
+        assert_eq!(absorbed(&named("h", Some("s")), made.clone()), 1);
+        assert_eq!(absorbed(&named("h", None), made), 1);
+    }
+
+    #[test]
+    fn continue_ending_a_loop_body_is_a_copys_return() {
+        let (c, x) = (local("c"), local("x"));
+        let continued = vec![if_stmt(local_value(&c), vec![Statement::Continue(crate::Continue {})], vec![]), print_local(&x)];
+        let returning = continues_as_returns(&continued).expect("a continue to rewrite");
+        let expected = vec![if_stmt(local_value(&c), vec![void_return()], vec![]), print_local(&x)];
+        assert_eq!(format!("{returning:?}"), format!("{expected:?}"));
+        // Nothing to rewrite, or another exit: not this shape.
+        assert!(continues_as_returns(&[print_local(&x)]).is_none());
+        let broken = vec![if_stmt(local_value(&c), vec![Statement::Break(Break {})], vec![Statement::Continue(crate::Continue {})])];
+        assert!(continues_as_returns(&broken).is_none());
+        // A nested loop's own `continue` stays its own.
+        let inner = Statement::While(While::new(local_value(&c), Block(vec![Statement::Continue(crate::Continue {})])));
+        assert!(continues_as_returns(&[inner.clone()]).is_none());
+        let mixed = continues_as_returns(&[inner.clone(), if_stmt(local_value(&c), vec![Statement::Continue(crate::Continue {})], vec![])]).unwrap();
+        assert_eq!(format!("{:?}", mixed[0]), format!("{inner:?}"));
+    }
+
+    /// `local name = function(parameters) body end`.
+    fn helper_with(name: &RcLocal, parameters: &[RcLocal], body: Vec<Statement>) -> Statement {
+        let declaration = helper_decl(name, body);
+        if let Statement::Assign(assign) = &declaration
+            && let RValue::Closure(closure) = &assign.right[0]
+        {
+            closure.function.lock().parameters = parameters.to_vec();
+        }
+        declaration
+    }
+
+    /// `if type(v) == "function" then return true end; if type(v) ==
+    /// "table" then local m = getmetatable(v); if m and m.call then return
+    /// true end end; return false`: `isCallable`'s shape.
+    fn is_callable_body(v: &RcLocal, m: &RcLocal) -> Vec<Statement> {
+        let is_type = |name: &str| bin(call1(global("type"), local_value(v)), BinaryOperation::Equal, string(name));
+        vec![
+            if_stmt(is_type("function"), vec![return_one(boolean(true))], vec![]),
+            if_stmt(
+                is_type("table"),
+                vec![
+                    assign_local(m, call1(global("getmetatable"), local_value(v)), true),
+                    if_stmt(
+                        bin(local_value(m), BinaryOperation::And, field(local_value(m), "call")),
+                        vec![return_one(boolean(true))],
+                        vec![],
+                    ),
+                ],
+                vec![],
+            ),
+            return_one(boolean(false)),
+        ]
+    }
+
+    /// The copy Luau inlines of [`is_callable_body`] for `local r =
+    /// isCallable(x)`, its first test `first`: `if first then r = true
+    /// elseif type(x) == "table" then local m = getmetatable(x); r = m and
+    /// m.call and true or false else r = false end`.
+    fn is_callable_copy(first: RValue, x: &RcLocal, m: &RcLocal, r: &RcLocal) -> Statement {
+        let mut condition = bin(local_value(m), BinaryOperation::And, field(local_value(m), "call"));
+        let select = crate::select_value(&mut condition, boolean(true), boolean(false)).unwrap();
+        let is_table = bin(call1(global("type"), local_value(x)), BinaryOperation::Equal, string("table"));
+        if_stmt(
+            first,
+            vec![assign_local(r, boolean(true), false)],
+            vec![if_stmt(
+                is_table,
+                vec![assign_local(m, call1(global("getmetatable"), local_value(x)), true), assign_local(r, select, false)],
+                vec![assign_local(r, boolean(false), false)],
+            )],
+        )
+    }
+
+    fn guarded_select_target_and_site() -> (Target, Vec<Statement>, [RcLocal; 5]) {
+        let (parameter, argument, m, n, result) =
+            (local("parameter"), local("argument"), local("m"), local("n"), local("result"));
+        let predicate = |value: &RcLocal| call1(global("predicate"), local_value(value));
+        let produce = |value: &RcLocal| call1(global("produce"), local_value(value));
+        let touch = |value: &RcLocal| Statement::Call(global_call("touch", vec![local_value(value)]));
+        let pattern = vec![
+            assign_local(&m, bin(predicate(&parameter), BinaryOperation::And, produce(&parameter)), true),
+            if_stmt(local_value(&m), vec![touch(&m), return_one(boolean(true))], vec![return_one(boolean(false))]),
+        ];
+        let site = vec![if_stmt(predicate(&argument), vec![
+            assign_local(&n, produce(&argument), true),
+            if_stmt(local_value(&n), vec![touch(&n), assign_local(&result, boolean(true), false)],
+                vec![assign_local(&result, boolean(false), false)]),
+        ], vec![assign_local(&result, boolean(false), false)])];
+        let mut target = value_prefix_target(&pattern);
+        target.params.insert(parameter.clone());
+        target.param_order = vec![parameter.clone()];
+        target.single_valued = true;
+        target.pat_nodes = target.pat.iter().map(dbg_stmt_node_count).sum();
+        target.captures = std::rc::Rc::new(crate::deinline_safety::CaptureSafety::new(
+            &Block(target.pat.iter().chain(&site).cloned().collect())));
+        (target, site, [parameter, argument, m, n, result])
+    }
+
+    #[test]
+    fn guarded_select_matches_effects_and_falsy_producers_without_mutating_bodies() {
+        for literal in [None, Some(Literal::Nil), Some(Literal::Boolean(false)), Some(Literal::Boolean(true))] {
+            let (mut target, mut site, [_, argument, _, n, result]) = guarded_select_target_and_site();
+            if let Some(literal) = literal {
+                let Statement::Assign(assign) = &mut target.pat[0] else { unreachable!() };
+                let RValue::Binary(select) = &mut assign.right[0] else { unreachable!() };
+                select.right = Box::new(literal.clone().into());
+                let Statement::If(branch) = &mut site[0] else { unreachable!() };
+                let mut then = branch.then_block.lock();
+                let Statement::Assign(assign) = &mut then[0] else { unreachable!() };
+                assign.right[0] = literal.into();
+            }
+            let before = (format!("{:?}", target.pat), format!("{site:?}"));
+            let unified = try_unify_site(&target, &site, None).expect("the guard keeps predicate/producer/touch order");
+            assert!(matches!(unified.args.as_slice(), [RValue::Local(read)] if read == &argument));
+            assert_eq!(unified.result, Some(result));
+            assert!(unified.callee_locals.contains(&n), "caller liveness must still track the removed binder");
+            assert_eq!(before, (format!("{:?}", target.pat), format!("{site:?}")));
+        }
+    }
+
+    #[test]
+    fn guarded_select_rejects_unproved_scope_bindings_arms_and_budget() {
+        for mode in ["fallthrough", "else_reads_temp", "or", "source_self_read", "site_self_read",
+            "source_reassigned", "site_reassigned", "source_copy", "source_ref", "site_copy", "site_ref",
+            "parallel", "compound", "site_reassignment", "outer_else", "call_metadata", "incomplete", "budget", "orphan"]
+        {
+            let (mut target, mut site, [_, _, m, n, _]) = guarded_select_target_and_site();
+            let mut extra = Vec::new();
+            match mode {
+                "fallthrough" | "else_reads_temp" => {
+                    let Statement::If(branch) = &target.pat[1] else { unreachable!() };
+                    if mode == "fallthrough" { branch.then_block.lock().0.pop(); }
+                    else { branch.else_block.lock().0 = vec![return_one(local_value(&m))]; }
+                }
+                "or" | "source_self_read" | "parallel" | "compound" => {
+                    let Statement::Assign(assign) = &mut target.pat[0] else { unreachable!() };
+                    if mode == "parallel" { assign.parallel = true; }
+                    else if mode == "compound" { assign.compound = true; }
+                    else {
+                        let RValue::Binary(select) = &mut assign.right[0] else { unreachable!() };
+                        if mode == "or" { select.operation = BinaryOperation::Or; }
+                        else { select.left = Box::new(local_value(&m)); }
+                    }
+                }
+                "site_self_read" | "site_reassignment" | "outer_else" | "call_metadata" => {
+                    let Statement::If(branch) = &mut site[0] else { unreachable!() };
+                    match mode {
+                        "site_self_read" => branch.condition = local_value(&n),
+                        "site_reassignment" => {
+                            let mut then = branch.then_block.lock();
+                            let Statement::Assign(assign) = &mut then[0] else { unreachable!() };
+                            assign.prefix = false;
+                        }
+                        "outer_else" => {
+                            let mut otherwise = branch.else_block.lock();
+                            let Statement::Assign(assign) = &mut otherwise[0] else { unreachable!() };
+                            assign.right[0] = boolean(true);
+                        }
+                        _ => {
+                            let RValue::Call(call) = &mut branch.condition else { unreachable!() };
+                            call.group_callee = true;
+                        }
+                    }
+                }
+                "source_reassigned" | "site_reassigned" => extra.push(assign_local(
+                    if mode == "source_reassigned" { &m } else { &n }, boolean(false), false)),
+                "source_copy" | "source_ref" | "site_copy" | "site_ref" => {
+                    let captured = if mode.starts_with("source") { &m } else { &n };
+                    extra.push(return_one(Closure {
+                        node_origin: Default::default(),
+                        function: ByAddress(Arc::new(Mutex::new(Function {
+                            body: Block(vec![return_one(local_value(captured))]), ..Function::default()
+                        }))),
+                        upvalues: vec![if mode.ends_with("copy") { Upvalue::Copy(captured.clone()) } else { Upvalue::Ref(captured.clone()) }],
+                    }.into()));
+                }
+                "budget" => { assert!(!target.search.spend(usize::MAX)); }
+                "orphan" => target.orphan = Some(None),
+                "incomplete" => {},
+                _ => unreachable!(),
+            }
+            target.captures = std::rc::Rc::new(if mode == "incomplete" {
+                crate::deinline_safety::CaptureSafety::exhausted_for_tests()
+            } else {
+                crate::deinline_safety::CaptureSafety::new(&Block(target.pat.iter().chain(&site).chain(&extra).cloned().collect()))
+            });
+            let mut bindings = Bindings::default();
+            assert!(unify_block(&target, &target.pat, &site, &mut bindings).is_err(), "{mode}");
+            assert!(bindings.params.is_empty() && bindings.locals.is_empty() && bindings.result.is_none(), "{mode}: failed fallback leaked bindings");
+        }
+    }
+
+    #[test]
+    fn a_return_after_an_if_with_two_open_ends_closes_both() {
+        let (v, m) = (local("value"), local("metatable"));
+        let pattern = canon(&is_callable_body(&v, &m));
+        // One `if`, every path ending in a value `return`: a value leaf
+        // shape, which the copy's stores unify with.
+        assert_eq!(pattern.len(), 1);
+        assert!(value_leaf_shape(&pattern), "{pattern:?}");
+        assert_eq!(canon_top_len(&is_callable_body(&v, &m), true), 1);
+        // An `if` that never returns keeps the `return` after it: its copy
+        // keeps the store after it too.
+        let plain = vec![if_stmt(global("c"), vec![print_x()], vec![print_x()]), return_one(number(1.0))];
+        assert_eq!(canon(&plain).len(), 2);
+        assert_eq!(canon_top_len(&plain, true), 2);
+    }
+
+    #[test]
+    fn a_comparison_before_the_copy_splits_off_as_or() {
+        let (helper, v, m) = (local("isCallable"), local("value"), local("metatable"));
+        let (x, r, mm) = (local("x"), local("r"), local("mm"));
+        let run = |first: RValue| {
+            let mut block = Block(vec![
+                helper_with(&helper, std::slice::from_ref(&v), is_callable_body(&v, &m)),
+                init_less_decl(&r),
+                is_callable_copy(first, &x, &mm, &r),
+                Statement::Call(global_call("print", vec![local_value(&r)])),
+            ]);
+            deinline(&mut block);
+            block.to_string()
+        };
+        let is_function = || bin(call1(global("type"), local_value(&x)), BinaryOperation::Equal, string("function"));
+        let is_nil = bin(local_value(&x), BinaryOperation::Equal, RValue::Literal(Literal::Nil));
+        let output = run(bin(is_nil, BinaryOperation::Or, is_function()));
+        assert!(output.contains("print(x == nil or isCallable(x))"), "{output}");
+        // A field's value is no boolean: `t.flag or isCallable(x)` would be
+        // that value where the copy stores `true`.
+        let output = run(bin(field(global("t"), "flag"), BinaryOperation::Or, is_function()));
+        assert!(!output.contains("isCallable(x)"), "{output}");
+    }
+
+    #[test]
+    fn a_copy_returning_from_its_caller_rebuilds_as_a_return() {
+        let (helper, v, m) = (local("isCallable"), local("value"), local("metatable"));
+        let (x, mm) = (local("x"), local("mm"));
+        let caller = local("check");
+        let mut site = vec![Statement::Call(global_call("print", vec![string("start")]))];
+        site.extend(is_callable_body(&x, &mm));
+        let mut block = Block(vec![
+            helper_with(&helper, std::slice::from_ref(&v), is_callable_body(&v, &m)),
+            helper_with(&caller, std::slice::from_ref(&x), site),
+        ]);
+        deinline(&mut block);
+        let output = block.to_string();
+        assert!(output.contains("return isCallable(x)"), "{output}");
+    }
+
+    #[test]
+    fn embedded_helper_effects_cannot_move_after_a_lookup_that_runs_code() {
+        let (cell, callee) = (local("cell"), local("callee"));
+        let import = || field(global("Shared"), "max");
+        let capture = return_one(RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(Function {
+                body: Block(vec![return_one(local_value(&cell))]), ..Function::default()
+            }))),
+            upvalues: vec![Upvalue::Ref(cell.clone())],
+        }));
+        // A script table's __index can observe either the call or the
+        // captured-cell store before fetching Shared.max or a script global.
+        for prefix in [print_x(), assign_local(&cell, number(9.0), false)] {
+            let body = [prefix.clone(), return_one(number(1.0))];
+            let mut target = value_prefix_target_k(&body);
+            target.captures = std::rc::Rc::new(crate::deinline_safety::CaptureSafety::new(&Block(vec![capture.clone(), prefix.clone()])));
+            // A constant import (math.max, print) is resolved when the script loads.
+            for fetch in [import(), global("handler"), local_value(&callee), field(global("math"), "max"), global("print")] {
+                let safe = !matches!(&fetch, RValue::Global(global) if global.0 == b"handler")
+                    && !matches!(&fetch, RValue::Index(index) if matches!(&*index.left, RValue::Global(g) if g.0 == b"Shared"));
+                let site = [prefix.clone(), return_one(RValue::Call(Call::new(fetch, vec![number(1.0), number(2.0)])))];
+                let prefix_site = prefix_may_unify(&target, &site[..1]).expect("matching prefix");
+                let hit = match_embedded_value(&site, 0, 1, &target, None, false, &mut Liveness::default(), &prefix_site);
+                assert_eq!(hit.is_some(), safe);
+            }
+        }
+        // An uncaptured local store has no effect the lookup can observe.
+        let prefix = assign_local(&cell, number(9.0), false);
+        let target = value_prefix_target_k(&[prefix.clone(), return_one(number(1.0))]);
+        let site = [prefix, return_one(RValue::Call(Call::new(import(), vec![number(1.0), number(2.0)])))];
+        let prefix_site = prefix_may_unify(&target, &site[..1]).unwrap();
+        assert!(match_embedded_value(&site, 0, 1, &target, None, false, &mut Liveness::default(), &prefix_site).is_some());
+
+        // The lookup can also mutate a cell read by a pure prefix. Keep its
+        // snapshot before the lookup, including when two uses retain the copy.
+        let saved = local("saved");
+        let prefix = assign_local(&saved, local_value(&cell), true);
+        let sum = || bin(local_value(&saved), BinaryOperation::Add, local_value(&saved));
+        for captured in [false, true] {
+            let mut target = value_prefix_target_k(&[prefix.clone(), return_one(sum())]);
+            if captured {
+                target.captures = std::rc::Rc::new(crate::deinline_safety::CaptureSafety::new(&Block(vec![capture.clone()])));
+            }
+            let site = [prefix.clone(), return_one(RValue::Call(Call::new(import(), vec![sum(), number(2.0)])))];
+            let prefix_site = prefix_may_unify(&target, &site[..1]).unwrap();
+            assert_eq!(match_embedded_value(&site, 0, 1, &target, None, false, &mut Liveness::default(), &prefix_site).is_some(), !captured);
+        }
+    }
+
+    #[test]
+    fn a_copy_evaluated_in_place_rebuilds_there() {
+        let (helper, player) = (local("getCharacter"), local("player"));
+        let character = || bin(local_value(&player), BinaryOperation::And, field(local_value(&player), "Character"));
+        let mut block = Block(vec![
+            assign_local(&player, global("LocalPlayer"), true),
+            helper_with(&helper, &[], vec![return_one(character())]),
+            Statement::Call(global_call("print", vec![string("x"), character()])),
+        ]);
+        deinline(&mut block);
+        let output = block.to_string();
+        // A last argument takes every result: the helper gives exactly one.
+        assert!(output.contains("print(\"x\", getCharacter())"), "{output}");
+    }
+
+    #[test]
+    fn a_call_taking_all_results_is_no_copy_of_a_helper_returning_a_call() {
+        let (helper, s, x) = (local("shout"), local("s"), local("x"));
+        let shouted = |of: &RcLocal| RValue::Call(global_call("rep", vec![field(local_value(of), "name"), number(2.0), string("!")]));
+        let run = |arguments: Vec<RValue>| {
+            let mut block = Block(vec![
+                assign_local(&x, global("input"), true),
+                helper_with(&helper, std::slice::from_ref(&s), vec![return_one(shouted(&s))]),
+                Statement::Call(global_call("print", arguments)),
+            ]);
+            deinline(&mut block);
+            block.to_string()
+        };
+        // An operand takes one result: Luau inlines the call there.
+        let output = run(vec![shouted(&x), number(1.0)]);
+        assert!(output.contains("print(shout(x), 1)"), "{output}");
+        // A last argument takes all of them: Luau never inlines a helper
+        // returning a call there, so that is no copy.
+        let output = run(vec![number(1.0), shouted(&x)]);
+        assert!(output.contains("print(1, rep(x.name, 2, \"!\"))"), "{output}");
+    }
+
+    fn helper_with_params(name: &RcLocal, parameters: Vec<RcLocal>, body: Vec<Statement>) -> Statement {
+        let declaration = helper_decl(name, body);
+        if let Statement::Assign(assign) = &declaration
+            && let RValue::Closure(closure) = &assign.right[0]
+        {
+            closure.function.lock().parameters = parameters;
+        }
+        declaration
+    }
+
+    fn closure_of(proto: usize, shared: bool, upvalues: Vec<Upvalue>, body: Vec<Statement>) -> RValue {
+        RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(Function {
+                bytecode_proto_id: Some(proto),
+                closure_constant: shared.then_some(0),
+                body: Block(body),
+                ..Function::default()
+            }))),
+            upvalues,
+        })
+    }
+
+    #[test]
+    fn a_copy_for_a_constant_with_another_shape_matches_its_specialization() {
+        // local function f(t, deep) if not deep then return clone(t) end
+        //     local out = copyAll(t); out.deep = true; return out end
+        let (f, t, deep, out, v, out2) = (local("f"), local("t"), local("deep"), local("out"), local("v"), local("out2"));
+        let body = vec![
+            Statement::If(If::new(not_rv(local_value(&deep)), Block(vec![return_one(call1(global("clone"), local_value(&t)))]), Block::default())),
+            assign_local(&out, call1(global("copyAll"), local_value(&t)), true),
+            Statement::Assign(Assign::new(vec![LValue::Index(crate::Index::new(local_value(&out), string("deep")))], vec![boolean(true)])),
+            return_one(local_value(&out)),
+        ];
+        let mut block = Block(vec![
+            helper_with_params(&f, vec![t.clone(), deep.clone()], body),
+            assign_local(&v, global("input"), true),
+            assign_local(&out2, call1(global("copyAll"), local_value(&v)), true),
+            Statement::Assign(Assign::new(vec![LValue::Index(crate::Index::new(local_value(&out2), string("deep")))], vec![boolean(true)])),
+            Statement::Call(global_call("print", vec![local_value(&out2)])),
+        ]);
+        deinline(&mut block);
+        let output = block.to_string();
+        // `local v = input` goes into the call: `print` before it is a
+        // constant import, which nothing `input` runs can change.
+        assert!(output.contains("print(f(input, true))"), "{output}");
+    }
+
+    #[test]
+    fn a_copy_holding_both_specializations_in_its_arms_is_rebuilt_whole() {
+        // local function paint(b, on) if on then b.Auto = true; b.Alpha = 0
+        //     else b.Auto = false; b.Alpha = 0.5 end end
+        let (paint, b, on, button, n) = (local("paint"), local("b"), local("on"), local("button"), local("n"));
+        let arm = |object: &RcLocal, auto: bool, alpha: f64| {
+            vec![
+                Statement::Assign(Assign::new(vec![LValue::Index(crate::Index::new(local_value(object), string("Auto")))], vec![boolean(auto)])),
+                Statement::Assign(Assign::new(vec![LValue::Index(crate::Index::new(local_value(object), string("Alpha")))], vec![number(alpha)])),
+            ]
+        };
+        let body = vec![Statement::If(If::new(local_value(&on), Block(arm(&b, true, 0.0)), Block(arm(&b, false, 0.5))))];
+        let condition = bin(local_value(&n), BinaryOperation::GreaterThanOrEqual, number(50.0));
+        let mut block = Block(vec![
+            helper_with_params(&paint, vec![b.clone(), on.clone()], body),
+            assign_local(&button, global("input"), true),
+            assign_local(&n, global("count"), true),
+            Statement::If(If::new(condition, Block(arm(&button, true, 0.0)), Block(arm(&button, false, 0.5)))),
+        ]);
+        deinline(&mut block);
+        let output = block.to_string();
+        assert!(output.contains("paint(button, n >= 50)") && !output.contains("paint(button, true)"), "{output}");
+    }
+
+    #[test]
+    fn a_constant_is_never_inferred_for_a_parameter_a_literal_still_captures() {
+        // local function play(cb, m) if not m then return end; run(function() cb(m) end) end
+        // copied under the caller's own `if child then`: only the literal is
+        // left, capturing `child`, which `true` is not.
+        let (play, cb, m, act, child) = (local("play"), local("cb"), local("m"), local("act"), local("child"));
+        let literal = |callback: &RcLocal, model: &RcLocal| {
+            closure_of(7, false, vec![Upvalue::Copy(callback.clone()), Upvalue::Copy(model.clone())],
+                vec![Statement::Call(Call::new(local_value(callback), vec![local_value(model)]))])
+        };
+        let body = vec![
+            Statement::If(If::new(not_rv(local_value(&m)), Block(vec![void_return()]), Block::default())),
+            Statement::Call(global_call("run", vec![literal(&cb, &m)])),
+        ];
+        let mut block = Block(vec![
+            helper_with_params(&play, vec![cb.clone(), m.clone()], body),
+            assign_local(&act, global("act"), true),
+            assign_local(&child, global("input"), true),
+            Statement::If(If::new(local_value(&child), Block(vec![Statement::Call(global_call("run", vec![literal(&act, &child)]))]), Block::default())),
+        ]);
+        deinline(&mut block);
+        let output = block.to_string();
+        assert!(!output.contains("play(act, true)"), "{output}");
+    }
+
+    #[test]
+    fn a_shared_literal_only_ever_called_is_private() {
+        // local function deepCopy(t) ... deepCopy(v) ... end; return deepCopy(t)
+        let (binder, t, v) = (local("deepCopy"), local("t"), local("v"));
+        let body = vec![Statement::Call(Call::new(local_value(&binder), vec![local_value(&v)]))];
+        let declared = |escapes: bool| {
+            let mut pattern = vec![
+                assign_local(&binder, closure_of(3, true, vec![Upvalue::Ref(binder.clone())], body.clone()), true),
+                return_one(RValue::Select(crate::Select::Call(Call::new(local_value(&binder), vec![local_value(&t)])))),
+            ];
+            if escapes {
+                pattern.insert(1, Statement::Call(global_call("store", vec![local_value(&binder)])));
+            }
+            pattern
+        };
+        assert!(private_closures(&declared(false)).contains(&binder));
+        // Passed on, its identity can be seen.
+        assert!(!private_closures(&declared(true)).contains(&binder));
+    }
+
+    #[test]
+    fn a_straight_tuple_declares_its_values_into_results() {
+        // local unit = norm(x); return unit, scale(unit)
+        let (unit, x) = (local("unit"), local("x"));
+        let body = vec![
+            assign_local(&unit, call1(global("norm"), local_value(&x)), true),
+            Statement::Return(Return::new(vec![local_value(&unit), call1(global("scale"), local_value(&unit))])),
+        ];
+        // `scale(unit)` gives the site's one local its first result.
+        assert!(straight_tuple_return(&body, std::slice::from_ref(&x)).is_some_and(|(lowered, results)| (lowered.len(), results.len()) == (2, 2)));
+        let mut body = body;
+        let Statement::Return(ret) = &mut body[1] else { unreachable!() };
+        ret.values[1] = field(local_value(&unit), "k");
+        let (lowered, results) = straight_tuple_return(&body, std::slice::from_ref(&x)).expect("one value each");
+        assert_eq!(results[0], unit);
+        assert_eq!(lowered.len(), 2);
+        assert!(matches!(&lowered[1], Statement::Assign(a) if a.prefix && a.left[0].as_local() == Some(&results[1])));
+        // All the body's own locals: `local_tuple_return`'s shape, not this.
+        let other = local("other");
+        let own = vec![
+            assign_local(&unit, number(1.0), true),
+            assign_local(&other, number(2.0), true),
+            Statement::Return(Return::new(vec![local_value(&unit), local_value(&other)])),
+        ];
+        assert!(straight_tuple_return(&own, &[]).is_none());
+    }
+
+    #[test]
+    fn the_same_leading_return_values_split_off_every_return() {
+        let (p, c, a, b) = (local("p"), local("c"), local("a"), local("b"));
+        let returning = |first: &RcLocal, last: &RcLocal| Statement::Return(Return::new(vec![local_value(first), local_value(last)]));
+        let window = vec![
+            Statement::If(If::new(local_value(&c), Block(vec![returning(&p, &a)]), Block::default())),
+            returning(&p, &b),
+        ];
+        let (stripped, before) = returned_before(&window).expect("same leading value");
+        assert!(matches!(before.as_slice(), [RValue::Local(l)] if *l == p));
+        assert!(matches!(&stripped[1], Statement::Return(r) if r.values.len() == 1));
+        let mixed = vec![
+            Statement::If(If::new(local_value(&c), Block(vec![returning(&p, &a)]), Block::default())),
+            returning(&b, &b),
+        ];
+        assert!(returned_before(&mixed).is_none());
+        assert!(returned_before(&[return_one(local_value(&a))]).is_none());
+    }
+
+    #[test]
+    fn restored_writer_must_run_before_the_caller_reads_its_captured_local() {
+        for writes in [true, false] {
+            let (f, x, v) = (local("pick"), local("x"), local("result"));
+            let prefix = || if writes {
+                assign_local(&x, number(2.0), false)
+            } else {
+                Statement::Call(global_call("watch", vec![local_value(&x)]))
+            };
+            let value = |a: f64| bin(global("base"), BinaryOperation::Add, number(a));
+            let branch = |leaf: &dyn Fn(RValue) -> Statement| if_stmt(
+                global("test"), vec![leaf(value(3.0))], vec![leaf(value(4.0))],
+            );
+            let helper = closure_of(42, false, vec![Upvalue::Ref(x.clone())], vec![
+                prefix(), branch(&return_one),
+            ]).into_closure().unwrap();
+            let mut aside = vec![(f.clone(), helper)];
+            let mut caller = Block(vec![
+                assign_local(&x, number(1.0), true),
+                prefix(), init_less_decl(&v),
+                branch(&|value| assign_local(&v, value, false)),
+                Return::new(vec![local_value(&x), local_value(&v)]).into(),
+            ]);
+            deinline_with_orphans(&mut caller, &mut aside);
+            let text = caller.to_string();
+            assert!(aside.is_empty(), "{writes}: {text}");
+            assert_eq!(text.contains("local result = pick()"), writes, "{text}");
+            assert_eq!(text.contains("return x, result"), writes, "{text}");
+            assert_eq!(text.contains("return x, pick()"), !writes, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_orphan_goes_back_only_where_its_call_is_rebuilt() {
+        // local scramble = function(v, key) if key then v = clamp(v, "hi") end; log(v) end
+        // kept aside; `run` holds a copy, another body a different shape.
+        let (scramble, v, key, x, k) = (local("scramble"), local("v"), local("key"), local("x"), local("k"));
+        let body = |value: &RcLocal, flag: &RcLocal| {
+            vec![
+                Statement::If(If::new(local_value(flag), Block(vec![assign_local(value, Call::new(global("clamp"), vec![local_value(value), string("hi")]).into(), false)]), Block::default())),
+                Statement::Call(global_call("log", vec![local_value(value)])),
+            ]
+        };
+        let orphan = |used: bool| {
+            let closure = Closure {
+                node_origin: Default::default(),
+                function: ByAddress(Arc::new(Mutex::new(Function {
+                    bytecode_proto_id: Some(9),
+                    parameters: vec![v.clone(), key.clone()],
+                    body: Block(body(&v, &key)),
+                    ..Function::default()
+                }))),
+                upvalues: Vec::new(),
+            };
+            let mut site = vec![assign_local(&x, global("input"), true), assign_local(&k, global("flag"), true)];
+            if used {
+                site.extend(body(&x, &k));
+            } else {
+                site.push(Statement::Call(global_call("log", vec![local_value(&x)])));
+            }
+            (Block(site), vec![(scramble.clone(), closure)])
+        };
+        let (mut block, mut aside) = orphan(true);
+        deinline_with_orphans(&mut block, &mut aside);
+        let output = block.to_string();
+        assert!(aside.is_empty() && output.contains("scramble(x, flag)"), "{output}");
+        let declared = block.0.iter().position(|s| matches!(s, Statement::Assign(a) if a.prefix && a.left[0].as_local() == Some(&scramble))).expect("declared again");
+        let called = block.0.iter().position(|s| count_local_reads(std::slice::from_ref(s), &scramble) > 0).unwrap();
+        assert_eq!(declared + 1, called);
+        // No copy: the tree stays as it was, the orphan aside.
+        let (mut block, mut aside) = orphan(false);
+        let before = block.to_string();
+        deinline_with_orphans(&mut block, &mut aside);
+        assert_eq!(block.to_string(), before);
+        assert_eq!(aside.len(), 1);
+    }
+
+    #[test]
+    fn a_helper_is_tried_only_where_line_info_shows_its_code() {
+        // local scramble = function(v, key) if key then v = clamp(v, "hi") end; log(v) end
+        // local x, k = input, flag; <a copy of scramble>; other(function() <a copy> end)
+        let body = |value: &RcLocal, flag: &RcLocal| {
+            vec![
+                Statement::If(If::new(local_value(flag), Block(vec![assign_local(value, Call::new(global("clamp"), vec![local_value(value), string("hi")]).into(), false)]), Block::default())),
+                Statement::Call(global_call("log", vec![local_value(value)])),
+            ]
+        };
+        let function = |proto: Option<usize>, parameters: Vec<RcLocal>, body: Vec<Statement>| RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(Function { bytecode_proto_id: proto, parameters, body: Block(body), ..Function::default() }))),
+            upvalues: Vec::new(),
+        });
+        let site = || {
+            let (x, k) = (local("x"), local("k"));
+            let mut site = vec![assign_local(&x, global("input"), true), assign_local(&k, global("flag"), true)];
+            site.extend(body(&x, &k));
+            site
+        };
+        let run = |present: Option<&[(u32, u32)]>, inner: Option<usize>| {
+            let (scramble, v, key) = (local("scramble"), local("v"), local("key"));
+            let helper = function(Some(9), vec![v.clone(), key.clone()], body(&v, &key));
+            let mut block = vec![assign_local(&scramble, helper, true)];
+            block.extend(site());
+            block.push(Statement::Call(global_call("other", vec![function(inner, Vec::new(), site())])));
+            let mut block = Block(block);
+            let _evidence = evidence::enter(present.map(|present| {
+                let mut copies = evidence::Copies::new(0);
+                copies.present.extend(present.iter().copied());
+                copies.copies.extend(present.iter().map(|&pair| (pair, 1)));
+                copies
+            }));
+            let before = block.to_string();
+            deinline(&mut block);
+            let output = block.to_string();
+            // Its definition aside.
+            (output.matches("scramble(").count() - 1, output == before)
+        };
+        assert_eq!(run(None, Some(4)), (2, false));
+        assert_eq!(run(Some(&[(0, 9), (4, 9)]), Some(4)), (2, false));
+        assert_eq!(run(Some(&[(4, 9)]), Some(4)), (1, false));
+        assert_eq!(run(Some(&[(0, 9)]), Some(4)), (1, false));
+        // Shown nowhere, or only as another helper's: the tree stays as it was.
+        assert_eq!(run(Some(&[]), Some(4)), (0, true));
+        assert_eq!(run(Some(&[(4, 3)]), Some(4)), (0, true));
+        // Line info says nothing of a function without a prototype.
+        assert_eq!(run(Some(&[]), None), (1, false));
+    }
+
+    #[test]
+    fn a_nil_leaf_stands_for_an_empty_arm_of_a_result_declared_without_a_value() {
+        // local function f(c) if not c then return nil end; return wrap(c, "x") end
+        let (f, c, x, r) = (local("f"), local("c"), local("x"), local("r"));
+        let body = vec![
+            Statement::If(If::new(not_rv(local_value(&c)), Block(vec![return_one(RValue::Literal(Literal::Nil))]), Block::default())),
+            return_one(Call::new(global("wrap"), vec![local_value(&c), string("x")]).into()),
+        ];
+        let site = |arm: Vec<Statement>| {
+            let mut block = Block(vec![
+                helper_with_params(&f, vec![c.clone()], body.clone()),
+                assign_local(&x, global("input"), true),
+                init_less_decl(&r),
+                Statement::If(If::new(
+                    local_value(&x),
+                    Block(vec![assign_local(&r, Call::new(global("wrap"), vec![local_value(&x), string("x")]).into(), false)]),
+                    Block(arm),
+                )),
+                Statement::Call(global_call("print", vec![local_value(&r)])),
+            ]);
+            deinline(&mut block);
+            block.to_string()
+        };
+        let output = site(Vec::new());
+        assert!(output.contains("local r = f(input)"), "{output}");
+        // An arm storing something else is no copy.
+        let output = site(vec![assign_local(&r, number(1.0), false)]);
+        assert!(!output.contains("f(input)"), "{output}");
+    }
+
+    #[test]
+    fn a_helper_local_returned_on_some_paths_is_the_result_itself() {
+        // local function f(p) local v = lookup(p, "a"); [keep(function() return v end)]
+        //     if v then return v end; return fallback(p, "b") end
+        let (f, p, v, x, r) = (local("f"), local("p"), local("v"), local("x"), local("r"));
+        let lookup = |of: &RcLocal| RValue::Call(Call::new(global("lookup"), vec![local_value(of), string("a")]));
+        let fallback = |of: &RcLocal| RValue::Call(Call::new(global("fallback"), vec![local_value(of), string("b")]));
+        let keep = |of: &RcLocal| Statement::Call(global_call("keep", vec![closure_of(5, false, vec![Upvalue::Ref(of.clone())], Vec::new())]));
+        let run = |captured: bool| {
+            let mut body = vec![
+                assign_local(&v, lookup(&p), true),
+                Statement::If(If::new(local_value(&v), Block(vec![return_one(local_value(&v))]), Block::default())),
+                return_one(fallback(&p)),
+            ];
+            let mut site = vec![
+                assign_local(&x, global("input"), true),
+                assign_local(&r, lookup(&x), true),
+                Statement::If(If::new(not_rv(local_value(&r)), Block(vec![assign_local(&r, fallback(&x), false)]), Block::default())),
+                Statement::Call(global_call("print", vec![local_value(&r)])),
+            ];
+            if captured {
+                // The copy's closure holds `r`, which lives on after it.
+                body.insert(1, keep(&v));
+                site.insert(2, keep(&r));
+            }
+            site.insert(0, helper_with_params(&f, vec![p.clone()], body));
+            let mut block = Block(site);
+            deinline(&mut block);
+            block.to_string()
+        };
+        let output = run(false);
+        assert!(output.contains("f(input)"), "{output}");
+        let output = run(true);
+        assert!(!output.contains("f(input)"), "{output}");
+    }
+
+    #[test]
+    fn a_call_the_helper_truncates_matches_a_site_call_taking_one_value() {
+        let (helper, s, x) = (local("first"), local("s"), local("x"));
+        let produce = |of: &RcLocal| Call::new(global("produce"), vec![field(local_value(of), "name"), string("!")]);
+        let run = |arguments: Vec<RValue>| {
+            let mut block = Block(vec![
+                assign_local(&x, global("input"), true),
+                helper_with(&helper, std::slice::from_ref(&s), vec![return_one(RValue::Select(crate::Select::Call(produce(&s))))]),
+                Statement::Call(global_call("print", arguments)),
+            ]);
+            deinline(&mut block);
+            block.to_string()
+        };
+        // An operand takes one value of the site's call, as `(produce(s))`.
+        let output = run(vec![RValue::Call(produce(&x)), number(1.0)]);
+        assert!(output.contains("print(first(x), 1)"), "{output}");
+        // A last argument takes all of them, which the helper cuts to one.
+        let output = run(vec![number(1.0), RValue::Call(produce(&x))]);
+        assert!(output.contains("print(1, produce(x.name, \"!\"))"), "{output}");
+    }
+
+    /// A probe's counts, with line evidence of `copies` (`(caller, helper,
+    /// count)`) and `nested` copies; functions are fake pointers mapped to
+    /// prototypes `1..`.
+    fn probe(copies: &[(u32, u32, u32)], nested: &[(u32, u32, u32)]) -> Progress {
+        let mut census = evidence::Copies::new(0);
+        for &(caller, helper, count) in copies {
+            census.copies.insert((caller, helper), count);
+        }
+        census.nested.extend(nested.iter().copied());
+        let lines = Evidence::new(std::rc::Rc::new(census));
+        for proto in 1..8usize {
+            lines.protos.borrow_mut().insert(proto as FnPtr, Some(proto));
+        }
+        Progress { lines: Some(std::rc::Rc::new(lines)), ..Progress::default() }
+    }
+
+    #[test]
+    fn helpers_below_the_floor_are_rebuilt_in_a_function_only_where_matches_are_its_copies() {
+        let (f, g, h) = (local("f"), local("g"), local("h"));
+        let mut progress = probe(&[(1, 10, 3), (2, 10, 2), (3, 11, 2), (0, 12, 1)], &[]);
+        // Three matches for three copies: rebuilt. Three for two (a copy
+        // written by hand): refused, all of them.
+        progress.probed.insert((Some(1 as FnPtr), f.clone()), (3, Some(10), false));
+        progress.probed.insert((Some(2 as FnPtr), f.clone()), (3, Some(10), false));
+        // A call of the helper rebuilt before counts with the matches.
+        progress.probed.insert((Some(3 as FnPtr), g.clone()), (1, Some(11), false));
+        progress.rebuilt.insert((Some(3 as FnPtr), g.clone()), 1);
+        // The chunk is the main prototype.
+        progress.probed.insert((None, h.clone()), (1, Some(12), false));
+        let admitted = admitted_pairs(&progress);
+        assert!(admitted.contains(&(Some(1 as FnPtr), f.clone())));
+        assert!(!admitted.contains(&(Some(2 as FnPtr), f)));
+        assert!(admitted.contains(&(Some(3 as FnPtr), g)));
+        assert!(admitted.contains(&(None, h)));
+    }
+
+    #[test]
+    fn a_helper_whose_copies_sit_inside_another_admitted_one_waits_for_it() {
+        let (outer, inner) = (local("outer"), local("inner"));
+        let mut progress = probe(&[(1, 10, 1), (1, 11, 1)], &[(1, 10, 11)]);
+        progress.probed.insert((Some(1 as FnPtr), outer.clone()), (1, Some(10), false));
+        progress.probed.insert((Some(1 as FnPtr), inner.clone()), (1, Some(11), false));
+        let admitted = admitted_pairs(&progress);
+        assert!(admitted.contains(&(Some(1 as FnPtr), outer)));
+        assert!(!admitted.contains(&(Some(1 as FnPtr), inner)));
+    }
+
+    #[test]
+    fn rebuilt_calls_of_a_helper_are_counted_in_a_block_but_not_in_function_bodies() {
+        let (f, x) = (local("f"), local("x"));
+        let rebuilt = || Call::new(RValue::Local(f.clone()), vec![RValue::Local(x.clone())]).reconstructed(crate::call_origins::Kind::StatementDeinline);
+        let raw = Call::new(RValue::Local(f.clone()), vec![]);
+        let body = Function { body: Block(vec![Statement::Call(rebuilt())]), ..Function::default() };
+        let closure = RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(body))),
+            upvalues: vec![],
+        });
+        let stmts = vec![
+            Statement::Call(rebuilt()),
+            assign_local(&x, RValue::Call(rebuilt()), true),
+            Statement::Call(raw),
+            assign_local(&x, closure, false),
+        ];
+        let mut out = FxHashMap::default();
+        count_rebuilt_calls(&stmts, &FxHashSet::from_iter([f.clone()]), None, &mut out);
+        assert_eq!(out.get(&(None, f.clone())), Some(&2));
+        assert!(wrapped_callee(&stmts[..1]) == Some(&f));
+        assert!(holds_rebuilt_call(&stmts[2..3], &f) == false && holds_rebuilt_call(&stmts[..1], &f));
+    }
+
+    #[test]
+    fn an_upvalue_capture_matches_a_copy_of_a_local_never_reassigned() {
+        let (once, rebound) = (local("once"), local("rebound"));
+        let census = |reassigned: bool| {
+            let mut block = vec![assign_local(&once, number(1.0), true), assign_local(&rebound, number(1.0), true)];
+            if reassigned {
+                block.push(assign_local(&rebound, number(2.0), false));
+            }
+            crate::deinline_safety::CaptureSafety::new(&Block(block))
+        };
+        let function = ByAddress(Arc::new(Mutex::new(Function { bytecode_proto_id: Some(3), ..Function::default() })));
+        let closure = |upvalue: Upvalue| Closure { node_origin: Default::default(), function: function.clone(), upvalues: vec![upvalue] };
+        let (params, locals) = (FxHashSet::default(), FxHashSet::default());
+        let unify = |captures: &crate::deinline_safety::CaptureSafety, pattern: Upvalue, site: Upvalue| {
+            let ctx = MatchCtx { params: &params, locals: &locals, captures: Some(captures), fold: None, statement: true };
+            unify_closure(&ctx, &closure(pattern), &closure(site), false, &mut Bindings::default()).is_ok()
+        };
+        // The helper's closure reaches it through its own upvalue, the copy
+        // straight from the caller's local.
+        assert!(unify(&census(false), Upvalue::Ref(once.clone()), Upvalue::Copy(once.clone())));
+        assert!(unify(&census(true), Upvalue::Ref(rebound.clone()), Upvalue::Ref(rebound.clone())));
+        assert!(!unify(&census(true), Upvalue::Ref(rebound.clone()), Upvalue::Copy(rebound.clone())));
+        // Nor the other way round, nor between different locals.
+        assert!(!unify(&census(false), Upvalue::Copy(once.clone()), Upvalue::Ref(once.clone())));
+        assert!(!unify(&census(false), Upvalue::Ref(once.clone()), Upvalue::Copy(rebound.clone())));
+    }
+}

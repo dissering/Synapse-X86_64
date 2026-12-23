@@ -146,3 +146,30 @@ pub fn statement_is_observable(statement: &crate::Statement) -> bool {
     statement.has_side_effects() || !statement.visit_rvalues(&mut |value| !is_observable(value))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{is_observable, is_total_pure};
+    use crate::{Binary, BinaryOperation, Literal, Local, RValue, RcLocal, Table};
+
+    #[test]
+    fn dynamic_table_keys_are_not_total_or_reorderable() {
+        let key = RcLocal::new(Local::new(Some("key".to_owned())));
+        let table = RValue::Table(Table::new(vec![(
+            Some(RValue::Local(key)),
+            RValue::Literal(Literal::Number(1.0)),
+        )]));
+        assert!(!is_total_pure(&table));
+        assert!(is_observable(&table));
+    }
+
+    #[test]
+    fn equality_is_not_total_because_of_metamethods() {
+        let comparison = RValue::Binary(Binary::new(
+            RValue::Literal(Literal::Number(1.0)),
+            RValue::Literal(Literal::Number(2.0)),
+            BinaryOperation::Equal,
+        ));
+        assert!(!is_total_pure(&comparison));
+        assert!(is_observable(&comparison));
+    }
+}

@@ -200,3 +200,98 @@ fn named_field_of(statement: &Statement, binder: &RcLocal) -> bool {
     found
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Assign, Closure, Function, Global, Index, Literal, Local, Return, Table};
+    use parking_lot::Mutex;
+    use triomphe::Arc;
+
+    fn helper(name: &str) -> RcLocal {
+        let local = RcLocal::new(Local::new(None));
+        local.0.lock().add_source_binding(crate::SourceBinding {
+            origin: crate::BindingOrigin::Function { prototype: 1 },
+            name: name.into(),
+        });
+        local
+    }
+
+    fn declaration(binder: &RcLocal, marked: bool, upvalues: Vec<Upvalue>) -> Statement {
+        let function = Function { named_store_fold: marked, ..Function::default() };
+        let closure = Closure { node_origin: Default::default(), function: by_address::ByAddress(Arc::new(Mutex::new(function))), upvalues };
+        let mut assign = Assign::new(vec![LValue::Local(binder.clone())], vec![closure.into()]);
+        assign.prefix = true;
+        assign.into()
+    }
+
+    fn store(base: &RcLocal, field: &str, value: &RcLocal) -> Statement {
+        let index = Index::new(RValue::Local(base.clone()), RValue::Literal(Literal::String(field.as_bytes().to_vec())));
+        Assign::new(vec![LValue::Index(index)], vec![RValue::Local(value.clone())]).into()
+    }
+
+    #[test]
+    fn a_marked_binder_read_only_by_its_named_store_folds_into_it() {
+        let module = RcLocal::new(Local::new(Some("M".into())));
+        let f = helper("f");
+        let mut body = Block(vec![
+            declaration(&f, true, Vec::new()),
+            crate::Call::new(RValue::Global(Global::new(b"print".to_vec())), Vec::new()).into(),
+            store(&module, "f", &f),
+        ]);
+        fold_function_names(&mut body);
+        assert_eq!(body.0.len(), 2);
+        assert!(matches!(&body.0[1], Statement::Assign(a) if matches!(a.right[0], RValue::Closure(_))));
+    }
+
+    #[test]
+    fn a_binder_with_a_rebuilt_call_or_no_mark_stays() {
+        let module = RcLocal::new(Local::new(Some("M".into())));
+        for marked in [false, true] {
+            let f = helper("f");
+            let mut body = Block(vec![declaration(&f, marked, Vec::new()), store(&module, "f", &f)]);
+            if marked {
+                body.0.push(crate::Call::new(RValue::Local(f.clone()), Vec::new()).into());
+            }
+            let before = body.to_string();
+            fold_function_names(&mut body);
+            assert_eq!(body.to_string(), before);
+        }
+    }
+
+    #[test]
+    fn a_value_capture_written_before_the_store_keeps_the_binder() {
+        let module = RcLocal::new(Local::new(Some("M".into())));
+        let x = RcLocal::new(Local::new(Some("x".into())));
+        for (capture, folds) in [(Upvalue::Copy(x.clone()), false), (Upvalue::Ref(x.clone()), true)] {
+            let f = helper("f");
+            let mut body = Block(vec![
+                declaration(&f, true, vec![capture]),
+                Assign::new(vec![LValue::Local(x.clone())], vec![RValue::Literal(Literal::Number(2.0))]).into(),
+                store(&module, "f", &f),
+            ]);
+            fold_function_names(&mut body);
+            assert_eq!(body.0.len(), if folds { 2 } else { 3 });
+        }
+    }
+
+    #[test]
+    fn a_named_table_field_takes_the_function() {
+        let (f, g) = (helper("f"), helper("g"));
+        let table = Table::new(vec![
+            (Some(RValue::Literal(Literal::String(b"f".to_vec()))), RValue::Local(f.clone())),
+            (Some(RValue::Literal(Literal::String(b"other".to_vec()))), RValue::Local(g.clone())),
+        ]);
+        let mut body = Block(vec![
+            declaration(&f, true, Vec::new()),
+            declaration(&g, true, Vec::new()),
+            Return::new(vec![table.into()]).into(),
+        ]);
+        fold_function_names(&mut body);
+        // `g` sits in a field of another name: it stays a local.
+        assert_eq!(body.0.len(), 2);
+        let Statement::Return(ret) = &body.0[1] else { panic!() };
+        let RValue::Table(table) = &ret.values[0] else { panic!() };
+        assert!(matches!(table.0[0].1, RValue::Closure(_)));
+        assert!(matches!(&table.0[1].1, RValue::Local(local) if *local == g));
+    }
+}

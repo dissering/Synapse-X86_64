@@ -38,6 +38,133 @@ fn template(id: usize, pc: usize, constants: &[Constant], index: usize) -> Resul
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{deserializer::function::Function, op_code::OpCode};
+
+    fn bc(op_code: OpCode, a: u8, b: u8, c: u8) -> Instruction {
+        Instruction::BC { op_code, a, b, c, aux: 0 }
+    }
+
+    fn ad(op_code: OpCode, a: u8, d: i16, aux: u32) -> Instruction {
+        Instruction::AD { op_code, a, d, aux }
+    }
+
+    fn chunk(instructions: Vec<Instruction>, constants: Vec<Constant>) -> Chunk<'static> {
+        Chunk { version: 9, main: 0, string_table: vec![], userdata_type_names: vec![],
+            functions: vec![Function { max_stack_size: 8, num_parameters: 0, num_upvalues: 0,
+                is_vararg: true, flags: 0, instructions, constants, functions: vec![], line_defined: 0,
+                function_name: 0, line_gap_log2: None, line_info_delta: None, abs_line_info_delta: None,
+                has_debug_info: false, debug_locals: vec![], debug_upvalue_name_indices: vec![], type_info: None }] }
+    }
+
+    fn check(instructions: Vec<Instruction>, constants: Vec<Constant>) -> Result<(), String> {
+        validate(&chunk(instructions, constants))
+    }
+
+    #[test]
+    fn refuses_debugger_break_and_short_concat_before_lifting() {
+        assert!(check(vec![bc(LOP_BREAK, 0, 0, 0)], vec![]).unwrap_err().contains("debugger BREAK"));
+        for (b, c) in [(1, 1), (2, 1)] {
+            assert!(check(vec![bc(LOP_CONCAT, 0, b, c)], vec![]).unwrap_err().contains("CONCAT register range"));
+        }
+        assert!(check(vec![bc(LOP_CONCAT, 0, 1, 2), bc(LOP_RETURN, 0, 2, 0)], vec![]).is_ok());
+    }
+
+    #[test]
+    fn refuses_nonliteral_constant_operands() {
+        assert!(check(vec![ad(LOP_LOADK, 0, 0, 0)], vec![Constant::Table(vec![])])
+            .unwrap_err().contains("literal constant"));
+        assert!(check(vec![bc(LOP_ADDK, 0, 1, 0)], vec![Constant::Import(0)])
+            .unwrap_err().contains("literal constant"));
+        assert!(check(vec![ad(LOP_LOADK, 0, 0, 0), bc(LOP_RETURN, 0, 2, 0)], vec![Constant::Number(1.0)]).is_ok());
+    }
+
+    #[test]
+    fn requires_one_matching_prep_per_generic_step() {
+        let nop = || bc(LOP_NOP, 0, 0, 0);
+        let ret = || bc(LOP_RETURN, 0, 1, 0);
+        assert!(check(vec![ad(LOP_FORGPREP, 0, 0, 0), ret()], vec![])
+            .unwrap_err().contains("FORGPREP/FORGLOOP pair"));
+        assert!(check(vec![ad(LOP_FORGPREP, 0, 0, 0), ad(LOP_FORGLOOP, 1, 1, 1), nop(), ret()], vec![])
+            .unwrap_err().contains("FORGPREP/FORGLOOP pair"));
+        assert!(check(vec![ad(LOP_FORGPREP, 0, 1, 0), ad(LOP_FORGPREP, 0, 0, 0),
+            ad(LOP_FORGLOOP, 0, 1, 1), nop(), ret()], vec![]).unwrap_err().contains("FORGPREP/FORGLOOP pair"));
+        assert!(check(vec![ad(LOP_FORGLOOP, 0, 1, 1), nop(), ret()], vec![])
+            .unwrap_err().contains("FORGLOOP without FORGPREP"));
+        assert!(check(vec![ad(LOP_FORGPREP, 0, 0, 0), ad(LOP_FORGLOOP, 0, 1, 1), nop(), ret()], vec![]).is_ok());
+        // Large loops use JUMP +1; JUMPX target; FORGPREP -2.
+        assert!(check(vec![ad(LOP_JUMP, 0, 1, 0), Instruction::E { op_code: LOP_JUMPX, e: 1 },
+            ad(LOP_FORGPREP, 0, -2, 0), ad(LOP_FORGLOOP, 0, 1, 1), nop(), ret()], vec![]).is_ok());
+    }
+
+    #[test]
+    fn refuses_open_results_without_a_same_block_producer() {
+        for instruction in [bc(LOP_RETURN, 0, 0, 0), bc(LOP_CALL, 0, 0, 1),
+            Instruction::BC { op_code: LOP_SETLIST, a: 0, b: 1, c: 0, aux: 1 }] {
+            assert!(check(vec![instruction, bc(LOP_NOP, 0, 0, 0)], vec![])
+                .unwrap_err().contains("open result list"));
+        }
+        assert!(check(vec![bc(LOP_GETVARARGS, 1, 0, 0), bc(LOP_CALL, 0, 0, 0), bc(LOP_RETURN, 0, 0, 0)], vec![]).is_ok());
+        assert!(check(vec![bc(LOP_GETVARARGS, 0, 0, 0), ad(LOP_JUMP, 0, 0, 0), bc(LOP_RETURN, 0, 0, 0)], vec![])
+            .unwrap_err().contains("open result list"));
+    }
+
+    #[test]
+    fn open_calls_cannot_cross_operations_without_a_tuple_order_proof() {
+        let check = |code, constants| {
+            let chunk = chunk(code, constants);
+            validate(&chunk).expect("structurally valid bytecode");
+            admit_open_call_order(&chunk)
+        };
+        let nop = || bc(LOP_NOP, 0, 0, 0);
+        let ret = || bc(LOP_RETURN, 0, 0, 0);
+        let import = || ad(LOP_GETIMPORT, 0, 0, 1 << 30);
+        let import_into = |register| ad(LOP_GETIMPORT, register, 0, 1 << 30);
+        for operation in [import(), bc(LOP_GETGLOBAL, 0, 0, 0),
+            bc(LOP_GETTABLE, 0, 0, 1), bc(LOP_MOVE, 0, 1, 0)] {
+            let aux = matches!(operation, Instruction::AD { op_code: LOP_GETIMPORT, .. }
+                | Instruction::BC { op_code: LOP_GETGLOBAL, .. });
+            let mut code = vec![bc(LOP_CALL, 2, 1, 0), operation];
+            if aux { code.push(nop()); }
+            code.extend([bc(LOP_CALL, 0, 0, 0), ret()]);
+            assert!(check(code, vec![Constant::String(0)]).unwrap_err()
+                .contains("cannot preserve open call results across an operation without a tuple-order proof"));
+        }
+        // Pure varargs do not run code before the intervening lookup.
+        assert!(check(vec![bc(LOP_GETVARARGS, 2, 0, 0), import(), nop(),
+            bc(LOP_CALL, 0, 0, 0), ret()], vec![Constant::String(0)]).is_ok());
+        // An adjacent native consumer retains every result, including zero or nil.
+        for consumer in [bc(LOP_CALL, 0, 0, 0), ret(),
+            Instruction::BC { op_code: LOP_SETLIST, a: 0, b: 1, c: 0, aux: 1 }] {
+            let aux = matches!(consumer, Instruction::BC { op_code: LOP_SETLIST, .. });
+            let returns = matches!(consumer, Instruction::BC { op_code: LOP_CALL, .. });
+            let mut code = vec![bc(LOP_CALL, 2, 1, 0), consumer];
+            if aux { code.push(nop()); }
+            code.push(if returns { ret() } else { bc(LOP_RETURN, 0, 1, 0) });
+            assert!(check(code, vec![]).is_ok());
+        }
+        assert!(check(vec![bc(LOP_CALL, 2, 1, 0), bc(LOP_CLOSEUPVALS, 0, 0, 0),
+            bc(LOP_FASTCALL, 0, 0, 0), bc(LOP_CALL, 0, 0, 0), ret()], vec![]).is_ok());
+        // `table.insert(t, f())`: the fallback loads only the consuming CALL's callee.
+        let fallback = |target| vec![bc(LOP_CALL, 2, 1, 0), bc(LOP_FASTCALL, 52, 0, 2), import_into(target), nop(),
+            bc(LOP_CALL, 0, 0, 0), ret()];
+        assert!(check(fallback(0), vec![Constant::String(0)]).is_ok());
+        assert!(check(fallback(1), vec![Constant::String(0)]).is_err());
+        // `pcall(g, f())` is the same through FASTPCALL, and `m.max(f())` of a
+        // `local m = math` loads the callee from the alias below the arguments.
+        assert!(check(vec![bc(LOP_CALL, 3, 1, 0), bc(LOP_FASTPCALL, 0, 0, 2), import(), nop(),
+            bc(LOP_CALL, 0, 0, 0), ret()], vec![Constant::String(0)]).is_ok());
+        let member = |target| vec![bc(LOP_CALL, 3, 1, 0), bc(LOP_FASTCALL, 18, 0, 2),
+            bc(LOP_GETTABLEKS, target, 0, 0), nop(), bc(LOP_CALL, 1, 0, 0), bc(LOP_RETURN, 1, 0, 0)];
+        assert!(check(member(1), vec![Constant::String(0)]).is_ok());
+        assert!(check(member(2), vec![Constant::String(0)]).is_err());
+        // NAMECALL performs its lookup after the spreading argument in source too.
+        assert!(check(vec![bc(LOP_CALL, 2, 1, 0), bc(LOP_NAMECALL, 0, 1, 0), nop(),
+            bc(LOP_CALL, 0, 0, 0), ret()], vec![Constant::String(0)]).is_ok());
+    }
+}
 
 pub(crate) fn validate(chunk: &Chunk) -> Result<(), String> {
     for (id, function) in chunk.functions.iter().enumerate() {
@@ -46,6 +173,7 @@ pub(crate) fn validate(chunk: &Chunk) -> Result<(), String> {
             return Err(format!("prototype {id}: empty instruction stream"));
         }
         let mut starts = vec![true; code.len()];
+        let (mut generic_loops, mut units) = (false, false);
         let mut pc = 0;
         while pc < code.len() {
             let op = match code[pc] {
@@ -53,6 +181,8 @@ pub(crate) fn validate(chunk: &Chunk) -> Result<(), String> {
                 | Instruction::AD { op_code, .. }
                 | Instruction::E { op_code, .. } => op_code,
             };
+            generic_loops |= matches!(op, LOP_FORGPREP | LOP_FORGPREP_INEXT | LOP_FORGPREP_NEXT | LOP_FORGLOOP);
+            units |= matches!(op, LOP_NEWCLOSURE | LOP_DUPCLOSURE | LOP_CAPTURE | LOP_NAMECALL | LOP_NAMECALLUDATA);
             if op.has_aux() {
                 let slot = starts
                     .get_mut(pc + 1)
@@ -301,8 +431,8 @@ pub(crate) fn validate(chunk: &Chunk) -> Result<(), String> {
         }
         // Use the same long-jump trampoline rule as lifting before it builds
         // the generic-for provenance map, which requires one prep per step.
-        let mut paired = vec![false; code.len()];
-        for pc in (0..code.len()).filter(|pc| starts[*pc]) {
+        let mut paired = vec![false; if generic_loops { code.len() } else { 0 }];
+        for pc in (0..paired.len()).filter(|pc| starts[*pc]) {
             if let Instruction::AD { op_code: LOP_FORGPREP | LOP_FORGPREP_INEXT | LOP_FORGPREP_NEXT, a, d, .. } = code[pc] {
                 let step = crate::lifter::loop_jump_target(code, pc, d);
                 match code.get(step) {
@@ -312,7 +442,7 @@ pub(crate) fn validate(chunk: &Chunk) -> Result<(), String> {
                 }
             }
         }
-        for pc in (0..code.len()).filter(|pc| starts[*pc]) {
+        for pc in (0..paired.len()).filter(|pc| starts[*pc]) {
             if matches!(code[pc], Instruction::AD { op_code: LOP_FORGLOOP, .. }) && !paired[pc] {
                 return Err(format!("prototype {id}, pc {pc}: FORGLOOP without FORGPREP"));
             }
@@ -350,8 +480,8 @@ pub(crate) fn validate(chunk: &Chunk) -> Result<(), String> {
         }
         // The lifter reads a closure with its CAPTURE list, and NAMECALL with the
         // CALL that uses it, as single units. Compilers always emit them intact.
-        let mut captured = vec![false; code.len()];
-        for pc in (0..code.len()).filter(|pc| starts[*pc]) {
+        let mut captured = vec![false; if units { code.len() } else { 0 }];
+        for pc in (0..captured.len()).filter(|pc| starts[*pc]) {
             let error = |what: &str| format!("prototype {id}, pc {pc}: invalid {what}");
             match code[pc] {
                 Instruction::AD {
@@ -412,18 +542,20 @@ pub(crate) fn validate(chunk: &Chunk) -> Result<(), String> {
     Ok(())
 }
 
-/// The open-argument CALL of a `FASTCALL` at `pc` whose fallback only loads
-/// that CALL's callee: GETIMPORT, MOVE or GETUPVAL (an alias), or GETGLOBAL
-/// then GETTABLEKS past 1023 constants. C is the offset to that CALL.
+/// The open-argument CALL of a `FASTCALL` or `FASTPCALL` at `pc` whose
+/// fallback only loads that CALL's callee: GETIMPORT, MOVE or GETUPVAL (an
+/// alias), GETTABLEKS of a library alias (`local m = math`), or GETGLOBAL then
+/// GETTABLEKS past 1023 constants. C is the offset to that CALL.
 fn fastcall_fallback_consumer(code: &[Instruction], pc: usize) -> Option<usize> {
-    let Instruction::BC { op_code: LOP_FASTCALL, c, .. } = code[pc] else { return None };
+    let Instruction::BC { op_code: LOP_FASTCALL | LOP_FASTPCALL, c, .. } = code[pc] else { return None };
     let consumer = pc + 1 + usize::from(c);
     let Some(&Instruction::BC { op_code: LOP_CALL, a: callee, b: 0, .. }) = code.get(consumer) else { return None };
     let mut at = pc + 1;
     while at < consumer {
         let loads_callee = match code[at] {
             Instruction::AD { op_code: LOP_GETIMPORT, a, .. } | Instruction::BC { op_code: LOP_GETGLOBAL | LOP_MOVE | LOP_GETUPVAL, a, .. } => a == callee,
-            Instruction::BC { op_code: LOP_GETTABLEKS, a, b, .. } => a == callee && b == callee,
+            // The table is an alias below the arguments or the callee's own register.
+            Instruction::BC { op_code: LOP_GETTABLEKS, a, b, .. } => a == callee && b <= callee,
             _ => false,
         };
         if !loads_callee { return None; }

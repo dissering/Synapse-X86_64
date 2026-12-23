@@ -13,13 +13,17 @@ use ast::{
 use cfg::block::{BlockEdge, BranchType};
 use cfg::function::Function;
 use itertools::Itertools;
+#[cfg(test)]
+use petgraph::algo::dominators::simple_fast;
 use petgraph::{
-    algo::dominators::simple_fast,
     stable_graph::{EdgeIndex, NodeIndex},
     visit::{EdgeRef, NodeIndexable},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{cell::OnceCell, fmt};
+
+mod chain;
+mod growth;
 
 /// A proof obligation whose failure makes it unsafe to try a weaker
 /// source-shaping matcher on the same CFG.
@@ -128,7 +132,7 @@ struct Liveness {
     sources: Vec<(u32, u32)>,
     destinations: Vec<(u32, u32)>,
     /// Per local, the ascending slots it is live into and out of.
-    rows: Vec<OnceCell<(Box<[u32]>, Box<[u32]>)>>,
+    rows: cfg::live_blocks::Rows,
     scratch: std::cell::RefCell<LivenessScratch>,
 }
 
@@ -154,8 +158,7 @@ impl Liveness {
         let (Some(&slot), Some(&id)) = (self.slot.get(&node), self.ids.get(&local.stable_id())) else {
             return false;
         };
-        let (live_in, live_out) = self.rows[id as usize].get_or_init(|| self.walk(id));
-        if out { live_out } else { live_in }.binary_search(&(slot as u32)).is_ok()
+        self.rows.contains(id, slot as u32, out, || self.walk(id))
     }
 
     fn live_in(&self, node: NodeIndex, local: &RcLocal) -> bool {
@@ -169,7 +172,7 @@ impl Liveness {
 
     /// The blocks `local` is live into and out of: back from its reads to its
     /// writes, not across an edge assigning it.
-    fn walk(&self, local: u32) -> (Box<[u32]>, Box<[u32]>) {
+    fn walk(&self, local: u32) -> (cfg::live_blocks::Blocks, cfg::live_blocks::Blocks) {
         let mut scratch = self.scratch.borrow_mut();
         let LivenessScratch { defined, assigned, entered, exited, work } = &mut *scratch;
         let mark = local + 1;
@@ -179,11 +182,11 @@ impl Liveness {
         for edge in local_facts(&self.destinations, local) {
             assigned[edge] = mark;
         }
-        let (mut live_in, mut live_out) = (Vec::new(), Vec::new());
+        let (mut live_in, mut live_out) = (cfg::live_blocks::Blocks::default(), cfg::live_blocks::Blocks::default());
         let mut exit = |slot: usize, work: &mut Vec<usize>| {
             if exited[slot] != mark {
                 exited[slot] = mark;
-                live_out.push(slot as u32);
+                live_out.insert(slot as u32);
                 if defined[slot] != mark {
                     work.push(slot);
                 }
@@ -198,21 +201,53 @@ impl Liveness {
                 continue;
             }
             entered[slot] = mark;
-            live_in.push(slot as u32);
+            live_in.insert(slot as u32);
             for &(source, edge) in &self.incoming[slot] {
                 if assigned[edge] != mark {
                     exit(source, work);
                 }
             }
         }
-        live_in.sort_unstable();
-        live_out.sort_unstable();
-        (live_in.into(), live_out.into())
+        (live_in, live_out)
+    }
+}
+
+/// A set of blocks.
+#[derive(Default)]
+struct NodeSet {
+    present: Vec<bool>,
+    nodes: Vec<NodeIndex>,
+}
+
+impl NodeSet {
+    fn insert(&mut self, node: NodeIndex) -> bool {
+        if node.index() >= self.present.len() {
+            self.present.resize(node.index() + 1, false);
+        }
+        let absent = !std::mem::replace(&mut self.present[node.index()], true);
+        if absent {
+            self.nodes.push(node);
+        }
+        absent
+    }
+
+    fn contains(&self, node: &NodeIndex) -> bool {
+        self.present.get(node.index()).is_some_and(|&present| present)
+    }
+}
+
+impl FromIterator<NodeIndex> for NodeSet {
+    fn from_iter<T: IntoIterator<Item = NodeIndex>>(nodes: T) -> Self {
+        let mut set = Self::default();
+        for node in nodes {
+            set.insert(node);
+        }
+        set
     }
 }
 
 struct Analysis {
-    reachable: FxHashSet<NodeIndex>,
+    reachable: NodeSet,
     nodes: Vec<NodeIndex>,
     post_dominators: PostDominators,
     // Whole-CFG fixed point is needed only for differing loop-export maps.
@@ -225,6 +260,19 @@ struct Analysis {
     // Built only if exhaustion-path proof asks about a copied nil value.
     nil_definitions: OnceCell<FxHashMap<RcLocal, Option<NodeIndex>>>,
     proof_census: OnceCell<ProofCensus>,
+    loop_census: OnceCell<ProofCensus>,
+    /// Where closures capturing each local are made, inside structured
+    /// statements and other closures too.
+    captured_by: OnceCell<FxHashMap<RcLocal, Vec<ProofSite>>>,
+    /// What the closures made in each block capture, their bodies' captures
+    /// included, as first asked ([`Self::block_captures`]). Loop proofs ask
+    /// again on every speculative traversal.
+    block_captures: std::cell::RefCell<FxHashMap<NodeIndex, std::rc::Rc<FxHashSet<RcLocal>>>>,
+    /// [`collect_statement_ref_captures_with_seen`] of each [`settled`]
+    /// statement that creates closures, by block and index: every loop
+    /// preparation asks for those before it, and the closures of a large
+    /// function are large.
+    statement_ref_captures: std::cell::RefCell<FxHashMap<(NodeIndex, usize), std::rc::Rc<FxHashSet<RcLocal>>>>,
     dominators: DominanceIndex,
 }
 
@@ -250,6 +298,8 @@ impl ProofSite {
 /// function worker, so their capture answers are deliberately never cached.
 #[derive(Default)]
 struct ProofCensus {
+    /// The locals recorded; `None` for all.
+    tracked: Option<FxHashSet<u64>>,
     reads: FxHashMap<u64, Vec<NodeIndex>>,
     writes: FxHashMap<u64, Vec<NodeIndex>>,
     captures: FxHashMap<u64, Vec<NodeIndex>>,
@@ -259,7 +309,8 @@ struct ProofCensus {
 }
 
 impl ProofCensus {
-    fn record_node(index: &mut FxHashMap<u64, Vec<NodeIndex>>, local: u64, node: NodeIndex) {
+    fn record_node(tracked: &Option<FxHashSet<u64>>, index: &mut FxHashMap<u64, Vec<NodeIndex>>, local: u64, node: NodeIndex) {
+        if tracked.as_ref().is_some_and(|tracked| !tracked.contains(&local)) { return; }
         let nodes = index.entry(local).or_default();
         // Analysis visits nodes in index order; repeated reads within a block
         // need only one node for these boolean membership queries.
@@ -277,43 +328,46 @@ impl ProofCensus {
                 ast::Upvalue::Copy(local) => (local, false),
                 ast::Upvalue::Ref(local) => (local, true),
             };
-            Self::record_node(&mut self.captures, local.stable_id(), site.node());
+            Self::record_node(&self.tracked, &mut self.captures, local.stable_id(), site.node());
             if by_ref {
-                Self::record_node(&mut self.ref_captures, local.stable_id(), site.node());
+                Self::record_node(&self.tracked, &mut self.ref_captures, local.stable_id(), site.node());
             }
         }
     }
 
-    fn new(function: &Function, nodes: &[NodeIndex]) -> Self {
-        let mut census = Self::default();
+    fn new(function: &Function, nodes: &[NodeIndex], tracked: Option<FxHashSet<u64>>) -> Self {
+        let mut census = Self { tracked, ..Default::default() };
         for &node in nodes {
             if let Some(block) = function.block(node) {
                 for (index, statement) in block.iter().enumerate() {
                     let site = ProofSite::Statement(node, index);
                     statement.visit_local_reads(&mut |local| {
-                        Self::record_node(&mut census.reads, local.stable_id(), node);
+                        Self::record_node(&census.tracked, &mut census.reads, local.stable_id(), node);
                         true
                     });
-                    for local in statement.values_written() {
-                        Self::record_node(&mut census.writes, local.stable_id(), node);
-                    }
+                    statement.visit_local_writes(&mut |local| {
+                        Self::record_node(&census.tracked, &mut census.writes, local.stable_id(), node);
+                        true
+                    });
                     let mut dynamic = matches!(statement, Statement::If(_) | Statement::While(_)
                         | Statement::Repeat(_) | Statement::NumericFor(_) | Statement::GenericFor(_));
-                    statement.traverse_rvalues_ref(&mut |value| {
-                        if let RValue::Closure(closure) = value {
-                            census.record_closure(site, closure);
-                            dynamic = true;
-                        }
-                    });
+                    if function.may_hold_closures {
+                        statement.traverse_rvalues_ref(&mut |value| {
+                            if let RValue::Closure(closure) = value {
+                                census.record_closure(site, closure);
+                                dynamic = true;
+                            }
+                        });
+                    }
                     if dynamic { census.record_dynamic(site); }
                 }
             }
             for edge in function.edges(node) {
                 for (index, (destination, value)) in edge.weight().arguments.iter().enumerate() {
                     let site = ProofSite::Edge(node, edge.id(), index);
-                    Self::record_node(&mut census.writes, destination.stable_id(), node);
+                    Self::record_node(&census.tracked, &mut census.writes, destination.stable_id(), node);
                     value.visit_local_reads(&mut |local| {
-                        Self::record_node(&mut census.reads, local.stable_id(), node);
+                        Self::record_node(&census.tracked, &mut census.reads, local.stable_id(), node);
                         true
                     });
                     let mut dynamic = false;
@@ -357,132 +411,511 @@ impl ProofCensus {
     }
 }
 
+#[cfg(test)]
+mod proof_census_regressions {
+    use super::*;
+
+    fn closure(local: &RcLocal, by_ref: bool) -> ast::Closure {
+        ast::Closure {
+            node_origin: Default::default(), function: Default::default(),
+            upvalues: vec![if by_ref { ast::Upvalue::Ref(local.clone()) } else { ast::Upvalue::Copy(local.clone()) }],
+        }
+    }
+
+    #[test]
+    fn no_capture_fast_path_matches_original_reverse_scan() {
+        let mut function = Function::new(0);
+        let nodes: Vec<_> = (0..128).map(|_| function.new_block()).collect();
+        function.set_entry(nodes[0]);
+        for pair in nodes.windows(2) {
+            function.set_edges(pair[0], vec![(pair[1], BlockEdge::default())]);
+        }
+        let analysis = Analysis::new(&function).unwrap();
+        for &init in &nodes {
+            assert_eq!(analysis.ref_captured_locals_before_init(&function, init),
+                analysis.ref_captured_locals_before_init_reference(&function, init));
+        }
+        assert!(analysis.proof_census(&function).dynamic_captures.is_empty());
+    }
+
+    #[test]
+    fn descendant_and_embedded_body_publication_cannot_stale_capture_candidates() {
+        for embedded in [false, true] {
+            let mut function = Function::new(0);
+            let entry = function.new_block();
+            let init = function.new_block();
+            function.set_entry(entry);
+            function.set_edges(entry, vec![(init, BlockEdge::default())]);
+            let (copy, hidden) = (RcLocal::default(), RcLocal::default());
+            let child = closure(&copy, false);
+            let branch = If::new(Literal::Boolean(true).into(), Block::default(), Block::default());
+            if embedded {
+                function.block_mut(entry).unwrap().push(branch.clone().into());
+            } else {
+                function.block_mut(entry).unwrap().push(
+                    Assign::new(vec![RcLocal::default().into()], vec![child.clone().into()]).into());
+            }
+            let analysis = Analysis::new(&function).unwrap();
+            assert!(analysis.ref_captured_locals_before_init(&function, init).is_empty());
+            // Build and reuse the index before publication. Even an empty child
+            // or structured block remains a dynamic candidate, never a cached
+            // negative answer about its future nested reference captures.
+            let initial = analysis.proof_nodes(&function, [hidden.stable_id()], PROOF_REF_CAPTURE);
+            assert!(initial.contains(&entry));
+            let published: Statement = Assign::new(vec![RcLocal::default().into()], vec![closure(&hidden, true).into()]).into();
+            if embedded {
+                branch.then_block.lock().push(published);
+            } else {
+                child.function.lock().body.push(published);
+            }
+            let captured = analysis.ref_captured_locals_before_init(&function, init);
+            assert_eq!(captured, [hidden.clone()].into_iter().collect());
+            assert!(analysis.proof_nodes(&function, [hidden.stable_id()], PROOF_REF_CAPTURE).contains(&entry));
+        }
+    }
+
+    #[test]
+    fn pre_init_prefix_edges_and_capture_kind_match_original_reverse_query() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        let init = function.new_block();
+        let unrelated = function.new_block();
+        function.set_entry(entry);
+        let locals: Vec<_> = (0..6).map(|_| RcLocal::default()).collect();
+        let assign_capture = |local: &RcLocal, by_ref| -> Statement {
+            Assign::new(vec![RcLocal::default().into()], vec![closure(local, by_ref).into()]).into()
+        };
+        function.block_mut(entry).unwrap().push(assign_capture(&locals[0], false));
+        function.block_mut(init).unwrap().push(assign_capture(&locals[1], true));
+        let mut marker = ast::GenericForInit::new(RcLocal::default(), RcLocal::default(), RcLocal::default());
+        marker.0.right = vec![ast::Global::from("items").into()];
+        function.block_mut(init).unwrap().push(marker.into());
+        function.block_mut(init).unwrap().push(assign_capture(&locals[2], true));
+        function.set_edges(entry, vec![
+            (init, BlockEdge { arguments: vec![(RcLocal::default(), closure(&locals[3], true).into())], ..Default::default() }),
+            (unrelated, BlockEdge { arguments: vec![(RcLocal::default(), closure(&locals[4], true).into())], ..Default::default() }),
+        ]);
+        function.block_mut(unrelated).unwrap().push(assign_capture(&locals[5], true));
+        let analysis = Analysis::new(&function).unwrap();
+        assert_eq!(analysis.ref_captured_locals_before_init(&function, init),
+            [locals[1].clone(), locals[3].clone()].into_iter().collect());
+        assert!(analysis.proof_nodes(&function, [locals[0].stable_id()], PROOF_CAPTURE).contains(&entry));
+    }
+
+    #[test]
+    fn loop_continuation_skips_enclosing_dominating_header() {
+        let mut function = Function::new(0);
+        let outer = function.new_block();
+        let inner = function.new_block();
+        let body = function.new_block();
+        let after = function.new_block();
+        let after_ret = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(outer);
+        function.set_edges(outer, vec![
+            (inner, BlockEdge { branch_type: BranchType::Then, ..Default::default() }),
+            (exit, BlockEdge { branch_type: BranchType::Else, ..Default::default() }),
+        ]);
+        function.set_edges(inner, vec![
+            (body, BlockEdge { branch_type: BranchType::Then, ..Default::default() }),
+            (after, BlockEdge { branch_type: BranchType::Else, ..Default::default() }),
+        ]);
+        function.set_edges(body, vec![
+            (inner, BlockEdge { branch_type: BranchType::Then, ..Default::default() }),
+            (outer, BlockEdge { branch_type: BranchType::Else, ..Default::default() }),
+        ]);
+        function.set_edges(after, vec![
+            (outer, BlockEdge { branch_type: BranchType::Then, ..Default::default() }),
+            (after_ret, BlockEdge { branch_type: BranchType::Else, ..Default::default() }),
+        ]);
+        let dom = DominanceIndex::new(&function, outer);
+        let analysis = Analysis::new(&function).unwrap();
+        assert_eq!(
+            loop_continuation(&function, inner, &[after, outer], after, &dom, &analysis.post_dominators, false),
+            Some(after)
+        );
+    }
+
+    #[test]
+    fn shared_tail_join_rejects_join_whose_continuation_rehits_bypass_arm() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        let left = function.new_block();
+        let bypass = function.new_block();
+        let cand = function.new_block();
+        let shared_post = function.new_block();
+        let ret = function.new_block();
+        function.set_entry(entry);
+        for &b in &[left, bypass, cand, shared_post] {
+            let call = ast::Call::new(ast::Global::from("side_effect").into(), Vec::new().into());
+            function.block_mut(b).unwrap().push(call.clone().into());
+            function.block_mut(b).unwrap().push(call.into());
+        }
+        function.block_mut(ret).unwrap().push(ast::Return::default().into());
+        function.set_edges(entry, vec![
+            (left, BlockEdge { branch_type: BranchType::Then, ..Default::default() }),
+            (bypass, BlockEdge { branch_type: BranchType::Else, ..Default::default() }),
+        ]);
+        function.set_edges(left, vec![
+            (cand, BlockEdge { branch_type: BranchType::Then, ..Default::default() }),
+            (ret, BlockEdge { branch_type: BranchType::Else, ..Default::default() }),
+        ]);
+        function.set_edges(bypass, vec![
+            (cand, BlockEdge { branch_type: BranchType::Then, ..Default::default() }),
+            (shared_post, BlockEdge { branch_type: BranchType::Else, ..Default::default() }),
+        ]);
+        function.set_edges(cand, vec![(shared_post, BlockEdge::default())]);
+        function.set_edges(shared_post, vec![(ret, BlockEdge::default())]);
+        let analysis = Analysis::new(&function).unwrap();
+        let protected = FxHashSet::default();
+        let builder = Builder::new(&function, &analysis, &protected);
+        assert_ne!(builder.shared_tail_join(left, bypass, None, None), Some(cand));
+    }
+}
 
 /// Dominance is an ancestor query in the immediate-dominator tree. Walking
 /// the parents for every CFG edge is quadratic even on an acyclic chain.
 /// Half-open DFS intervals answer the same query in constant time. Missing
 /// nodes (unreachable nodes and holes in StableDiGraph) never dominate a node.
 struct DominanceIndex {
-    intervals: Vec<Option<(usize, usize)>>,
+    /// Empty for a missing node.
+    intervals: Vec<std::ops::Range<u32>>,
 }
 
 impl DominanceIndex {
     fn new(function: &Function, entry: NodeIndex) -> Self {
         let tree = cfg::dominators::Dominators::new(function.graph(), entry);
-        let mut children = vec![Vec::new(); function.graph().node_bound()];
+        let bound = function.graph().node_bound();
+        // Each node's first child, and the next child of its parent.
+        let mut children = vec![(None::<NodeIndex>, None::<NodeIndex>); bound];
         for node in function.graph().node_indices() {
             if let Some(parent) = tree.immediate_dominator(node) {
-                children[parent.index()].push(node);
+                children[node.index()].1 = children[parent.index()].0.replace(node);
             }
         }
-        let mut intervals: Vec<Option<(usize, usize)>> = vec![None; children.len()];
+        let mut intervals = vec![0..0; bound];
         let mut stack = vec![(entry, false)];
         let mut clock = 0;
         while let Some((node, exiting)) = stack.pop() {
             if exiting {
-                intervals[node.index()].as_mut().unwrap().1 = clock;
+                intervals[node.index()].end = clock;
             } else {
-                intervals[node.index()] = Some((clock, 0));
+                intervals[node.index()].start = clock;
                 clock += 1;
                 stack.push((node, true));
-                stack.extend(children[node.index()].iter().map(|&child| (child, false)));
+                let mut child = children[node.index()].0;
+                while let Some(node) = child {
+                    stack.push((node, false));
+                    child = children[node.index()].1;
+                }
             }
         }
         Self { intervals }
     }
 
     fn dominates(&self, ancestor: NodeIndex, node: NodeIndex) -> bool {
-        match (
-            self.intervals.get(ancestor.index()).copied().flatten(),
-            self.intervals.get(node.index()).copied().flatten(),
-        ) {
-            (Some((start, end)), Some((point, _))) => start <= point && point < end,
-            _ => false,
-        }
+        self.intervals.get(ancestor.index()).zip(self.intervals.get(node.index()))
+            .is_some_and(|(ancestor, node)| !node.is_empty() && ancestor.contains(&node.start))
     }
 }
 
+#[cfg(test)]
+mod dominance_regressions {
+    use super::*;
+
+    #[test]
+    fn intervals_match_parent_walk_with_cycles_unreachable_nodes_and_holes() {
+        for seed in 0..96usize {
+            let mut function = Function::new(0);
+            let nodes: Vec<_> = (0..18).map(|_| function.new_block()).collect();
+            function.set_entry(nodes[0]);
+            function.remove_block(nodes[7]);
+            let mut random = seed + 1;
+            for &source in &nodes[..15] {
+                if source == nodes[7] { continue; }
+                for _ in 0..3 {
+                    random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let target = nodes[random % 15];
+                    if target != nodes[7] {
+                        function.graph_mut().add_edge(source, target, BlockEdge::default());
+                    }
+                }
+            }
+            let reference = simple_fast(function.graph(), nodes[0]);
+            let index = DominanceIndex::new(&function, nodes[0]);
+            for &ancestor in &nodes {
+                for &node in &nodes {
+                    let expected = reference.dominators(node)
+                        .is_some_and(|mut parents| parents.any(|parent| parent == ancestor));
+                    assert_eq!(index.dominates(ancestor, node), expected,
+                        "seed={seed}, ancestor={ancestor:?}, node={node:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn liveness_and_nil_index_match_reference_with_cycles_and_parallel_transfers() {
+        for seed in 1..=192u64 {
+            let mut state = seed;
+            let mut random = |limit: usize| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((state >> 32) as usize) % limit
+            };
+            let mut function = Function::new(0);
+            let nodes: Vec<_> = (0..9).map(|_| function.new_block()).collect();
+            function.set_entry(nodes[0]);
+            let locals: Vec<_> = (0..6).map(|_| RcLocal::default()).collect();
+            for &node in &nodes {
+                for _ in 0..random(6) {
+                    let destination = locals[random(locals.len())].clone();
+                    let value: RValue = if random(2) == 0 {
+                        Literal::Nil.into()
+                    } else {
+                        locals[random(locals.len())].clone().into()
+                    };
+                    function.block_mut(node).unwrap().push(
+                        Assign::new(vec![destination.into()], vec![value]).into());
+                }
+                for _ in 0..random(4) {
+                    let target = nodes[random(nodes.len())];
+                    let mut edge = BlockEdge::default();
+                    if random(2) == 0 {
+                        let a = locals[random(locals.len())].clone();
+                        let b = locals[random(locals.len())].clone();
+                        edge.arguments = vec![(a.clone(), b.clone().into()), (b, a.into())];
+                    }
+                    function.graph_mut().add_edge(node, target, edge);
+                }
+            }
+            let reachable = nodes.iter().copied().collect();
+            let liveness = Analysis::compute_liveness(&function, &nodes, &reachable);
+            let (live_in, live_out) = Analysis::liveness_reference(&function, &nodes, &reachable);
+            for &node in &nodes {
+                for local in &locals {
+                    assert_eq!(liveness.live_in(node, local), live_in[&node].contains(local), "seed={seed}");
+                    assert_eq!(liveness.live_out(node, local), live_out[&node].contains(local), "seed={seed}");
+                }
+            }
+            let index = Analysis::nil_definition_index(&function, &nodes);
+            for local in &locals {
+                for &init in &nodes {
+                    let mut saw_nil = false;
+                    let mut invalid = false;
+                    for &node in &nodes {
+                        for statement in function.block(node).unwrap().iter() {
+                            if statement.any_local_write(&mut |written| written == local) {
+                                if node == init && Builder::is_nil_assignment(statement, local) {
+                                    saw_nil = true;
+                                } else {
+                                    invalid = true;
+                                }
+                            }
+                        }
+                        invalid |= function.edges(node).any(|edge| edge.weight().arguments.iter()
+                            .any(|(destination, _)| destination == local));
+                    }
+                    assert_eq!(index.get(local) == Some(&Some(init)), saw_nil && !invalid,
+                        "nil seed={seed}, init={init:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deep_chain_has_one_interval_per_node_and_iterative_construction() {
+        let mut function = Function::new(0);
+        let nodes: Vec<_> = (0..20_000).map(|_| function.new_block()).collect();
+        function.set_entry(nodes[0]);
+        for pair in nodes.windows(2) {
+            function.graph_mut().add_edge(pair[0], pair[1], BlockEdge::default());
+        }
+        let index = DominanceIndex::new(&function, nodes[0]);
+        assert_eq!(index.intervals.len(), nodes.len());
+        for pair in nodes.windows(2) {
+            assert!(index.dominates(pair[0], pair[1]));
+            assert!(!index.dominates(pair[1], pair[0]));
+        }
+    }
+}
 
 /// Immediate post-dominators of nodes whose paths cannot enter a closed,
 /// non-terminating component. A virtual exit joins the real terminal blocks.
 /// This preserves the previous fail-closed semantics without V squared sets.
-struct PostDominators {
-    parent: FxHashMap<NodeIndex, Option<NodeIndex>>,
-    depth: FxHashMap<NodeIndex, usize>,
+struct PostDominators(Vec<PostDominator>);
+
+/// A node's immediate post-dominator (a node index; the one past the last is
+/// the virtual exit) and its depth in the tree, 0 for a node outside it.
+#[derive(Clone, Copy, Default)]
+struct PostDominator {
+    parent: u32,
+    depth: u32,
 }
 
 impl PostDominators {
-    fn new(function: &Function, nodes: &[NodeIndex], reachable: &FxHashSet<NodeIndex>) -> Self {
-        let terminals = nodes.iter().copied().filter(|node|
-            !function.successor_blocks(*node).any(|next| reachable.contains(&next))).collect_vec();
-        let mut reaches_exit = FxHashSet::default();
-        let mut work = terminals.clone();
+    fn new(function: &Function, nodes: &[NodeIndex], reachable: &NodeSet) -> Self {
+        let predecessors = |node| function.predecessor_blocks(node).filter(|prev| reachable.contains(prev));
+        let is_terminal = |node| function.successor_blocks(node).next().is_none();
+        let exit = function.graph().node_bound();
+        let mut reaches_exit = vec![false; exit];
+        let mut work = nodes.iter().copied().filter(|&node| is_terminal(node)).collect_vec();
         while let Some(node) = work.pop() {
-            if reaches_exit.insert(node) {
-                work.extend(function.predecessor_blocks(node).filter(|prev| reachable.contains(prev)));
+            if !std::mem::replace(&mut reaches_exit[node.index()], true) {
+                work.extend(predecessors(node));
             }
         }
-        // The old dataflow solution propagates an empty set through any edge
-        // to a node that cannot reach an exit. Do that once before computing
-        // the tree, rather than silently ignoring divergent successor paths.
-        let mut divergent = FxHashSet::default();
-        work.extend(nodes.iter().copied().filter(|node| !reaches_exit.contains(node)));
+        // A path that may enter a component never reaching the exit has no
+        // post-dominator here; nor has any path into it.
+        work.extend(nodes.iter().copied().filter(|node| !reaches_exit[node.index()]));
+        let mut divergent = vec![false; exit];
         while let Some(node) = work.pop() {
-            if divergent.insert(node) {
-                work.extend(function.predecessor_blocks(node).filter(|prev| reachable.contains(prev)));
+            if !std::mem::replace(&mut divergent[node.index()], true) {
+                work.extend(predecessors(node));
             }
         }
-        // Immediate dominators are unique, so a dense graph with a virtual
-        // exit (`None`) yields exactly the tree of the former hashed graph.
-        let mut reverse = petgraph::Graph::<Option<NodeIndex>, ()>::new();
-        let mut index = FxHashMap::<Option<NodeIndex>, petgraph::graph::NodeIndex>::default();
-        let mut vertex = |graph: &mut petgraph::Graph<Option<NodeIndex>, ()>, node: Option<NodeIndex>| {
-            *index.entry(node).or_insert_with(|| graph.add_node(node))
-        };
-        let exit = vertex(&mut reverse, None);
-        for &node in nodes.iter().filter(|node| !divergent.contains(node)) {
-            let target = vertex(&mut reverse, Some(node));
-            for next in function.successor_blocks(node).filter(|next| reachable.contains(next)) {
-                let source = vertex(&mut reverse, Some(next));
-                reverse.add_edge(source, target, ());
+
+        // Cooper, Harvey and Kennedy over the reversed graph, whose root is
+        // the virtual exit.
+        const NONE: u32 = u32::MAX;
+        let mut post = vec![NONE; exit + 1];
+        let mut order = Vec::with_capacity(nodes.len());
+        let mut stack = Vec::new();
+        for &root in nodes.iter().filter(|&&node| !divergent[node.index()] && is_terminal(node)) {
+            post[root.index()] = 0;
+            stack.push((root, function.predecessor_blocks(root).detach()));
+            while let Some((node, walker)) = stack.last_mut() {
+                match walker.next_node(function.graph()) {
+                    Some(next) => {
+                        if post[next.index()] == NONE && reachable.contains(&next) && !divergent[next.index()] {
+                            post[next.index()] = 0;
+                            stack.push((next, function.predecessor_blocks(next).detach()));
+                        }
+                    }
+                    None => {
+                        post[node.index()] = order.len() as u32;
+                        order.push(*node);
+                        stack.pop();
+                    }
+                }
             }
         }
-        for node in terminals {
-            let target = vertex(&mut reverse, Some(node));
-            reverse.add_edge(exit, target, ());
-        }
-        let tree = simple_fast(&reverse, exit);
-        let mut parent = FxHashMap::default();
-        let mut children = FxHashMap::<Option<NodeIndex>, Vec<NodeIndex>>::default();
-        for &node in nodes {
-            if let Some(above) = index.get(&Some(node)).and_then(|&vertex| tree.immediate_dominator(vertex)) {
-                let above = reverse[above];
-                parent.insert(node, above);
-                children.entry(above).or_default().push(node);
+        post[exit] = order.len() as u32;
+        let mut tree = vec![PostDominator { parent: NONE, depth: 0 }; exit + 1];
+        tree[exit].parent = exit as u32;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for node in order.iter().rev() {
+                let mut parent = if is_terminal(*node) { exit as u32 } else { NONE };
+                for next in function.successor_blocks(*node) {
+                    let mut next = next.index() as u32;
+                    if tree[next as usize].parent == NONE { continue; }
+                    if parent != NONE {
+                        while next != parent {
+                            while post[next as usize] < post[parent as usize] { next = tree[next as usize].parent; }
+                            while post[parent as usize] < post[next as usize] { parent = tree[parent as usize].parent; }
+                        }
+                    }
+                    parent = next;
+                }
+                if tree[node.index()].parent != parent {
+                    tree[node.index()].parent = parent;
+                    changed = true;
+                }
             }
         }
-        let mut depth = FxHashMap::default();
-        let mut stack = vec![(None, 0)];
-        while let Some((node, level)) = stack.pop() {
-            if let Some(node) = node { depth.insert(node, level); }
-            if let Some(below) = children.get(&node) {
-                stack.extend(below.iter().map(|&child| (Some(child), level + 1)));
-            }
+        for node in order.iter().rev() {
+            tree[node.index()].depth = tree[tree[node.index()].parent as usize].depth + 1;
         }
-        Self { parent, depth }
+        tree.pop();
+        Self(tree)
     }
 
     fn common(&self, mut a: NodeIndex, mut b: NodeIndex) -> Option<NodeIndex> {
-        let mut da = *self.depth.get(&a)?;
-        let mut db = *self.depth.get(&b)?;
+        let depth = |node: NodeIndex| self.0.get(node.index()).map(|node| node.depth).filter(|&depth| depth != 0);
+        let mut da = depth(a)?;
+        let mut db = depth(b)?;
+        let parent = |node: NodeIndex| Some(self.0[node.index()].parent as usize).filter(|&node| node < self.0.len()).map(NodeIndex::new);
         while a != b {
-            if da >= db { a = self.parent[&a]?; da -= 1; }
-            else { b = self.parent[&b]?; db -= 1; }
+            if da >= db { a = parent(a)?; da -= 1; }
+            else { b = parent(b)?; db -= 1; }
         }
         Some(a)
     }
 }
 
+#[cfg(test)]
+mod postdom_regressions {
+    use super::*;
+
+    // Deliberately retain the former set-based definition as a small-graph
+    // oracle, independent of the new reversed-graph tree implementation.
+    fn reference(function: &Function, nodes: &[NodeIndex]) -> FxHashMap<NodeIndex, FxHashSet<NodeIndex>> {
+        let universe: FxHashSet<_> = nodes.iter().copied().collect();
+        let mut reaches = FxHashSet::default();
+        let mut work: Vec<_> = nodes.iter().copied().filter(|&node| function.successor_blocks(node).next().is_none()).collect();
+        while let Some(node) = work.pop() {
+            if reaches.insert(node) { work.extend(function.predecessor_blocks(node)); }
+        }
+        let mut sets: FxHashMap<_, _> = nodes.iter().map(|&node|
+            (node, if reaches.contains(&node) { universe.clone() } else { FxHashSet::default() })).collect();
+        loop {
+            let mut changed = false;
+            for &node in nodes {
+                let next: Vec<_> = function.successor_blocks(node).collect();
+                let mut result = if next.is_empty() { [node].into_iter().collect() }
+                    else if next.iter().any(|n| sets[n].is_empty()) { FxHashSet::default() }
+                    else {
+                        let mut result = sets[&next[0]].clone();
+                        for other in next.iter().skip(1) { result.retain(|n| sets[other].contains(n)); }
+                        result.insert(node); result
+                    };
+                if !reaches.contains(&node) { result.clear(); }
+                if result != sets[&node] { sets.insert(node, result); changed = true; }
+            }
+            if !changed { return sets; }
+        }
+    }
+
+    #[test]
+    fn tree_matches_dataflow_on_branching_cycles_and_closed_components() {
+        for seed in 0..96usize {
+            let mut function = Function::new(0);
+            let n = 2 + seed % 11;
+            let all: Vec<_> = (0..n).map(|_| function.new_block()).collect();
+            function.set_entry(all[0]);
+            for i in 0..n {
+                let mut edges = Vec::new();
+                if (i * 13 + seed) % 4 != 0 { edges.push((all[(i + 1) % n], BlockEdge::new(BranchType::Then))); }
+                if (i * 7 + seed) % 3 == 0 { edges.push((all[(i * 3 + seed) % n], BlockEdge::new(BranchType::Else))); }
+                function.set_edges(all[i], edges);
+            }
+            let mut reachable = NodeSet::default(); let mut work = vec![all[0]];
+            while let Some(node) = work.pop() { if reachable.insert(node) { work.extend(function.successor_blocks(node)); } }
+            let nodes: Vec<_> = all.into_iter().filter(|node| reachable.contains(node)).collect();
+            let tree = PostDominators::new(&function, &nodes, &reachable);
+            let sets = reference(&function, &nodes);
+            for &a in &nodes { for &b in &nodes {
+                let expected = if a == b { Some(a) } else {
+                    let common: FxHashSet<_> = sets[&a].intersection(&sets[&b]).copied().collect();
+                    common.iter().copied().find(|candidate| common.iter().all(|other| sets[candidate].contains(other)))
+                };
+                assert_eq!(common_postdominator(&[a,b], &tree), expected, "seed={seed}, nodes={a:?}/{b:?}");
+            } }
+        }
+    }
+
+    #[test]
+    fn long_chain_uses_one_parent_and_depth_per_node() {
+        let mut function = Function::new(0);
+        let nodes: Vec<_> = (0..4096).map(|_| function.new_block()).collect();
+        function.set_entry(nodes[0]);
+        for pair in nodes.windows(2) { function.set_edges(pair[0], vec![(pair[1], BlockEdge::default())]); }
+        let tree = PostDominators::new(&function, &nodes, &nodes.iter().copied().collect());
+        assert_eq!(tree.0.len(), nodes.len());
+        assert_eq!(tree.common(nodes[0], nodes[2048]), Some(nodes[2048]));
+    }
+}
 
 fn collect_closure_captures(
     closure: &ast::Closure,
@@ -647,6 +1080,43 @@ fn collect_statement_ref_captures_with_seen(
     }
 }
 
+/// Whether nothing a statement of the outer CFG holds can still be published
+/// (see [`ProofCensus`]): it has no block of its own, and every function it
+/// creates, at any depth, has its lowered body already. A body lowered apart
+/// appears once and whole, so only then may an answer about the statement's
+/// captures be kept between queries.
+fn settled(statement: &Statement) -> bool {
+    fn body(block: &Block, seen: &mut FxHashSet<usize>) -> bool {
+        block.iter().all(|statement| {
+            closures(statement, seen)
+                && match statement {
+                    Statement::If(node) => body(&node.then_block.lock(), seen) && body(&node.else_block.lock(), seen),
+                    Statement::While(node) => body(&node.block.lock(), seen),
+                    Statement::Repeat(node) => body(&node.block.lock(), seen),
+                    Statement::NumericFor(node) => body(&node.block.lock(), seen),
+                    Statement::GenericFor(node) => body(&node.block.lock(), seen),
+                    _ => true,
+                }
+        })
+    }
+    fn closures(statement: &Statement, seen: &mut FxHashSet<usize>) -> bool {
+        let mut settled = true;
+        statement.traverse_rvalues_ref(&mut |value| {
+            if settled
+                && let RValue::Closure(closure) = value
+                && seen.insert(closure.function.0.as_ptr() as usize)
+            {
+                let function = closure.function.lock();
+                settled = function.lowered && body(&function.body, seen);
+            }
+        });
+        settled
+    }
+    !matches!(statement, Statement::If(_) | Statement::While(_) | Statement::Repeat(_)
+        | Statement::NumericFor(_) | Statement::GenericFor(_))
+        && closures(statement, &mut FxHashSet::default())
+}
+
 fn collect_rvalue_ref_captures(value: &RValue, captured: &mut FxHashSet<RcLocal>) {
     let mut seen_closures = FxHashSet::default();
     if let RValue::Closure(closure) = value {
@@ -718,6 +1188,68 @@ impl<'a> CaptureQuery<'a> {
     }
 }
 
+#[cfg(test)]
+mod capture_query_tests {
+    use super::*;
+
+    #[test]
+    fn boolean_capture_queries_match_collectors_and_observe_published_bodies() {
+        let locals: Vec<_> = (0..6).map(|_| RcLocal::default()).collect();
+        let shared = ast::Closure { node_origin: Default::default(), function: Default::default(),
+            upvalues: vec![ast::Upvalue::Copy(locals[0].clone())] };
+        let mut second = shared.clone();
+        second.upvalues = vec![ast::Upvalue::Ref(locals[1].clone())];
+        let nested = ast::Closure { node_origin: Default::default(), function: Default::default(),
+            upvalues: vec![ast::Upvalue::Ref(locals[2].clone()), ast::Upvalue::Copy(locals[3].clone())] };
+        let branch = If::new(Literal::Boolean(true).into(), Block(vec![
+            ast::Return::new(vec![second.clone().into()]).into(),
+        ]), Block::default());
+        let expression: RValue = ast::Table(vec![(None, shared.clone().into()), (None, second.into())], Default::default(), Default::default()).into();
+        let indexed: Statement = Assign::new(vec![ast::Index::new(ast::Global::from("items").into(), expression.clone()).into()],
+            vec![Literal::Nil.into()]).into();
+        for publish in [false, true] {
+            if publish {
+                shared.function.lock().body.push(ast::Return::new(vec![nested.clone().into()]).into());
+            }
+            for statement in [ast::Return::new(vec![expression.clone()]).into(), branch.clone().into(), indexed.clone()] {
+                let mut all = FxHashSet::default();
+                let mut refs = FxHashSet::default();
+                collect_statement_captures(&statement, &mut all);
+                collect_statement_ref_captures_with_seen(&statement, &mut refs, &mut FxHashSet::default());
+                for mask in 0..(1 << locals.len()) {
+                    let query: Vec<_> = locals.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, l)| l.clone()).collect();
+                    assert_eq!(statement_captures_any(&statement, &query), query.iter().any(|l| all.contains(l)));
+                    assert_eq!(statement_has_ref_capture_of(&statement, &query), query.iter().any(|l| refs.contains(l)));
+                }
+            }
+            for value in [expression.clone(), shared.clone().into()] {
+                let mut all = FxHashSet::default();
+                let mut refs = FxHashSet::default();
+                collect_rvalue_captures(&value, &mut all);
+                collect_rvalue_ref_captures(&value, &mut refs);
+                for local in &locals {
+                    assert_eq!(rvalue_captures_any(&value, std::slice::from_ref(local)), all.contains(local));
+                    assert_eq!(rvalue_has_ref_capture_of(&value, std::slice::from_ref(local)), refs.contains(local));
+                }
+            }
+        }
+        assert!(rvalue_has_ref_capture_of(&shared.into(), std::slice::from_ref(&locals[2])));
+    }
+
+    #[test]
+    fn direct_capture_match_does_not_scan_or_lock_the_remaining_body() {
+        let local = RcLocal::default();
+        let closure = ast::Closure { node_origin: Default::default(), function: Default::default(),
+            upvalues: vec![ast::Upvalue::Ref(local.clone())] };
+        // The old eager collector would lock this body despite already finding
+        // the answer. A borrowed, nonblocking predicate needs no such lock.
+        let function = closure.function.clone();
+        let _held = function.lock();
+        let value: RValue = closure.into();
+        assert!(rvalue_captures_any(&value, std::slice::from_ref(&local)));
+        assert!(rvalue_has_ref_capture_of(&value, std::slice::from_ref(&local)));
+    }
+}
 
 fn closure_contains_close(closure: &ast::Closure, seen_closures: &mut FxHashSet<usize>) -> bool {
     let identity = closure.function.0.as_ptr() as usize;
@@ -911,6 +1443,34 @@ fn statement_contains_unlowered_control_with_seen_mode(
     }
 }
 
+/// Whether a statement of `block` closes upvalues or holds others: the
+/// bodies of its closures (when any can hold a closure) or blocks of its own.
+/// Nested functions are lowered apart, so the bodies seen here are empty
+/// unless another worker published one already.
+fn block_hides_statements(block: &Block, may_hold_closures: bool) -> bool {
+    let nonempty = |block: &triomphe::Arc<parking_lot::Mutex<Block>>| !block.lock().is_empty();
+    block.iter().any(|statement| {
+        let nested = match statement {
+            Statement::Close(_) => true,
+            Statement::If(node) => nonempty(&node.then_block) || nonempty(&node.else_block),
+            Statement::While(node) => nonempty(&node.block),
+            Statement::Repeat(node) => nonempty(&node.block),
+            Statement::NumericFor(node) => nonempty(&node.block),
+            Statement::GenericFor(node) => nonempty(&node.block),
+            _ => false,
+        };
+        let mut bodies = false;
+        if may_hold_closures && !nested {
+            statement.traverse_rvalues_ref(&mut |value| {
+                if let RValue::Closure(closure) = value {
+                    bodies |= !closure.function.lock().body.is_empty();
+                }
+            });
+        }
+        nested || bodies
+    })
+}
+
 fn block_contains_hidden_unlowered_control(block: &Block) -> bool {
     let mut seen_closures = FxHashSet::default();
     block.iter().any(|statement| {
@@ -941,7 +1501,7 @@ impl Analysis {
     /// loop's preparation (see `find_while_loops`).
     fn build(function: &Function, preparation_headers: bool) -> Option<Self> {
         let entry = function.entry().as_ref().copied()?;
-        let mut reachable = FxHashSet::default();
+        let mut reachable = NodeSet::default();
         let mut work = vec![entry];
         while let Some(node) = work.pop() {
             if !reachable.insert(node) {
@@ -949,18 +1509,16 @@ impl Analysis {
             }
             work.extend(function.successor_blocks(node));
         }
-        let mut nodes = reachable.iter().copied().collect_vec();
-        nodes.sort_by_key(|node| node.index());
-        if nodes.is_empty() {
-            return None;
-        }
+        let mut nodes = reachable.nodes.clone();
+        nodes.sort_unstable();
 
         // Edge arguments are SSA phi copies.  They are sourceable when the
         // destination is a local and the source block actually branches; a
         // parallel assignment is emitted on the edge below.  Reject malformed
         // transfers (duplicate destinations or a transfer after a terminal
         // statement) instead of silently dropping a value.
-        for node in &nodes {
+        let transfers = function.graph().edge_weights().any(|edge| !edge.arguments.is_empty());
+        for node in nodes.iter().filter(|_| transfers) {
             let has_terminal = function.block(*node).is_some_and(|block| {
                 block.last().is_some_and(|statement| {
                     matches!(
@@ -999,6 +1557,7 @@ impl Analysis {
             Self::find_numeric_loops(function, &nodes, &reachable, &dominators, &post_dominators);
         let while_loops_by_header = Self::find_while_loops(
             function, &nodes, &reachable, &dominators, &post_dominators, preparation_headers,
+            [&loops_by_header, &numeric_loops_by_header],
         );
         Some(Self {
             reachable,
@@ -1012,6 +1571,10 @@ impl Analysis {
             while_loops_by_header,
             nil_definitions: OnceCell::new(),
             proof_census: OnceCell::new(),
+            loop_census: OnceCell::new(),
+            captured_by: OnceCell::new(),
+            block_captures: Default::default(),
+            statement_ref_captures: Default::default(),
             dominators,
         })
     }
@@ -1023,18 +1586,71 @@ impl Analysis {
     }
 
     fn proof_census(&self, function: &Function) -> &ProofCensus {
-        self.proof_census.get_or_init(|| ProofCensus::new(function, &self.nodes))
+        self.proof_census.get_or_init(|| ProofCensus::new(function, &self.nodes, None))
+    }
+
+    /// The census of the loops' own locals, which nearly all proofs ask about.
+    fn loop_census(&self, function: &Function) -> &ProofCensus {
+        self.loop_census.get_or_init(|| {
+            let mut tracked = FxHashSet::default();
+            for info in self.loops_by_init.values().chain(self.numeric_loops_by_init.values()) {
+                tracked.extend(info.res_locals.iter().map(RcLocal::stable_id));
+                tracked.extend(info.numeric.iter().flat_map(|numeric| [&numeric.initial_counter, &numeric.counter]).map(RcLocal::stable_id));
+                let init = function.block(info.init).and_then(|block| block.iter().find_map(|statement| statement.as_generic_for_init()));
+                tracked.extend(init.into_iter().flat_map(|init| &init.0.left).filter_map(LValue::as_local).map(RcLocal::stable_id));
+            }
+            ProofCensus::new(function, &self.nodes, Some(tracked))
+        })
+    }
+
+    /// Whether a closure made in a node of `scope` captures one of `locals`;
+    /// on an edge from one only where `edges`. A closure's body names the
+    /// cells it shares with the function once the bodies are linked, after
+    /// this: its captures stay those of its creation.
+    fn captured_in(&self, function: &Function, locals: &[RcLocal], edges: bool, scope: impl Fn(NodeIndex) -> bool) -> bool {
+        let captured_by = self.captured_by.get_or_init(|| {
+            let mut captured_by: FxHashMap<RcLocal, Vec<ProofSite>> = FxHashMap::default();
+            for &site in &self.loop_census(function).dynamic_captures {
+                let mut captures = FxHashSet::default();
+                match site {
+                    ProofSite::Statement(node, index) => collect_statement_captures(&function.block(node).unwrap()[index], &mut captures),
+                    ProofSite::Edge(_, edge, index) => collect_rvalue_captures(
+                        &function.graph().edge_weight(edge).unwrap().arguments[index].1, &mut captures),
+                }
+                for local in captures {
+                    captured_by.entry(local).or_default().push(site);
+                }
+            }
+            captured_by
+        });
+        locals.iter().filter_map(|local| captured_by.get(local)).flatten()
+            .any(|&site| (edges || matches!(site, ProofSite::Statement(..))) && scope(site.node()))
+    }
+
+    /// [`collect_block_captures_with_seen`] of `block`, the block of `node`,
+    /// as it was when first asked. A body another worker publishes later is
+    /// not seen: an answer from before it appeared is one the loop proof has
+    /// to be right with anyway, since the body could as well appear after
+    /// the last question.
+    fn block_captures(&self, node: NodeIndex, block: &Block) -> std::rc::Rc<FxHashSet<RcLocal>> {
+        if let Some(captures) = self.block_captures.borrow().get(&node) {
+            return captures.clone();
+        }
+        let mut captures = FxHashSet::default();
+        collect_block_captures_with_seen(block, &mut captures, &mut FxHashSet::default());
+        let captures = std::rc::Rc::new(captures);
+        self.block_captures.borrow_mut().insert(node, captures.clone());
+        captures
     }
 
     fn proof_nodes(&self, function: &Function, locals: impl IntoIterator<Item = u64>, access: u8) -> Vec<NodeIndex> {
         #[cfg(test)]
         if REFERENCE_VISITED.with(std::cell::Cell::get) { return self.nodes.clone(); }
-        #[cfg(test)]
         let locals = locals.into_iter().collect_vec();
-        #[cfg(test)]
-        let nodes = self.proof_census(function).nodes(locals.iter().copied(), access);
-        #[cfg(not(test))]
-        let nodes = self.proof_census(function).nodes(locals, access);
+        let loops = self.loop_census(function);
+        let tracked = loops.tracked.as_ref().unwrap();
+        let census = if locals.iter().all(|local| tracked.contains(local)) { loops } else { self.proof_census(function) };
+        let nodes = census.nodes(locals.iter().copied(), access);
         #[cfg(test)]
         self.assert_proof_nodes_cover_queries(function, &locals, access, &nodes);
         nodes
@@ -1104,7 +1720,7 @@ impl Analysis {
     /// on the edge and their right-hand sides are read after branch selection.
     /// The least fixed point is unique, so dense bit rows give exactly the
     /// sets of the former hashed worklist.
-    fn compute_liveness(function: &Function, nodes: &[NodeIndex], reachable: &FxHashSet<NodeIndex>) -> Liveness {
+    fn compute_liveness(function: &Function, nodes: &[NodeIndex], reachable: &NodeSet) -> Liveness {
         let mut ids = FxHashMap::<u64, u32>::default();
         let mut id = |local: &RcLocal| {
             let next = ids.len() as u32;
@@ -1158,7 +1774,7 @@ impl Analysis {
             work: Vec::new(),
         };
         Liveness {
-            rows: (0..ids.len()).map(|_| OnceCell::new()).collect(),
+            rows: cfg::live_blocks::Rows::new(ids.len(), nodes.len()),
             ids,
             slot,
             incoming,
@@ -1174,7 +1790,7 @@ impl Analysis {
     fn liveness_reference(
         function: &Function,
         nodes: &[NodeIndex],
-        reachable: &FxHashSet<NodeIndex>,
+        reachable: &NodeSet,
     ) -> (
         FxHashMap<NodeIndex, FxHashSet<RcLocal>>,
         FxHashMap<NodeIndex, FxHashSet<RcLocal>>,
@@ -1264,7 +1880,7 @@ impl Analysis {
         if REFERENCE_VISITED.with(std::cell::Cell::get) {
             return self.ref_captured_locals_before_init_reference(function, init);
         }
-        let candidates = &self.proof_census(function).dynamic_captures;
+        let candidates = &self.loop_census(function).dynamic_captures;
         if candidates.is_empty() { return FxHashSet::default(); }
         // A dominating site certainly reaches init. Only ambiguous candidates
         // require the old reverse walk; retain at most one temporary set per
@@ -1290,8 +1906,27 @@ impl Analysis {
             match site {
                 ProofSite::Statement(node, index) => {
                     if node == init && marker.is_some_and(|marker| index >= marker) { continue; }
-                    collect_statement_ref_captures_with_seen(&function.block(node).unwrap()[index],
-                        &mut captured, &mut FxHashSet::default());
+                    let known = self.statement_ref_captures.borrow().get(&(node, index)).cloned();
+                    if let Some(known) = &known && ast::env_flag!("MEDAL_CHECK_CAPTURES") {
+                        let mut fresh = FxHashSet::default();
+                        collect_statement_ref_captures_with_seen(&function.block(node).unwrap()[index],
+                            &mut fresh, &mut FxHashSet::default());
+                        if fresh != **known {
+                            eprintln!("CAPTURE ANSWER DIFFERS at a kept statement: kept {} fresh {}", known.len(), fresh.len());
+                        }
+                    }
+                    let captures = known.unwrap_or_else(|| {
+                        let mut captures = FxHashSet::default();
+                        collect_statement_ref_captures_with_seen(&function.block(node).unwrap()[index],
+                            &mut captures, &mut FxHashSet::default());
+                        let captures = std::rc::Rc::new(captures);
+                        // Kept only once nothing in it can still be published.
+                        if settled(&function.block(node).unwrap()[index]) {
+                            self.statement_ref_captures.borrow_mut().insert((node, index), captures.clone());
+                        }
+                        captures
+                    });
+                    captured.extend(captures.iter().cloned());
                 }
                 ProofSite::Edge(_, edge, index) => {
                     let (_, target) = function.graph().edge_endpoints(edge).unwrap();
@@ -1361,7 +1996,7 @@ impl Analysis {
     fn post_dominators(
         function: &Function,
         nodes: &[NodeIndex],
-        reachable: &FxHashSet<NodeIndex>,
+        reachable: &NodeSet,
     ) -> PostDominators {
         PostDominators::new(function, nodes, reachable)
     }
@@ -1369,13 +2004,18 @@ impl Analysis {
     fn find_generic_loops(
         function: &Function,
         nodes: &[NodeIndex],
-        reachable: &FxHashSet<NodeIndex>,
+        reachable: &NodeSet,
         dominators: &DominanceIndex,
         post_dominators: &PostDominators,
     ) -> Option<(
         FxHashMap<NodeIndex, LoopInfo>,
         FxHashMap<NodeIndex, LoopInfo>,
     )> {
+        let steps = |node: &NodeIndex| function.block(*node)
+            .is_some_and(|block| matches!(block.last(), Some(Statement::GenericForNext(_))));
+        if !nodes.iter().any(steps) {
+            return Some(Default::default());
+        }
         let mut natural = FxHashMap::<NodeIndex, FxHashSet<NodeIndex>>::default();
         for source in nodes {
             for edge in function.edges(*source) {
@@ -1694,7 +2334,7 @@ impl Analysis {
                 .filter(|target| !nodes_in_loop.contains(target))
                 .unique()
                 .collect_vec();
-            let join = loop_continuation(function, &external_targets, normal_exit, post_dominators)?;
+            let join = loop_continuation(function, header, &external_targets, normal_exit, dominators, post_dominators, false)?;
             if nodes_in_loop.contains(&join) {
                 continue;
             }
@@ -1742,10 +2382,11 @@ impl Analysis {
     fn find_while_loops(
         function: &Function,
         nodes: &[NodeIndex],
-        reachable: &FxHashSet<NodeIndex>,
+        reachable: &NodeSet,
         dominators: &DominanceIndex,
         post_dominators: &PostDominators,
         preparation_headers: bool,
+        for_loops: [&FxHashMap<NodeIndex, LoopInfo>; 2],
     ) -> FxHashMap<NodeIndex, LoopInfo> {
         let mut candidates = FxHashMap::<NodeIndex, FxHashSet<NodeIndex>>::default();
         for source in nodes {
@@ -1787,17 +2428,17 @@ impl Analysis {
             }
         }
 
-        let mut result = FxHashMap::default();
-        for (&header, natural) in &candidates {
-            let read = |whole: bool| {
-                Self::read_while_candidate(function, header, natural, whole, dominators, post_dominators)
+        let mut result = FxHashMap::<NodeIndex, LoopInfo>::default();
+        for (header, mut natural) in candidates.into_iter().sorted_by_key(|(header, natural)| (natural.len(), header.index())) {
+            let read = |natural: &FxHashSet<NodeIndex>, whole: bool| {
+                Self::read_while_candidate(function, header, natural, whole, preparation_headers, dominators, post_dominators)
             };
             // A header choosing between the body and code that only it enters
             // and that only ends the function (`repeat if c then return end
             // ... until d`) may fail as a conditional loop whose exit is that
             // code (`while not c`): read it again as `while true`, the
             // `return` then the body of an `if` inside the loop.
-            let terminal_outside_arm = || {
+            let terminal_outside_arm = |natural: &FxHashSet<NodeIndex>| {
                 function.conditional_edges(header).is_some_and(|(then_edge, else_edge)| {
                     let (then_target, else_target) = (then_edge.target(), else_edge.target());
                     let outside = match (natural.contains(&then_target), natural.contains(&else_target)) {
@@ -1809,8 +2450,17 @@ impl Analysis {
                         && Self::exit_region_is_terminal(function, outside, header, dominators)
                 })
             };
-            if let Some(info) = read(false).or_else(|| terminal_outside_arm().then(|| read(true)).flatten()) {
-                result.insert(header, info);
+            while let Some(info) = read(&natural, false).or_else(|| terminal_outside_arm(&natural).then(|| read(&natural, true)).flatten()) {
+                // What a nested loop owns (a `return` in its body) is inside
+                // this one too.
+                let size = natural.len();
+                natural.extend(for_loops.into_iter().chain([&result]).flat_map(|loops| loops.values())
+                    .filter(|nested| info.nodes.contains(&nested.header) && !nested.nodes.is_subset(&info.nodes))
+                    .flat_map(|nested| nested.nodes.iter().copied()).collect_vec());
+                if natural.len() == size {
+                    result.insert(header, info);
+                    break;
+                }
             }
         }
         result
@@ -1849,6 +2499,7 @@ impl Analysis {
         header: NodeIndex,
         natural: &FxHashSet<NodeIndex>,
         whole: bool,
+        allow_terminal_regions: bool,
         dominators: &DominanceIndex,
         post_dominators: &PostDominators,
     ) -> Option<LoopInfo> {
@@ -1904,7 +2555,7 @@ impl Analysis {
                     .filter(|target| !owned.contains(target))
                     .unique()
                     .collect_vec();
-                loop_exit_join(function, &exits, post_dominators).or_else(|| {
+                loop_exit_join(function, header, &exits, post_dominators).or_else(|| {
                     let ports = exits
                         .iter()
                         .copied()
@@ -1918,7 +2569,7 @@ impl Analysis {
                                 || !Self::exit_region_is_terminal(function, exit, header, dominators)
                         })
                         .collect_vec();
-                    (!ports.is_empty()).then(|| loop_exit_join(function, &ports, post_dominators)).flatten()
+                    (!ports.is_empty()).then(|| loop_exit_join(function, header, &ports, post_dominators)).flatten()
                 })
             };
             let owner = if whole_header { header } else { body_entry };
@@ -1964,7 +2615,15 @@ impl Analysis {
         let join = if whole_header && external_targets.is_empty() {
             header
         } else {
-            loop_continuation(function, &external_targets, normal_exit, post_dominators)?
+            loop_continuation(
+                function,
+                header,
+                &external_targets,
+                normal_exit,
+                dominators,
+                post_dominators,
+                allow_terminal_regions,
+            )?
         };
         if join != header && owned.contains(&join) {
             return None;
@@ -2007,13 +2666,18 @@ impl Analysis {
     fn find_numeric_loops(
         function: &Function,
         nodes: &[NodeIndex],
-        reachable: &FxHashSet<NodeIndex>,
+        reachable: &NodeSet,
         dominators: &DominanceIndex,
         post_dominators: &PostDominators,
     ) -> (
         FxHashMap<NodeIndex, LoopInfo>,
         FxHashMap<NodeIndex, LoopInfo>,
     ) {
+        let steps = |node: &NodeIndex| function.block(*node)
+            .is_some_and(|block| matches!(block.last(), Some(Statement::NumForNext(_))));
+        if !nodes.iter().any(steps) {
+            return Default::default();
+        }
         let mut candidates = FxHashMap::<NodeIndex, FxHashSet<NodeIndex>>::default();
         for source in nodes {
             for edge in function.edges(*source) {
@@ -2166,10 +2830,7 @@ impl Analysis {
                         if *node == init || *node == header {
                             return false;
                         }
-                        let forbidden = |local: &RcLocal| {
-                            local == &counter
-                                || (local == next_counter && !nodes_in_loop.contains(node))
-                        };
+                        let forbidden = |local: &RcLocal| local == &counter;
                         function.block(*node).is_some_and(|block| {
                             block
                                 .iter()
@@ -2190,7 +2851,7 @@ impl Analysis {
                 .filter(|target| !nodes_in_loop.contains(target))
                 .unique()
                 .collect_vec();
-            let Some(join) = loop_continuation(function, &external_targets, normal_exit, post_dominators) else {
+            let Some(join) = loop_continuation(function, header, &external_targets, normal_exit, dominators, post_dominators, false) else {
                 continue;
             };
             if nodes_in_loop.contains(&join) {
@@ -2280,6 +2941,114 @@ thread_local! {
     static LOOP_REGION_PAIR_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+mod lazy_analysis_regressions {
+    use super::*;
+
+    #[test]
+    fn diamonds_without_loop_exports_skip_liveness_until_first_query() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        function.set_entry(entry);
+        let local = RcLocal::default();
+        let mut current = entry;
+        for _ in 0..64 {
+            let then_node = function.new_block();
+            let else_node = function.new_block();
+            let join = function.new_block();
+            function.block_mut(current).unwrap().push(
+                If::new(local.clone().into(), Block::default(), Block::default()).into());
+            function.set_edges(current, vec![
+                (then_node, BlockEdge::new(BranchType::Then)),
+                (else_node, BlockEdge::new(BranchType::Else)),
+            ]);
+            for (node, value) in [(then_node, true), (else_node, false)] {
+                function.block_mut(node).unwrap().push(
+                    Assign::new(vec![local.clone().into()], vec![Literal::Boolean(value).into()]).into());
+                function.set_edges(node, vec![(join, BlockEdge::default())]);
+            }
+            current = join;
+        }
+        function.block_mut(current).unwrap().push(Statement::Return(Default::default()));
+        let analysis = Analysis::new(&function).unwrap();
+        assert!(analysis.liveness.get().is_none());
+        for shared_tail in [true, false] {
+            assert!(matches!(structure_once(&function, &analysis, &FxHashSet::default(), shared_tail, false, false, false),
+                StructureAttempt::Structured(_)));
+            assert!(analysis.liveness.get().is_none());
+        }
+        let cached = analysis.liveness(&function);
+        assert!(cached.live_in(entry, &local));
+        assert!(std::ptr::eq(cached, analysis.liveness(&function)));
+        let (live_in, live_out) = Analysis::liveness_reference(&function, &analysis.nodes, &analysis.reachable);
+        for &node in &analysis.nodes {
+            assert_eq!(cached.live_in(node, &local), live_in[&node].contains(&local));
+            assert_eq!(cached.live_out(node, &local), live_out[&node].contains(&local));
+        }
+    }
+
+    #[test]
+    fn loop_overlap_index_matches_pairwise_reference() {
+        let reference = |regions: &[FxHashSet<NodeIndex>]| {
+            regions.iter().enumerate().all(|(index, left)| {
+                regions[index + 1..].iter().all(|right| {
+                    left.is_disjoint(right) || left.is_subset(right) || right.is_subset(left)
+                })
+            })
+        };
+        for seed in 1..=512u64 {
+            let mut state = seed;
+            let mut random = |limit: usize| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((state >> 32) as usize) % limit
+            };
+            let regions: Vec<FxHashSet<_>> = (0..random(32)).map(|_| {
+                (0..random(16)).map(|_| NodeIndex::new(random(64))).collect()
+            }).collect();
+            let expected = reference(&regions);
+            assert_eq!(loop_regions_are_nested(&regions), expected, "seed={seed}");
+            assert_eq!(loop_regions_are_nested(regions.iter().rev()), expected, "reversed seed={seed}");
+        }
+        // Nested regions, sibling regions, duplicates and empty regions all
+        // remain valid; a partial overlap must still reject the entire set.
+        let mut regions: Vec<FxHashSet<_>> = (0..6).flat_map(|level| {
+            (0..64).step_by(1 << level).map(move |start| {
+                (start..start + (1 << level)).map(NodeIndex::new).collect()
+            })
+        }).collect();
+        regions.push(FxHashSet::default());
+        regions.push(regions[0].clone());
+        assert!(loop_regions_are_nested(&regions));
+        assert!(loop_regions_are_nested(regions.iter().rev()));
+        regions.push([NodeIndex::new(0), NodeIndex::new(2)].into_iter().collect());
+        assert!(!reference(&regions));
+        assert!(!loop_regions_are_nested(&regions));
+        assert!(!loop_regions_are_nested(regions.iter().rev()));
+    }
+
+    #[test]
+    fn disjoint_sibling_loop_work_grows_with_membership_count() {
+        for count in [256, 1024, 4096] {
+            let mut regions: Vec<FxHashSet<_>> = (0..count).map(|index| {
+                (4 * index..4 * index + 4).map(NodeIndex::new).collect()
+            }).collect();
+            LOOP_REGION_NODE_VISITS.with(|visits| visits.set(0));
+            LOOP_REGION_PAIR_CHECKS.with(|checks| checks.set(0));
+            assert!(loop_regions_are_nested(&regions));
+            assert_eq!(LOOP_REGION_NODE_VISITS.with(std::cell::Cell::get), 4 * count);
+            assert_eq!(LOOP_REGION_PAIR_CHECKS.with(std::cell::Cell::get), 0);
+
+            // An enclosing region introduces one subset check per sibling,
+            // even though each sibling shares several nodes with it.
+            regions.push((0..4 * count).map(NodeIndex::new).collect());
+            LOOP_REGION_NODE_VISITS.with(|visits| visits.set(0));
+            LOOP_REGION_PAIR_CHECKS.with(|checks| checks.set(0));
+            assert!(loop_regions_are_nested(&regions));
+            assert_eq!(LOOP_REGION_NODE_VISITS.with(std::cell::Cell::get), 8 * count);
+            assert_eq!(LOOP_REGION_PAIR_CHECKS.with(std::cell::Cell::get), count);
+        }
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -2288,6 +3057,115 @@ thread_local! {
     static SHARED_TAIL_NODE_POPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+mod shared_tail_regressions {
+    use super::*;
+
+    fn query(
+        builder: &Builder<'_>,
+        then_node: NodeIndex,
+        else_node: NodeIndex,
+        context: Option<&LoopContext<'_>>,
+        stop: Option<NodeIndex>,
+        reference: bool,
+    ) -> (Option<NodeIndex>, usize, usize) {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) { REFERENCE_SHARED_TAIL.with(|flag| flag.set(self.0)); }
+        }
+        let _restore = Restore(REFERENCE_SHARED_TAIL.with(|flag| flag.replace(reference)));
+        SHARED_TAIL_REACH_CALLS.with(|count| count.set(0));
+        SHARED_TAIL_NODE_POPS.with(|count| count.set(0));
+        let result = builder.shared_tail_join(then_node, else_node, context, stop);
+        (result, SHARED_TAIL_REACH_CALLS.with(std::cell::Cell::get),
+            SHARED_TAIL_NODE_POPS.with(std::cell::Cell::get))
+    }
+
+    #[test]
+    fn shared_tail_candidate_budget_and_linear_reach_work() {
+        for count in [1, 2, 8, 64, 255, 256, 257] {
+            let mut function = Function::new(0);
+            let entry = function.new_block();
+            let left = function.new_block();
+            let right = function.new_block();
+            let tail: Vec<_> = (0..count).map(|_| function.new_block()).collect();
+            function.set_entry(entry);
+            function.set_edges(entry, vec![(left, BlockEdge::default()), (right, BlockEdge::default())]);
+            for start in [left, right] {
+                function.set_edges(start, vec![(tail[0], BlockEdge::default())]);
+            }
+            for pair in tail.windows(2) {
+                function.set_edges(pair[0], vec![(pair[1], BlockEdge::default())]);
+            }
+            let analysis = Analysis::new(&function).unwrap();
+            let protected = FxHashSet::default();
+            let builder = Builder::new(&function, &analysis, &protected);
+            let expected = query(&builder, left, right, None, None, true);
+            let actual = query(&builder, left, right, None, None, false);
+            assert_eq!(actual.0, expected.0);
+            assert_eq!(actual.0, Some(tail[0]));
+            // A longer tail is tried from its entries only.
+            assert_eq!(expected.1, if count <= 256 { 2 + 2 * count } else { 4 });
+            assert_eq!(actual.1, 4);
+            assert_eq!(actual.2, 2 * count + 6);
+        }
+    }
+
+    #[test]
+    fn shared_tail_pruning_matches_unpruned_search_with_cycles_and_contexts() {
+        for seed in 1..=512u64 {
+            let mut state = seed;
+            let mut random = |limit: usize| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((state >> 32) as usize) % limit
+            };
+            let mut function = Function::new(0);
+            let nodes: Vec<_> = (0..16).map(|_| function.new_block()).collect();
+            function.set_entry(nodes[0]);
+            function.set_edges(nodes[0], nodes[1..].iter().map(|&node| (node, BlockEdge::default())).collect());
+            for &node in &nodes[1..] {
+                for _ in 0..random(4) {
+                    function.graph_mut().add_edge(node, nodes[random(nodes.len())], BlockEdge::default());
+                }
+            }
+            let mut analysis = Analysis::new(&function).unwrap();
+            let region = LoopInfo {
+                header: nodes[0], init: nodes[0], body_entry: nodes[1],
+                normal_exit: nodes[15], join: nodes[15],
+                nodes: nodes.iter().copied().filter(|_| random(4) != 0).collect(),
+                res_locals: Vec::new(), right: Vec::new(), origin: None,
+                while_condition: None, whole_header: true, numeric: None,
+            };
+            // Header exclusions and loop ownership are search constraints even
+            // when testing a graph that the emitter itself would decline.
+            for &node in &nodes[1..] {
+                if random(8) == 0 {
+                    analysis.while_loops_by_header.insert(node, region.clone());
+                }
+            }
+            let context = LoopContext {
+                info: &region, exports: &[], exhaustion_flag: None,
+                shared_adapters: &[], results: &[], adapter_entry: None, exit_dispatch: None,
+            };
+            let protected = FxHashSet::default();
+            let mut builder = Builder::new(&function, &analysis, &protected);
+            for &node in &nodes {
+                if random(8) == 0 { builder.visited.insert(node); }
+            }
+            for _ in 0..8 {
+                let left = nodes[random(nodes.len())];
+                let right = nodes[random(nodes.len())];
+                let stop = (random(2) == 0).then(|| nodes[random(nodes.len())]);
+                for ctx in [None, Some(&context)] {
+                    let expected = query(&builder, left, right, ctx, stop, true);
+                    let actual = query(&builder, left, right, ctx, stop, false);
+                    assert_eq!(actual.0, expected.0, "seed={seed}, left={left:?}, right={right:?}, stop={stop:?}");
+                    assert!(actual.1 <= expected.1);
+                }
+            }
+        }
+    }
+}
 
 /// Where control continues after a loop whose exits leave for `targets`.
 /// Exit-based post-dominance has no answer for a node that can reach a
@@ -2377,31 +3255,136 @@ fn rename_copied_cells(block: &mut Block, renames: &FxHashMap<RcLocal, RcLocal>)
 
 fn loop_continuation(
     function: &Function,
+    header: NodeIndex,
     targets: &[NodeIndex],
     normal_exit: NodeIndex,
+    dominators: &DominanceIndex,
     post_dominators: &PostDominators,
+    allow_terminal_regions: bool,
 ) -> Option<NodeIndex> {
-    if let Some(join) = loop_exit_join(function, targets, post_dominators) {
+    if let Some(join) = loop_exit_join(function, header, targets, post_dominators) {
         return Some(join);
     }
-    // A return shared with an outer branch is not owned by the loop, but it
-    // terminates the function instead of joining its continuation. Keep the
-    // normal exit even when it is itself a return: exhaustion still needs a
-    // continuation, and a body edge to that same exit remains a break.
+    // A return shared with an outer branch (or a direct `continue` jump to an
+    // enclosing loop's dominating header) is not owned by the loop and ends
+    // this loop's control flow without joining its continuation. Keep the
+    // normal exit even when it matches so exhaustion still yields a join port.
     let continuing = targets.iter().copied()
-        .filter(|&node| node == normal_exit || !is_return_block(function, node))
+        .filter(|&node| {
+            node == normal_exit
+                || (!is_return_block(function, node)
+                    && !(node != header
+                        && dominators.dominates(node, header)
+                        && continues_directly(function, dominators, node, header)))
+        })
         .collect_vec();
-    (continuing.len() != targets.len())
-        .then(|| loop_exit_join(function, &continuing, post_dominators))
+    if let Some(join) = (continuing.len() != targets.len())
+        .then(|| loop_exit_join(function, header, &continuing, post_dominators))
         .flatten()
+    {
+        return Some(join);
+    }
+    if !allow_terminal_regions {
+        return None;
+    }
+    let non_terminal = continuing.iter().copied()
+        .filter(|&node| {
+            node == normal_exit
+                || !Analysis::exit_region_is_terminal(function, node, header, dominators)
+        })
+        .collect_vec();
+    if let Some(join) = (non_terminal.len() != continuing.len())
+        .then(|| loop_exit_join(function, header, &non_terminal, post_dominators))
+        .flatten()
+    {
+        return Some(join);
+    }
+    // Under the fallback analysis, an exit arm that flows directly back to an
+    // enclosing loop header (so `header` joins it via a later outer iteration)
+    // is an outer `continue`, not a join with sibling inner-loop exits.
+    let non_reentering = non_terminal.iter().copied()
+        .filter(|&node| {
+            node == normal_exit
+                || post_dominators.common(node, header) != Some(header)
+        })
+        .collect_vec();
+    if let Some(join) = (non_reentering.len() != non_terminal.len() && !non_reentering.is_empty())
+        .then(|| loop_exit_join(function, header, &non_reentering, post_dominators))
+        .flatten()
+    {
+        return Some(join);
+    }
+    // Inside a non-terminating outer loop (e.g. `while true do ... end`),
+    // exit-rooted post-dominators are empty. Fall back to the nearest node
+    // forward-reachable from every continuing exit without re-entering `header`.
+    if non_terminal.len() >= 2 && common_postdominator(&non_terminal, post_dominators).is_none() {
+        let bfs = |start: NodeIndex| {
+            let mut dist = FxHashMap::<NodeIndex, usize>::default();
+            let mut queue = std::collections::VecDeque::from([(start, 0usize)]);
+            dist.insert(start, 0);
+            while let Some((node, d)) = queue.pop_front() {
+                for succ in function.successor_blocks(node) {
+                    if succ != header && !dist.contains_key(&succ) {
+                        dist.insert(succ, d + 1);
+                        queue.push_back((succ, d + 1));
+                    }
+                }
+            }
+            dist
+        };
+        let maps = non_terminal.iter().copied().map(bfs).collect_vec();
+        let nearest_common = |subset: &[usize]| -> Option<NodeIndex> {
+            let first = &maps[*subset.first()?];
+            first
+                .keys()
+                .copied()
+                .filter(|node| subset[1..].iter().all(|&i| maps[i].contains_key(node)))
+                .min_by_key(|node| (subset.iter().map(|&i| maps[i][node]).sum::<usize>(), node.index()))
+        };
+        let all_idx: Vec<usize> = (0..maps.len()).collect();
+        if let Some(join) = nearest_common(&all_idx) {
+            return Some(join);
+        }
+        // When some exits lead only to distinct shared `return` blocks while
+        // the rest eventually rejoin an enclosing dominating loop header,
+        // pick the nearest common node among the non-returning exits.
+        let non_returning: Vec<usize> = (0..maps.len())
+            .filter(|&i| maps[i].keys().any(|&n| n != header && dominators.dominates(n, header)))
+            .collect();
+        if let Some(join) = nearest_common(&non_returning) {
+            return Some(join);
+        }
+    }
+    None
+}
+
+/// Whether a jump from the loop at `header` to `outer`, which dominates it,
+/// can be the `continue` of the loop at `outer`: no loop lies between them,
+/// out of which that `continue` could not jump (`for ... while ... repeat
+/// ... until c; break`, where Luau sends the `repeat`'s exit straight to the
+/// `for`).
+fn continues_directly(function: &Function, dominators: &DominanceIndex, outer: NodeIndex, header: NodeIndex) -> bool {
+    !function.graph().node_indices().any(|between| {
+        between != outer
+            && between != header
+            && dominators.dominates(outer, between)
+            && dominators.dominates(between, header)
+            && function.predecessor_blocks(between).any(|latch| dominators.dominates(between, latch))
+    })
 }
 
 fn loop_exit_join(
     function: &Function,
+    header: NodeIndex,
     targets: &[NodeIndex],
     post_dominators: &PostDominators,
 ) -> Option<NodeIndex> {
-    common_postdominator(targets, post_dominators).or_else(|| {
+    // An enclosing loop with no exit of its own leaves through this one: a
+    // join met only by running this loop again is not code after it.
+    let met_again = |join: NodeIndex| join != header && targets.iter().any(|&target| {
+        post_dominators.common(target, header) == Some(header) && post_dominators.common(header, join) == Some(join)
+    });
+    common_postdominator(targets, post_dominators).filter(|&join| !met_again(join)).or_else(|| {
         let forced_chain = |start: NodeIndex| {
             let mut chain = vec![start];
             let mut seen = FxHashSet::from_iter([start]);
@@ -2431,21 +3414,22 @@ fn is_return_block(function: &Function, node: NodeIndex) -> bool {
     matches!((statements.next(), statements.next()), (Some(Statement::Return(_)), None))
 }
 
-/// A block that stores one value and jumps on (`r = -1`): an inlined
-/// helper's `return -1`. Like a shared return, every path reaching it may run
+/// A block that stores a few values and jumps on (`r = -1`): an inlined
+/// helper's `return -1`, or that only jumps (two `continue`s). Like a shared return, every path reaching it may run
 /// its own copy, so a loop exit that lands in it beside an outside branch can
 /// `r = -1; break` instead of failing the function.
-fn is_copyable_store_block(function: &Function, node: NodeIndex) -> bool {
+fn is_copyable_block(function: &Function, node: NodeIndex) -> bool {
     let Some(block) = function.block(node) else { return false };
     let mut statements = block.iter().filter(|statement| !is_ignorable(statement));
-    let (Some(statement @ Statement::Assign(store)), None) = (statements.next(), statements.next()) else {
-        return false;
-    };
     // Copies of a closure would share one body (see the v0.5 scope bug).
     let mut has_closure = false;
-    statement.traverse_rvalues_ref(&mut |value| has_closure |= matches!(value, RValue::Closure(_)));
+    let stores = statements.by_ref().take(3).all(|statement| {
+        statement.traverse_rvalues_ref(&mut |value| has_closure |= matches!(value, RValue::Closure(_)));
+        matches!(statement, Statement::Assign(store) if !store.prefix)
+    });
     let mut edges = function.edges(node);
-    !store.prefix
+    stores
+        && statements.next().is_none()
         && !has_closure
         && matches!((edges.next(), edges.next()), (Some(edge), None)
             if edge.weight().branch_type == BranchType::Unconditional && edge.weight().arguments.is_empty())
@@ -2486,6 +3470,11 @@ struct LoopContext<'a> {
     /// `exhaustion_flag` ([`Builder::build_flagged_while_loop`]): a body exit
     /// to it is a bare `break`, which leaves the flag set.
     adapter_entry: Option<NodeIndex>,
+    /// Multi-exit dispatch for `while` loops under `last_resort`: each
+    /// external non-return target before `info.join` is mapped to a positive
+    /// integer selector stored before `break`, then structured once after the
+    /// loop in an `if / elseif` chain.
+    exit_dispatch: Option<(RcLocal, &'a [(NodeIndex, usize)])>,
 }
 
 struct PathResult {
@@ -2528,6 +3517,39 @@ enum VisitedBranch {
     Many(Vec<NodeIndex>),
     #[cfg(test)]
     Reference(FxHashSet<NodeIndex>),
+}
+
+/// A few duplicated guard blocks are cheaper than a synthetic selector.
+/// Beyond this many *shared* CFG nodes, try a second, bounded construction.
+const SHARED_ARM_BUDGET: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArmCopies {
+    Observe,
+    LargeOverlap,
+    Bounded,
+}
+
+impl VisitedBranch {
+    fn large_overlap(&self, other: &Visited, _prefix: &VisitCheckpoint) -> bool {
+        match self {
+            Self::Empty | Self::One(_) => false,
+            Self::Many(nodes) => {
+                nodes.len() > SHARED_ARM_BUDGET
+                    && nodes
+                        .iter()
+                        .filter(|n| other.contains(n))
+                        .nth(SHARED_ARM_BUDGET)
+                        .is_some()
+            }
+            #[cfg(test)]
+            Self::Reference(nodes) => nodes
+                .difference(_prefix.reference.as_ref().unwrap())
+                .filter(|n| other.contains(n))
+                .nth(SHARED_ARM_BUDGET)
+                .is_some(),
+        }
+    }
 }
 
 impl VisitedBranch {
@@ -2579,6 +3601,15 @@ impl Visited {
         #[cfg(test)]
         if let Some(reference) = &self.reference { return reference.contains(node); }
         self.present.get(node.index()).copied().unwrap_or(false)
+    }
+
+    fn contains_since(&self, node: &NodeIndex, checkpoint: &VisitCheckpoint) -> bool {
+        #[cfg(test)]
+        if let Some(reference) = &self.reference {
+            return reference.contains(node)
+                && !checkpoint.reference.as_ref().is_some_and(|saved| saved.contains(node));
+        }
+        self.contains(node) && self.inserted[checkpoint.inserted..].contains(node)
     }
 
     fn extend(&mut self, nodes: impl IntoIterator<Item = NodeIndex>) {
@@ -2681,43 +3712,562 @@ impl Visited {
         }
     }
 
-    fn matches(&self, reachable: &FxHashSet<NodeIndex>) -> bool {
+    fn matches(&self, reachable: &NodeSet) -> bool {
         #[cfg(test)]
-        if let Some(reference) = &self.reference { return reference == reachable; }
-        self.inserted.len() == reachable.len() && reachable.iter().all(|node| self.contains(node))
+        if let Some(reference) = &self.reference {
+            return reference.len() == reachable.nodes.len() && reference.iter().all(|node| reachable.contains(node));
+        }
+        self.inserted.len() == reachable.nodes.len() && reachable.nodes.iter().all(|node| self.contains(node))
     }
 }
 
+#[cfg(test)]
+mod visited_regressions {
+    use super::*;
+
+    fn with_reference<T>(enabled: bool, run: impl FnOnce() -> T) -> T {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) { REFERENCE_VISITED.with(|flag| flag.set(self.0)); }
+        }
+        let _restore = Restore(REFERENCE_VISITED.with(|flag| flag.replace(enabled)));
+        run()
+    }
+
+    fn compare_with_work(
+        function: &Function,
+        protected: &FxHashSet<RcLocal>,
+    ) -> (StructureAttempt, usize, usize) {
+        let base = ast::current_local_id();
+        VISITED_SNAPSHOT_ITEMS.with(|items| items.set(0));
+        let expected = with_reference(true, || lift_attempt_borrowed_with_ignored_locals(function, protected));
+        let reference_end = ast::current_local_id();
+        let copied = VISITED_SNAPSHOT_ITEMS.with(std::cell::Cell::get);
+        ast::set_local_id_base(base);
+        VISITED_SNAPSHOT_ITEMS.with(|items| items.set(0));
+        let actual = with_reference(false, || lift_attempt_borrowed_with_ignored_locals(function, protected));
+        let touched = VISITED_SNAPSHOT_ITEMS.with(std::cell::Cell::get);
+        assert_eq!(ast::current_local_id(), reference_end, "visited state changed fresh-local allocation");
+        match (&expected, &actual) {
+            (StructureAttempt::Structured(expected), StructureAttempt::Structured(actual)) => {
+                // Several control AST nodes deliberately do not implement
+                // structural Eq. Formatting also checks deterministic output.
+                assert_eq!(actual.to_string(), expected.to_string());
+            }
+            (StructureAttempt::Unsupported, StructureAttempt::Unsupported) => {}
+            (StructureAttempt::Unsafe(expected), StructureAttempt::Unsafe(actual)) => assert_eq!(actual, expected),
+            _ => panic!("visited state changed proof outcome: expected {expected:?}, actual {actual:?}"),
+        }
+        ast::set_local_id_base(base);
+        let mut source = function.deep_clone();
+        let moved = lift_attempt_moving_with_ignored_locals(&mut source, protected);
+        assert_eq!(ast::current_local_id(), reference_end, "moving statements changed fresh-local allocation");
+        match (&actual, &moved) {
+            (StructureAttempt::Structured(copied), StructureAttempt::Structured(moved)) => {
+                assert_eq!(moved.to_string(), copied.to_string());
+            }
+            (StructureAttempt::Unsupported, StructureAttempt::Unsupported) => {}
+            (StructureAttempt::Unsafe(copied), StructureAttempt::Unsafe(moved)) => assert_eq!(moved, copied),
+            _ => panic!("moving statements changed the proof outcome: {actual:?}, {moved:?}"),
+        }
+        (actual, copied, touched)
+    }
+
+    pub(super) fn compare(function: &Function, protected: &FxHashSet<RcLocal>) -> StructureAttempt {
+        compare_with_work(function, protected).0
+    }
+
+    #[test]
+    fn copy_budget_counts_shared_arm_nodes_and_excludes_the_parent_path() {
+        for reference in [false, true] {
+            with_reference(reference, || {
+                let mut visited = Visited::new(256, 256);
+                for i in 0..64 {
+                    visited.insert(NodeIndex::new(i));
+                }
+                let prefix = visited.checkpoint();
+                for i in 64..128 {
+                    visited.insert(NodeIndex::new(i));
+                }
+                let left = visited.take_branch(&prefix);
+                for i in 128..192 {
+                    visited.insert(NodeIndex::new(i));
+                }
+                assert!(!left.large_overlap(&visited, &prefix));
+                for i in 64..64 + SHARED_ARM_BUDGET {
+                    visited.insert(NodeIndex::new(i));
+                }
+                assert!(!left.large_overlap(&visited, &prefix));
+                visited.insert(NodeIndex::new(64 + SHARED_ARM_BUDGET));
+                assert!(left.large_overlap(&visited, &prefix));
+            });
+        }
+    }
+
+    #[test]
+    fn bounded_retry_counts_deferred_statements_once_per_copy() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        function.set_entry(entry);
+        let source = function.block_mut(entry).unwrap();
+        for _ in 0..600 {
+            source.push(call("observe"));
+        }
+        source.push(
+            If::new(ast::Global::from("test").into(), Block::default(), Block::default()).into(),
+        );
+        let marker = deferred(entry, &source[..source.len() - 1]).unwrap();
+        let mut output = Block::from(vec![marker.clone(), marker, source.last().unwrap().clone()]);
+        let deferred_size = region_size(&function, &output, true).unwrap();
+        assert!(deferred_size > 2_048);
+        assert!(region_size(&function, &output, false).unwrap() < 2_048);
+        fill_deferred(&mut output, &mut |node| function.block(node).unwrap().clone());
+        assert_eq!(output.len(), 1_201);
+        assert_eq!(Some(deferred_size), region_size(&function, &output, false));
+    }
+
+    #[test]
+    fn bounded_retry_replaces_an_expanded_tree_with_one_proven_traversal() {
+        let function = diamonds(80, true);
+        let analysis = Analysis::new(&function).unwrap();
+        let protected = FxHashSet::default();
+        let base = ast::current_local_id();
+        let mut builder = Builder::new(&function, &analysis, &protected);
+        let StructureAttempt::Structured(original) = build_complete_region(&mut builder) else {
+            panic!("expected a structured sequence")
+        };
+        let expected = original.to_string();
+        // Simulate nested paths that each emit the same continuation.
+        let mut expanded = original;
+        for _ in 0..2 {
+            let branch = If::new(ast::Literal::Boolean(true).into(), expanded.clone(), expanded);
+            expanded = Block::from(vec![branch.into()]);
+        }
+        let compact = try_compact_region(
+            &function, &protected, false, base, StructureAttempt::Structured(expanded),
+            [(&analysis, true, true)],
+        );
+        let StructureAttempt::Structured(compact) = compact else {
+            panic!("lost original structure")
+        };
+        assert_eq!(compact.to_string(), expected);
+    }
+
+    #[test]
+    fn bounded_retry_skips_unproven_regions_and_restores_rejected_local_ids() {
+        let function = diamonds(80, true);
+        let analysis = Analysis::new(&function).unwrap();
+        let protected = FxHashSet::default();
+        let base = ast::current_local_id();
+        let skip = std::iter::from_fn(|| panic!("unsafe result must not be retried"));
+        let reason = UnsafeStructureReason::CapturedLoopResultRef;
+        assert!(matches!(
+            try_compact_region(&function, &protected, false, base, StructureAttempt::Unsafe(reason), skip),
+            StructureAttempt::Unsafe(UnsafeStructureReason::CapturedLoopResultRef)
+        ));
+
+        let entry = *function.entry().as_ref().unwrap();
+        let mut large = function.deep_clone();
+        let block = large.block_mut(entry).unwrap();
+        block.0.splice(0..0, (0..1_200).map(|_| call("observe")));
+        let mut builder = Builder::new(&large, &analysis, &protected);
+        let original = build_complete_region(&mut builder);
+        let StructureAttempt::Structured(ref block) = original else {
+            panic!("expected original diamonds")
+        };
+        let before = block.to_string();
+        let _reserved = RcLocal::default();
+        let saved = ast::current_local_id();
+        let attempt = try_compact_region(
+            &large, &protected, false, base, original, [(&analysis, true, true)],
+        );
+        let StructureAttempt::Structured(block) = attempt else {
+            panic!("discarded original")
+        };
+        assert_eq!(ast::current_local_id(), saved);
+        assert_eq!(before, block.to_string());
+    }
+
+    #[test]
+    fn bounded_retry_does_not_change_disjoint_diamonds() {
+        let function = diamonds(SHARED_ARM_BUDGET + 1, true);
+        let StructureAttempt::Structured(block) = compare(&function, &FxHashSet::default()) else {
+            panic!("expected sequential diamonds to structure");
+        };
+        let printed = block.to_string();
+        assert_eq!(
+            printed.matches("inner_left(").count(),
+            SHARED_ARM_BUDGET + 1
+        );
+        assert_eq!(
+            printed.matches("inner_right(").count(),
+            SHARED_ARM_BUDGET + 1
+        );
+    }
+
+    fn call(name: &str) -> Statement {
+        ast::Call::new(ast::Global::from(name).into(), Vec::new()).into()
+    }
+
+    fn branch(function: &mut Function, node: NodeIndex, left: NodeIndex, right: NodeIndex) {
+        function.block_mut(node).unwrap().push(
+            If::new(ast::Global::from("condition").into(), Block::default(), Block::default()).into());
+        function.set_edges(node, vec![
+            (left, BlockEdge::new(BranchType::Then)),
+            (right, BlockEdge::new(BranchType::Else)),
+        ]);
+    }
+
+    fn diamonds(count: usize, nested: bool) -> Function {
+        let mut function = Function::new(0);
+        let mut header = function.new_block();
+        function.set_entry(header);
+        for _ in 0..count {
+            let left = function.new_block();
+            let right = function.new_block();
+            let join = function.new_block();
+            branch(&mut function, header, left, right);
+            if nested {
+                let inner_left = function.new_block();
+                let inner_right = function.new_block();
+                branch(&mut function, left, inner_left, inner_right);
+                for (node, name) in [(inner_left, "inner_left"), (inner_right, "inner_right")] {
+                    function.block_mut(node).unwrap().push(call(name));
+                    function.set_edges(node, vec![(join, BlockEdge::default())]);
+                }
+            } else {
+                function.block_mut(left).unwrap().push(call("left"));
+                function.set_edges(left, vec![(join, BlockEdge::default())]);
+            }
+            function.block_mut(right).unwrap().push(call("right"));
+            function.set_edges(right, vec![(join, BlockEdge::default())]);
+            header = join;
+        }
+        function.block_mut(header).unwrap().push(ast::Return::default().into());
+        function
+    }
+
+    #[test]
+    fn single_terminator_copy_preserves_output_origin_flags_and_closure_identity() {
+        type OriginView = Option<(Vec<ast::node_origins::Input>, bool, bool, Option<&'static str>, bool)>;
+        fn origin(value: Option<&ast::node_origins::Origin>) -> OriginView {
+            value.and_then(|origin| origin.0.as_ref()).map(|data| (
+                data.inputs.iter().map(|input| (**input).clone()).collect(),
+                data.inlined, data.cloned, data.synthesized, data.incomplete,
+            ))
+        }
+        fn inventory(block: &Block) -> (Vec<OriginView>, Vec<usize>) {
+            fn value(value: &RValue, origins: &mut Vec<OriginView>, closures: &mut Vec<usize>) {
+                origins.push(origin(ast::node_origins::value(value)));
+                if let RValue::Closure(closure) = value {
+                    closures.push(closure.function.0.as_ptr() as usize);
+                }
+                value.visit_rvalues(&mut |child| { value_visit(child, origins, closures); true });
+            }
+            fn value_visit(item: &RValue, origins: &mut Vec<OriginView>, closures: &mut Vec<usize>) {
+                value(item, origins, closures);
+            }
+            fn walk(block: &Block, origins: &mut Vec<OriginView>, closures: &mut Vec<usize>) {
+                for statement in block.iter() {
+                    origins.push(origin(ast::node_origins::statement(statement)));
+                    statement.visit_rvalues(&mut |item| { value(item, origins, closures); true });
+                    match statement {
+                        Statement::If(branch) => {
+                            walk(&branch.then_block.lock(), origins, closures);
+                            walk(&branch.else_block.lock(), origins, closures);
+                        }
+                        Statement::While(node) => walk(&node.block.lock(), origins, closures),
+                        Statement::Repeat(node) => walk(&node.block.lock(), origins, closures),
+                        Statement::GenericFor(node) => walk(&node.block.lock(), origins, closures),
+                        Statement::NumericFor(node) => walk(&node.block.lock(), origins, closures),
+                        _ => {}
+                    }
+                }
+            }
+            let mut origins = Vec::new();
+            let mut closures = Vec::new();
+            walk(block, &mut origins, &mut closures);
+            (origins, closures)
+        }
+        fn tag(serial: usize) -> ast::node_origins::Origin {
+            let mut origin = ast::node_origins::Origin::input(ast::node_origins::Input {
+                function: "clone-oracle".into(), block: serial / 8,
+                statement: serial % 8, value: Some(serial),
+            });
+            let data = origin.0.as_mut().unwrap();
+            data.inlined = serial % 2 == 0;
+            data.cloned = serial % 3 == 0;
+            data.incomplete = serial % 5 == 0;
+            data.synthesized = (serial % 7 == 0).then_some("test-origin");
+            origin
+        }
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) { REFERENCE_TERMINATOR_COPY.with(|flag| flag.set(self.0)); }
+        }
+        for count in [1, 8, 32] {
+            for nested in [false, true] {
+                let mut function = diamonds(count, nested);
+                let mut serial = 0;
+                for block in function.blocks_mut() {
+                    for statement in block.iter_mut() {
+                        if let Some(branch) = statement.as_if_mut() {
+                            branch.condition = ast::Call::new(ast::Global::from("guard").into(), vec![
+                                ast::Binary::new(ast::Global::from("current").into(),
+                                    Literal::String(b"expected".to_vec()).into(), ast::BinaryOperation::Equal).into(),
+                                ast::Closure { node_origin: Default::default(), function: Default::default(), upvalues: Vec::new() }.into(),
+                            ]).into();
+                        }
+                        if let Some(origin) = ast::node_origins::statement_mut(statement) {
+                            *origin = tag(serial); serial += 1;
+                        }
+                        statement.traverse_rvalues(&mut |value| {
+                            if let Some(origin) = ast::node_origins::value_mut(value) {
+                                *origin = tag(serial); serial += 1;
+                            }
+                        });
+                    }
+                }
+                let source = function.blocks().map(|(_, block)| inventory(block)).collect::<Vec<_>>();
+                let base = ast::current_local_id();
+                let expected = {
+                    let _restore = Restore(REFERENCE_TERMINATOR_COPY.with(|flag| flag.replace(true)));
+                    lift_attempt_borrowed_with_ignored_locals(&function, &FxHashSet::default())
+                };
+                let expected_end = ast::current_local_id();
+                ast::set_local_id_base(base);
+                let actual = lift_attempt_borrowed_with_ignored_locals(&function, &FxHashSet::default());
+                let (StructureAttempt::Structured(expected), StructureAttempt::Structured(actual)) = (expected, actual)
+                    else { panic!("condition-copy fixture must structure") };
+                assert_eq!(ast::current_local_id(), expected_end);
+                assert_eq!(actual.to_string(), expected.to_string());
+                assert_eq!(inventory(&actual), inventory(&expected));
+                assert_eq!(function.blocks().map(|(_, block)| inventory(block)).collect::<Vec<_>>(), source);
+            }
+        }
+    }
+
+    #[test]
+    fn sequential_diamonds_match_full_snapshots_with_linear_arm_work() {
+        for count in [128, 512, 2048] {
+            let function = diamonds(count, false);
+            let (result, copied, touched) = compare_with_work(&function, &FxHashSet::default());
+            let StructureAttempt::Structured(block) = result else { panic!("diamond chain must structure") };
+            assert_eq!(block.len(), count + 1);
+            assert!(copied >= count * count, "oracle must reproduce growing-prefix work");
+            assert!(touched <= 4 * count, "only arm-local visits may be copied/merged");
+        }
+    }
+
+    #[test]
+    fn nested_diamonds_and_random_cyclic_graphs_match_full_snapshots() {
+        assert!(matches!(compare(&diamonds(128, true), &FxHashSet::default()), StructureAttempt::Structured(_)));
+        for seed in 1..=192u64 {
+            let mut state = seed;
+            let mut random = |limit: usize| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((state >> 32) as usize) % limit
+            };
+            let mut function = Function::new(0);
+            let mut nodes: Vec<_> = (0..12).map(|_| function.new_block()).collect();
+            function.set_entry(nodes[0]);
+            function.remove_block(nodes[7]);
+            nodes.remove(7);
+            for &node in &nodes {
+                function.block_mut(node).unwrap().push(call("effect"));
+                match random(3) {
+                    0 => function.block_mut(node).unwrap().push(ast::Return::default().into()),
+                    1 => { function.set_edges(node, vec![(nodes[random(nodes.len())], BlockEdge::default())]); }
+                    _ => {
+                        let left = nodes[random(nodes.len())];
+                        let right = nodes[random(nodes.len())];
+                        branch(&mut function, node, left, right);
+                    }
+                }
+            }
+            compare(&function, &FxHashSet::default());
+        }
+    }
+
+    #[test]
+    fn failed_branch_attempt_restores_exact_coverage_before_retry() {
+        let mut function = diamonds(1, false);
+        let source = function.entry().unwrap();
+        let (then_edge, else_edge) = function.conditional_edges(source).unwrap();
+        let (left, right) = (then_edge.target(), else_edge.target());
+        let join = function.successor_blocks(left).next().unwrap();
+        let impossible_join = function.new_block();
+        let analysis = Analysis::new(&function).unwrap();
+        let condition = function.block(source).unwrap().last().unwrap().as_if().unwrap();
+        let run = |reference| with_reference(reference, || {
+            let protected = FxHashSet::default();
+            let mut builder = Builder::new(&function, &analysis, &protected);
+            builder.visited.insert(source);
+            let checkpoint = builder.visited.checkpoint();
+            assert!(builder.build_plain_conditional(source, condition, left, right, Some(impossible_join), false).is_none());
+            let failed: Vec<_> = function.graph().node_indices().filter(|node| builder.visited.contains(node)).collect();
+            builder.visited.restore(&checkpoint);
+            assert!(builder.visited.matches(&NodeSet::from_iter([source])));
+            let result = builder.build_plain_conditional(source, condition, left, right, Some(join), false).unwrap();
+            let retried: Vec<_> = function.graph().node_indices().filter(|node| builder.visited.contains(node)).collect();
+            (failed, retried, result.next, result.block.to_string())
+        });
+        assert_eq!(run(false), run(true));
+    }
+
+    #[test]
+    fn nested_checkpoint_deltas_match_hashsets_after_cancel_failure_and_union() {
+        fn next(state: &mut u64) -> usize {
+            *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (*state >> 32) as usize
+        }
+        fn add(left: &mut Visited, right: &mut Visited, state: &mut u64) {
+            let node = NodeIndex::new(next(state) % 64);
+            let inserted = left.insert(node);
+            assert_eq!(inserted, right.insert(node));
+            if inserted && next(state) % 4 == 0 {
+                left.undo_insert(node);
+                right.undo_insert(node);
+            }
+        }
+        fn walk(left: &mut Visited, right: &mut Visited, state: &mut u64, depth: usize) {
+            let a = left.checkpoint();
+            let b = right.checkpoint();
+            for _ in 0..4 { add(left, right, state); }
+            if depth != 0 { walk(left, right, state, depth - 1); }
+            match next(state) % 3 {
+                0 => { left.restore(&a); right.restore(&b); }
+                1 => {
+                    let a = left.take_branch(&a);
+                    let b = right.take_branch(&b);
+                    for _ in 0..4 { add(left, right, state); }
+                    if depth != 0 { walk(left, right, state, depth - 1); }
+                    left.merge(a);
+                    right.merge(b);
+                }
+                _ => {}
+            }
+            for index in 0..64 {
+                let node = NodeIndex::new(index);
+                assert_eq!(left.contains(&node), right.contains(&node));
+            }
+        }
+        for mut seed in 1..=192 {
+            let mut actual = with_reference(false, || Visited::new(64, 64));
+            let mut reference = with_reference(true, || Visited::new(64, 64));
+            walk(&mut actual, &mut reference, &mut seed, 5);
+        }
+    }
+}
 
 #[cfg(test)]
 thread_local! {
     static REFERENCE_TERMINATOR_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Copy the condition once while keeping nested block/closure identities
-/// shallow, as required by the normal AST Clone contract. Copying a whole
-/// Statement first and then its If payload only duplicated the same tree.
-fn copy_if_terminator(statement: &Statement) -> Option<If> {
+/// Control owned by the surrounding region is emitted separately. A
+/// loop prefix qualifies only if its marker is the final statement.
+fn deferred_prefix_len(block: &Block) -> usize {
+    block.len() - usize::from(matches!(
+        block.last(), Some(Statement::If(_) | Statement::NumForInit(_) | Statement::GenericForInit(_))
+    ))
+}
+
+/// What stands for a block's ordinary statements: a label, or a
+/// `goto` when they end in a return. Structured code holds neither otherwise.
+fn deferred(node: NodeIndex, statements: &[Statement]) -> Option<Statement> {
+    let label = || ast::Label(node.index().to_string());
+    match statements.last()? {
+        Statement::Return(_) => Some(ast::Goto::new(label()).into()),
+        _ => Some(label().into()),
+    }
+}
+
+/// The block `statement` defers.
+fn deferred_node(statement: &Statement) -> Option<NodeIndex> {
+    match statement {
+        Statement::Goto(ast::Goto(label)) | Statement::Label(label) => Some(NodeIndex::new(label.0.parse().unwrap())),
+        _ => None,
+    }
+}
+
+/// Calls `visit` on each block of an `if` in `block`, at any depth, then on
+/// `block`.
+fn each_arm(block: &mut Block, visit: &mut impl FnMut(&mut Block)) {
+    for statement in block.iter_mut() {
+        if let Statement::If(branch) = statement {
+            each_arm(&mut branch.then_block.lock(), visit);
+            each_arm(&mut branch.else_block.lock(), visit);
+        }
+    }
+    visit(block);
+}
+
+/// Puts the statements of each deferred block, taken by `take`, in its place.
+fn fill_deferred(block: &mut Block, take: &mut impl FnMut(NodeIndex) -> Block) {
+    let mut statements = |node| {
+        let mut block = take(node);
+        let end = deferred_prefix_len(&block);
+        block.truncate(end);
+        block.0
+    };
+    each_arm(block, &mut |block| {
+        if let [only] = &block[..] && let Some(node) = deferred_node(only) {
+            block.0 = statements(node);
+        } else if let Some(first) = block.iter().position(|statement| deferred_node(statement).is_some()) {
+            for statement in block.0.split_off(first) {
+                match deferred_node(&statement) {
+                    Some(node) => block.extend(statements(node)),
+                    None => block.push(statement),
+                }
+            }
+        }
+    });
+}
+
+/// Every local `block` reads or writes, nested blocks included.
+fn collect_locals(block: &Block, found: &mut FxHashSet<RcLocal>) {
+    for statement in &block.0 {
+        statement.visit_local_reads(&mut |local| { found.insert(local.clone()); true });
+        statement.visit_local_writes(&mut |local| { found.insert(local.clone()); true });
+        ast::functions::child_blocks(statement, &mut |child| collect_locals(child, found));
+    }
+}
+
+/// The `if` ending a block. Its builder copies the condition once, keeping
+/// nested block/closure identities shallow, as required by the normal AST
+/// Clone contract.
+fn if_terminator(statement: &Statement) -> Option<std::borrow::Cow<'_, If>> {
     #[cfg(test)]
     if REFERENCE_TERMINATOR_COPY.with(std::cell::Cell::get) {
         let statement = statement.clone();
-        return statement.as_if().cloned();
+        return statement.as_if().cloned().map(std::borrow::Cow::Owned);
     }
-    statement.as_if().cloned()
+    statement.as_if().map(std::borrow::Cow::Borrowed)
 }
 
 struct Builder<'a> {
     function: &'a Function,
     analysis: &'a Analysis,
     visited: Visited,
+    arm_copies: ArmCopies,
+    growth: growth::Growth,
     rewrite: FxHashMap<RcLocal, RcLocal>,
-    protected_locals: FxHashSet<RcLocal>,
+    protected_locals: &'a FxHashSet<RcLocal>,
     unsafe_reason: Option<UnsafeStructureReason>,
     /// Structure a tail shared by both arms of a conditional once, after the
     /// `if`, instead of once per arm.  Disabled on the retry pass so the
     /// readability optimization can never turn a structurable function into
     /// an unsupported one.
     allow_shared_tail: bool,
+    /// Also build the plainer shapes kept for functions nothing else
+    /// structures: a `for` loop's exhaustion region
+    /// ([`Self::may_build_exhaustion_region`]), which may repeat code other
+    /// paths reach too, and arms that export one result each.
+    last_resort: bool,
+    /// Build a conditional whose arms share code before their join as a loop
+    /// that runs once, its `break`s leading to the join.
+    one_pass: bool,
     /// Joins of the shared-tail conditionals being built, innermost last.
     /// Such a join is emitted once after its `if`, so a nested conditional
     /// may target it as a guard even when it is a small terminal.
@@ -2725,13 +4275,108 @@ struct Builder<'a> {
     /// The blocks each local occurs in (nested statements included), for
     /// `copied_cell_renames`; built on first use.
     local_blocks: OnceCell<FxHashMap<RcLocal, FxHashSet<NodeIndex>>>,
+    /// Outside loops, stand [`Deferred`] blocks in for copies of their
+    /// statements. Nothing reads those statements there.
+    defer: bool,
+    /// How many loops are being built.
+    open_loops: usize,
+    /// Blocks this attempt may still walk. A conditional with no join walks
+    /// the code both arms reach once per arm, so a chain of them doubles its
+    /// walk at every link (#10); past the budget the attempt is refused.
+    steps_left: usize,
+    /// Conditional roots where [`Self::build_topological_dag_diamond`] has
+    /// already run in this attempt, preventing redundant retries.
+    dag_tried: FxHashSet<NodeIndex>,
+    /// Conditional roots that previously needed topological DAG linearization
+    /// in this attempt (`bool` = whether `split_all_multipred` was required),
+    /// letting rolled-back parents re-enter them without repeating backtracking.
+    dag_hint: FxHashMap<NodeIndex, bool>,
+    /// Per-attempt conditional visit counter under `last_resort`; once a node
+    /// is re-entered repeatedly due to enclosing backtracking, switch straight
+    /// to topological DAG linearization instead of duplicating retries.
+    cond_visits: FxHashMap<NodeIndex, u16>,
+    /// Remaining one-time fuel top-ups granted to the DAG fallback so nested
+    /// retries remain strictly bounded.
+    dag_refills_left: usize,
+    /// Generation-stamped reachability scratch reused across `shared_tail_join`
+    /// queries to avoid per-candidate `FxHashSet` allocations.
+    tail_scratch: std::cell::RefCell<SharedTailScratch>,
+}
+
+#[derive(Default)]
+struct SharedTailScratch {
+    gen_all: u32,
+    then_all: Vec<u32>,
+    else_all: Vec<u32>,
+    gen_pre: u32,
+    pre_then: Vec<u32>,
+    pre_else: Vec<u32>,
+    gen_post: u32,
+    post: Vec<u32>,
+    gen_viable: u32,
+    viable: Vec<u32>,
+    work: Vec<NodeIndex>,
+    common: Vec<NodeIndex>,
+    pre_then_nodes: Vec<NodeIndex>,
+    pre_else_nodes: Vec<NodeIndex>,
+}
+
+impl SharedTailScratch {
+    fn ensure_len(&mut self, len: usize) {
+        if self.then_all.len() < len {
+            self.then_all.resize(len, 0);
+            self.else_all.resize(len, 0);
+            self.pre_then.resize(len, 0);
+            self.pre_else.resize(len, 0);
+            self.post.resize(len, 0);
+            self.viable.resize(len, 0);
+        }
+    }
+
+    fn next_all(&mut self) -> u32 {
+        self.gen_all = self.gen_all.wrapping_add(1);
+        if self.gen_all == 0 {
+            self.then_all.fill(0);
+            self.else_all.fill(0);
+            self.gen_all = 1;
+        }
+        self.gen_all
+    }
+
+    fn next_pre(&mut self) -> u32 {
+        self.gen_pre = self.gen_pre.wrapping_add(1);
+        if self.gen_pre == 0 {
+            self.pre_then.fill(0);
+            self.pre_else.fill(0);
+            self.gen_pre = 1;
+        }
+        self.gen_pre
+    }
+
+    fn next_post(&mut self) -> u32 {
+        self.gen_post = self.gen_post.wrapping_add(1);
+        if self.gen_post == 0 {
+            self.post.fill(0);
+            self.gen_post = 1;
+        }
+        self.gen_post
+    }
+
+    fn next_viable(&mut self) -> u32 {
+        self.gen_viable = self.gen_viable.wrapping_add(1);
+        if self.gen_viable == 0 {
+            self.viable.fill(0);
+            self.gen_viable = 1;
+        }
+        self.gen_viable
+    }
 }
 
 impl<'a> Builder<'a> {
     fn new(
         function: &'a Function,
         analysis: &'a Analysis,
-        protected_locals: FxHashSet<RcLocal>,
+        protected_locals: &'a FxHashSet<RcLocal>,
     ) -> Self {
         let suffix_unsafe_reason = analysis
             .loops_by_init
@@ -2746,6 +4391,8 @@ impl<'a> Builder<'a> {
                     .iter()
                     .skip(marker + 1)
                     .filter(|statement| !is_ignorable(statement));
+                // No code crosses the iterator evaluation.
+                suffix.clone().next()?;
                 if suffix
                     .clone()
                     .any(|statement| !is_reorderable_for_init_suffix(statement))
@@ -2762,9 +4409,7 @@ impl<'a> Builder<'a> {
                     analysis.ref_captured_locals_before_init(function, info.init);
                 if suffix.clone().any(|statement| {
                     statement
-                        .values_written()
-                        .into_iter()
-                        .any(|written| pre_init_captures.contains(written))
+                        .any_local_write(&mut |written| pre_init_captures.contains(written))
                 }) {
                     return Some(UnsafeStructureReason::CapturedCellReorder);
                 }
@@ -2777,16 +4422,19 @@ impl<'a> Builder<'a> {
                         });
                 if suffix.clone().any(|statement| {
                     statement
-                        .values_written()
-                        .into_iter()
-                        .any(|written| right_captures.contains(written))
+                        .any_local_write(&mut |written| right_captures.contains(written))
                 }) {
                     return Some(UnsafeStructureReason::CapturedCellReorder);
                 }
                 None
             });
+        let hides = analysis.nodes.iter().any(|node| {
+            function.block(*node).is_some_and(|block| block_hides_statements(block, function.may_hold_closures))
+                || function.edges(*node).any(|edge| !edge.weight().arguments.is_empty())
+        });
         let unsafe_reason = suffix_unsafe_reason
             .or_else(|| {
+                hides.then_some(())?;
                 analysis
                     .nodes
                     .iter()
@@ -2804,6 +4452,7 @@ impl<'a> Builder<'a> {
                     .then_some(UnsafeStructureReason::UnmodeledControl)
             })
             .or_else(|| {
+                hides.then_some(())?;
                 analysis
                     .nodes
                     .iter()
@@ -2826,8 +4475,50 @@ impl<'a> Builder<'a> {
             protected_locals,
             unsafe_reason,
             allow_shared_tail: true,
+            last_resort: false,
+            one_pass: false,
             shared_joins: Vec::new(),
             local_blocks: OnceCell::new(),
+            defer: false,
+            open_loops: 0,
+            arm_copies: ArmCopies::Observe,
+            growth: growth::Growth::new(analysis.nodes.len()),
+            steps_left: analysis.nodes.len().saturating_mul(64).max(1 << 14),
+            dag_tried: FxHashSet::default(),
+            dag_hint: FxHashMap::default(),
+            cond_visits: FxHashMap::default(),
+            dag_refills_left: 256,
+            tail_scratch: std::cell::RefCell::new(SharedTailScratch::default()),
+        }
+    }
+
+    fn allow_arm_copy(&mut self, then_arm: &VisitedBranch, prefix: &VisitCheckpoint) -> bool {
+        if self.arm_copies == ArmCopies::LargeOverlap
+            || !then_arm.large_overlap(&self.visited, prefix)
+        {
+            return true;
+        }
+        if self.arm_copies == ArmCopies::Bounded {
+            return false;
+        }
+        self.arm_copies = ArmCopies::LargeOverlap;
+        true
+    }
+
+    /// Ordinary outer loop setup is in the caller's path. A re-entry
+    /// wrapper inspects and moves individual statements, and nested
+    /// loops can still rewrite locals, so keep those prefixes concrete.
+    fn loop_prefix(&self, info: &LoopInfo, block: &Block, marker: usize, defer: bool, extra: usize) -> Block {
+        let prefix = &block[..marker];
+        if defer && marker + 1 == block.len() && !prefix.is_empty() {
+            debug_assert_eq!(deferred_prefix_len(block), marker);
+            let mut output = Block(Vec::with_capacity(1 + extra));
+            output.extend(deferred(info.init, prefix));
+            output
+        } else {
+            let mut output = Block(Vec::with_capacity(marker + extra));
+            output.extend(prefix.iter().cloned().map(|statement| self.rewrite_statement(statement)));
+            output
         }
     }
 
@@ -2887,7 +4578,19 @@ impl<'a> Builder<'a> {
         None
     }
 
+    /// Appends `statements`, all of `node`'s but a final `if`.
+    fn copy_statements(&self, node: NodeIndex, statements: &[Statement], context: Option<&LoopContext<'_>>, output: &mut Block) {
+        if self.defer && context.is_none() && self.open_loops == 0 && self.rewrite.is_empty() {
+            output.extend(deferred(node, statements));
+        } else {
+            output.extend(statements.iter().cloned().map(|statement| self.rewrite_statement(statement)));
+        }
+    }
+
     fn rewrite_statement(&self, mut statement: Statement) -> Statement {
+        if self.rewrite.is_empty() {
+            return statement;
+        }
         for local in statement.values_read_mut() {
             if let Some(replacement) = self.rewrite.get(local) {
                 *local = replacement.clone();
@@ -2901,13 +4604,8 @@ impl<'a> Builder<'a> {
         statement
     }
 
-    fn rewrite_rvalue(&self, mut value: RValue) -> RValue {
-        for local in value.values_read_mut() {
-            if let Some(replacement) = self.rewrite.get(local) {
-                *local = replacement.clone();
-            }
-        }
-        value
+    fn rewrite_rvalue(&self, value: RValue) -> RValue {
+        self.rewrite_rvalue_with(value, &self.rewrite)
     }
 
     /// Reconcile rewrite maps after two conditional arms.  A nested loop may
@@ -3002,19 +4700,16 @@ impl<'a> Builder<'a> {
             // that cannot execute the assignment, and could append it after a
             // terminal statement.  The caller rejects this mixed-port rewrite
             // before constructing the conditional.
-            if !both_arms_reach_continuation {
-                return None;
-            }
             let used_after = self.analysis.liveness(self.function).live_in(join, &key);
             if !used_after {
                 continue;
             }
+            if !both_arms_reach_continuation {
+                return None;
+            }
             match (then_value, else_value) {
                 (Some(export), None) if !base.contains_key(&key) => {
-                    if !then_block
-                        .iter()
-                        .any(|statement| Self::is_nil_assignment(statement, &export))
-                    {
+                    if !Self::assigns_nil(then_block, &export) {
                         return None;
                     }
                     insert_before_terminal(
@@ -3028,10 +4723,7 @@ impl<'a> Builder<'a> {
                     else_map.insert(key, export);
                 }
                 (None, Some(export)) if !base.contains_key(&key) => {
-                    if !else_block
-                        .iter()
-                        .any(|statement| Self::is_nil_assignment(statement, &export))
-                    {
+                    if !Self::assigns_nil(else_block, &export) {
                         return None;
                     }
                     insert_before_terminal(
@@ -3044,10 +4736,95 @@ impl<'a> Builder<'a> {
                     );
                     then_map.insert(key, export);
                 }
+                // A loop in each arm carries the result out in an export of
+                // its own: both store it back into the result they share.
+                (Some(then_export), Some(else_export)) if self.last_resort && !base.contains_key(&key) => {
+                    for (block, export) in [(&mut *then_block, then_export), (&mut *else_block, else_export)] {
+                        insert_before_terminal(
+                            block,
+                            Assign::new(vec![LValue::Local(key.clone())], vec![RValue::Local(export)]).into(),
+                        );
+                    }
+                    then_map.remove(&key);
+                    else_map.remove(&key);
+                }
                 _ => return None,
             }
         }
         Some(())
+    }
+
+    /// Whether the code from `normal_exit` to the join, which a `break` skips
+    /// (the rest of an inlined helper whose loop returned), may run under a
+    /// flag after the loop however it branches or loops. It must read no
+    /// iteration value it did not store itself: the VM's results are not
+    /// defined on exhaustion. The walk that builds it proves the rest.
+    fn may_build_exhaustion_region(&self, info: &LoopInfo, results: &[RcLocal]) -> bool {
+        self.last_resort
+            && info.normal_exit != info.join
+            && info.normal_exit != info.body_entry
+            && !info.nodes.contains(&info.normal_exit)
+            && !results.iter().any(|result| self.analysis.liveness(self.function).live_in(info.normal_exit, result))
+    }
+
+    /// The code [`Self::may_build_exhaustion_region`] allowed, for the `if`
+    /// that runs it after the loop. A loop inside it may carry a result out in an
+    /// export of its own; the paths around the region store the result
+    /// itself, so it is stored back where the join reads it.
+    fn build_exhaustion_region(&mut self, info: &LoopInfo, outer: Option<&LoopContext<'_>>) -> Option<Block> {
+        self.build_exit_region_from(info.normal_exit, info, outer)
+    }
+
+    fn build_exit_region_from(
+        &mut self,
+        start: NodeIndex,
+        info: &LoopInfo,
+        outer: Option<&LoopContext<'_>>,
+    ) -> Option<Block> {
+        if let Some(outer) = outer
+            && let Some((selector, targets)) = &outer.exit_dispatch
+            && let Some(&(_, code)) = targets.iter().find(|&&(t, _)| t == start)
+        {
+            return Some(Block::from(vec![
+                Assign::new(
+                    vec![LValue::Local(selector.clone())],
+                    vec![Literal::Number(code as f64).into()],
+                )
+                .into(),
+                Statement::Break(ast::Break {}),
+            ]));
+        }
+        let base_rewrite = self.rewrite.clone();
+        let region = self.build_path(start, Some(info.join), outer)?;
+        // A `return` of an inlined helper out of two loops meets the code
+        // after both; running out of the inner one goes on with the outer.
+        let continues = outer.map(|outer| outer.info.header).filter(|&header| header != info.join && region.next == Some(header));
+        let breaks_outer = outer.is_some_and(|outer| outer.info.join != info.join && region.next == Some(outer.info.join) && block_ends_terminal(&region.block));
+        if region.next.is_some_and(|next| next != info.join && continues.is_none() && !breaks_outer) {
+            return None;
+        }
+        let mut block = region.block;
+        let exported = std::mem::replace(&mut self.rewrite, base_rewrite);
+        if let Some(header) = continues {
+            if exported.iter().any(|(local, export)| self.rewrite.get(local) != Some(export)
+                && self.analysis.liveness(self.function).live_in(header, local))
+            {
+                return None;
+            }
+            if !block_ends_terminal(&block) {
+                block.push(Statement::Continue(ast::Continue {}));
+            }
+            return Some(block);
+        }
+        if region.next == Some(info.join) {
+            for (local, export) in exported.into_iter().sorted_by_key(|(local, _)| local.stable_id()) {
+                let stored = self.rewrite.get(&local).unwrap_or(&local);
+                if *stored != export && self.analysis.liveness(self.function).live_in(info.join, &local) {
+                    block.push(Assign::new(vec![LValue::Local(stored.clone())], vec![RValue::Local(export)]).into());
+                }
+            }
+        }
+        Some(block)
     }
 
     fn exports_for(&self, info: &LoopInfo) -> Vec<(RcLocal, RcLocal)> {
@@ -3060,31 +4837,24 @@ impl<'a> Builder<'a> {
         results
             .iter()
             .filter(|local| {
-                self.analysis.proof_nodes(self.function, [local.stable_id()], PROOF_READ | PROOF_CAPTURE).iter().any(|node| {
-                    if info.nodes.contains(node) {
-                        return false;
-                    }
-                    let read_in_block = self.function.block(*node).is_some_and(|block| {
-                        block.iter().any(|statement| {
-                            statement
-                                .values_read()
-                                .into_iter()
-                                .any(|read| read == *local)
-                                || statement_captures_any(statement, std::slice::from_ref(*local))
-                        })
-                    });
-                    let read_on_edge = self.function.edges(*node).any(|edge| {
-                        edge.weight().arguments.iter().any(|(_, value)| {
-                            value.values_read().into_iter().any(|read| read == *local)
-                                || rvalue_captures_any(value, std::slice::from_ref(*local))
-                        })
-                    });
-                    read_in_block || read_on_edge
-                })
+                self.analysis.proof_nodes(self.function, [local.stable_id()], PROOF_READ).iter().any(|node| {
+                    !info.nodes.contains(node)
+                        && (self.function.block(*node).is_some_and(|block| {
+                            block.iter().any(|statement| statement.any_local_read(&mut |read| read == *local))
+                        }) || self.function.edges(*node).any(|edge| {
+                            edge.weight().arguments.iter().any(|(_, value)| value.any_local_read(&mut |read| read == *local))
+                        }))
+                }) || self.analysis.captured_in(self.function, std::slice::from_ref(*local), true, |node| !info.nodes.contains(&node))
             })
             .cloned()
             .map(|local| (local, RcLocal::default()))
             .collect()
+    }
+
+    /// Whether a loop of `block`, or of an arm of its conditionals, starts `export` at nil.
+    fn assigns_nil(block: &Block, export: &RcLocal) -> bool {
+        block.iter().any(|statement| Self::is_nil_assignment(statement, export) || matches!(statement, Statement::If(nested)
+            if Self::assigns_nil(&nested.then_block.lock(), export) || Self::assigns_nil(&nested.else_block.lock(), export)))
     }
 
     fn is_nil_assignment(statement: &Statement, local: &RcLocal) -> bool {
@@ -3315,16 +5085,19 @@ impl<'a> Builder<'a> {
                 // value that a bypass arm must preserve.  Writes after the
                 // loop (other than the proven nil exhaustion adapter) remain
                 // unsafe because they would alter the exported iteration
-                // result before the common continuation.
-                if pre_init_nodes.contains(node) {
+                // result before the common continuation. A later loop's own
+                // result is one even where an enclosing back edge leads here.
+                if pre_init_nodes.contains(node)
+                    && !(self.analysis.dominators.dominates(info.init, *node)
+                        && (self.analysis.loops_by_header.contains_key(node)
+                            || self.analysis.numeric_loops_by_header.contains_key(node)))
+                {
                     return false;
                 }
                 self.function.block(*node).is_some_and(|block| {
                     block.iter().any(|statement| {
                         if !statement
-                            .values_written()
-                            .into_iter()
-                            .any(|written| written == local)
+                            .any_local_write(&mut |written| written == local)
                         {
                             return false;
                         }
@@ -3367,9 +5140,7 @@ impl<'a> Builder<'a> {
                     let block_write = self.function.block(*node).is_some_and(|block| {
                         block.iter().any(|statement| {
                             statement
-                                .values_written()
-                                .into_iter()
-                                .any(|written| written == result)
+                                .any_local_write(&mut |written| written == result)
                         })
                     });
                     let edge_write = self.function.edges(*node).any(|edge| {
@@ -3446,17 +5217,15 @@ impl<'a> Builder<'a> {
                 }
                 self.function.block(*node).is_some_and(|block| {
                     block.iter().any(|statement| {
-                        statement.values_read().into_iter().any(|read| read == result)
+                        statement.any_local_read(&mut |read| read == result)
                             || statement
-                                .values_written()
-                                .into_iter()
-                                .any(|written| written == result)
+                                .any_local_write(&mut |written| written == result)
                             || statement_captures_any(statement, std::slice::from_ref(result))
                     })
                 }) || self.function.edges(*node).any(|edge| {
                     edge.weight().arguments.iter().any(|(destination, value)| {
                         destination == result
-                            || value.values_read().into_iter().any(|read| read == result)
+                            || value.any_local_read(&mut |read| read == result)
                             || rvalue_captures_any(value, std::slice::from_ref(result))
                     })
                 })
@@ -3465,21 +5234,32 @@ impl<'a> Builder<'a> {
     }
 
     fn has_unsafe_captured_result_escape(&self, info: &LoopInfo) -> bool {
-        self.analysis.proof_nodes(self.function, info.res_locals.iter().map(RcLocal::stable_id), PROOF_CAPTURE).iter().any(|node| {
-            if info.nodes.contains(node) {
-                return false;
-            }
-            self.function.block(*node).is_some_and(|block| {
-                block
-                    .iter()
-                    .any(|statement| statement_captures_any(statement, &info.res_locals))
-            }) || self.function.edges(*node).any(|edge| {
-                edge.weight()
-                    .arguments
-                    .iter()
-                    .any(|(_, value)| rvalue_captures_any(value, &info.res_locals))
+        self.analysis.captured_in(self.function, &info.res_locals, true, |node| !info.nodes.contains(&node))
+    }
+
+    /// Whether each iteration of the `outer` loop has its own results: no
+    /// value or cell of one outlives it, so a closure that copied a result
+    /// after this loop keeps the copy when the next iteration runs it again.
+    fn results_start_anew(&self, info: &LoopInfo, outer: &LoopContext<'_>) -> bool {
+        let results = &info.res_locals;
+        // `proof_nodes` gives candidates; each is checked here.
+        self.analysis.proof_nodes(self.function, results.iter().map(RcLocal::stable_id), PROOF_READ | PROOF_WRITE | PROOF_CAPTURE)
+            .iter().all(|node| {
+                let inside = outer.info.nodes.contains(node);
+                self.function.block(*node).is_none_or(|block| block.iter().all(|statement| if inside {
+                    !statement_has_ref_capture_of(statement, results)
+                } else {
+                    !statement.values().into_iter().any(|local| results.contains(local)) && !statement_captures_any(statement, results)
+                })) && self.function.edges(*node).all(|edge| edge.weight().arguments.iter().all(|(destination, value)| if inside {
+                    !rvalue_has_ref_capture_of(value, results)
+                } else {
+                    !results.contains(destination) && !value.any_local_read(&mut |read| results.contains(read))
+                        && !rvalue_captures_any(value, results)
+                }))
             })
-        })
+            && !results.iter().any(|result| {
+                [outer.info.header, info.init].iter().any(|&node| self.analysis.liveness(self.function).live_in(node, result))
+            })
     }
 
     fn has_unsafe_pre_init_result_capture(
@@ -3538,12 +5318,22 @@ impl<'a> Builder<'a> {
                 self.function.block(*node).is_some_and(|block| {
                     let writes_result = *node == info.init
                         && block.iter().skip(init_index + 1).any(|statement| {
-                            statement.values_written().into_iter()
-                                .any(|local| info.res_locals.contains(local))
+                            statement.any_local_write(&mut |local| info.res_locals.contains(local))
                         });
-                    let mut captures = FxHashSet::default();
-                    collect_block_captures_with_seen(block, &mut captures, &mut FxHashSet::default());
-                    writes_result || info.res_locals.iter().any(|result| captures.contains(result))
+                    writes_result || {
+                        let captures = self.analysis.block_captures(*node, block);
+                        let kept = info.res_locals.iter().any(|result| captures.contains(result));
+                        // MEDAL_CHECK_CAPTURES: the answer from a block read
+                        // again, bodies published since included, is the same.
+                        if ast::env_flag!("MEDAL_CHECK_CAPTURES") {
+                            let mut fresh = FxHashSet::default();
+                            collect_block_captures_with_seen(block, &mut fresh, &mut FxHashSet::default());
+                            if info.res_locals.iter().any(|result| fresh.contains(result)) != kept {
+                                eprintln!("CAPTURE ANSWER DIFFERS at a kept block: kept {kept}");
+                            }
+                        }
+                        kept
+                    }
                 }) || (node != &info.init
                     && self.function.edges(*node).any(|edge| {
                         edge.weight().arguments.iter().any(|(_, value)| {
@@ -3602,8 +5392,7 @@ impl<'a> Builder<'a> {
             self.function.block(*node).is_some_and(|block| {
                 let writes_result = *node == info.init
                     && block.iter().skip(init_index + 1).any(|statement| {
-                        statement.values_written().into_iter()
-                            .any(|local| info.res_locals.contains(local))
+                        statement.any_local_write(&mut |local| info.res_locals.contains(local))
                     });
                 let mut captures = FxHashSet::default();
                 collect_block_captures_with_seen(block, &mut captures, &mut FxHashSet::default());
@@ -3635,7 +5424,7 @@ impl<'a> Builder<'a> {
             && store.left.len() == 1
             && store.right.len() == 1
             && store.left[0].as_local() == Some(self.rewrite.get(result).unwrap_or(result))
-            && !store.right[0].values_read().into_iter().any(|read| read == result)
+            && !store.right[0].any_local_read(&mut |read| read == result)
         {
             store.left[0] = LValue::Local(export.clone());
         } else {
@@ -3730,6 +5519,9 @@ impl<'a> Builder<'a> {
         mut value: RValue,
         rewrite: &FxHashMap<RcLocal, RcLocal>,
     ) -> RValue {
+        if rewrite.is_empty() {
+            return value;
+        }
         for local in value.values_read_mut() {
             if let Some(replacement) = rewrite.get(local) {
                 *local = replacement.clone();
@@ -3743,7 +5535,7 @@ impl<'a> Builder<'a> {
     /// hidden iterator state or exhaustion result to export.  We therefore
     /// reuse the typed exit handling while keeping the proof deliberately
     /// narrow (one init edge, one reducible body, and no post-prep suffix).
-    fn build_numeric_loop(&mut self, info: &LoopInfo) -> Option<PathResult> {
+    fn build_numeric_loop(&mut self, info: &LoopInfo, outer: Option<&LoopContext<'_>>, defer_init: bool) -> Option<PathResult> {
         let numeric = info.numeric.as_ref()?;
         if !self.visited.insert(info.init) {
             return None;
@@ -3752,18 +5544,10 @@ impl<'a> Builder<'a> {
         let init_index = init_block
             .iter()
             .position(|statement| statement.as_num_for_init().is_some())?;
-        let mut output: Block = init_block
-            .iter()
-            .take(init_index)
-            .cloned()
-            .map(|statement| self.rewrite_statement(statement))
-            .collect_vec()
-            .into();
-        let init_edges = self.function.edges(info.init).collect_vec();
-        if init_edges.len() != 1
-            || init_edges[0].target() != info.header
-            || init_edges[0].weight().branch_type != BranchType::Unconditional
-            || !init_edges[0].weight().arguments.is_empty()
+        let init_edge = self.function.edges(info.init).exactly_one().ok()?;
+        if init_edge.target() != info.header
+            || init_edge.weight().branch_type != BranchType::Unconditional
+            || !init_edge.weight().arguments.is_empty()
         {
             return None;
         }
@@ -3772,13 +5556,7 @@ impl<'a> Builder<'a> {
         // the hidden limit/step destinations, or a value changed while the
         // bounds are evaluated.  Until numeric tuple staging carries exact
         // ordering/provenance, a non-trivia suffix is therefore unsafe.
-        let numeric_suffix = init_block
-            .iter()
-            .skip(init_index + 1)
-            .filter(|statement| !is_ignorable(statement))
-            .cloned()
-            .collect_vec();
-        if !numeric_suffix.is_empty() {
+        if init_block[init_index + 1..].iter().any(|statement| !is_ignorable(statement)) {
             return self.reject_unsafe(UnsafeStructureReason::ForInitSuffixOrder);
         }
         if init_block
@@ -3811,13 +5589,11 @@ impl<'a> Builder<'a> {
             return None;
         }
         let header = self.function.block(info.header)?;
-        let header_prefix = header
+        let header_prefix = || header
             .iter()
             .take(header.len().saturating_sub(1))
-            .filter(|statement| !is_ignorable(statement))
-            .cloned()
-            .collect_vec();
-        if header_prefix.iter().any(|statement| {
+            .filter(|statement| !is_ignorable(statement));
+        if header_prefix().any(|statement| {
             !matches!(statement,
             Statement::Assign(assign) if !assign.prefix && !assign.parallel
                 && assign.left.len() == 1 && assign.right.len() == 1
@@ -3871,12 +5647,11 @@ impl<'a> Builder<'a> {
         // the start of each body and once on normal exhaustion.  The numeric
         // test itself cannot observe it.  Counter/limit/step accesses cannot
         // cross that test because they would see a different step value.
-        if header_prefix.iter().any(|statement| {
-            statement.values().into_iter().any(|local| {
-                local == &numeric.counter
-                    || local == &numeric.initial_counter
-                    || hidden_operands.contains(local)
-            })
+        let protocol = |local: &RcLocal| local == &numeric.counter
+            || local == &numeric.initial_counter || hidden_operands.contains(local);
+        if header_prefix().any(|statement| {
+            statement.any_local_read(&mut |local| protocol(local))
+                || statement.any_local_write(&mut |local| protocol(local))
         }) {
             return None;
         }
@@ -3885,23 +5660,16 @@ impl<'a> Builder<'a> {
         // the loop has freed): the source has no name for them. Outside the
         // loop a write is the initialization that stores them.
         let touches_hidden = |statement: &Statement, in_body: bool| {
-            let hidden = |locals: Vec<&RcLocal>| locals.into_iter().any(|local| hidden_operands.contains(local));
-            hidden(statement.values_read())
-                || (in_body && hidden(statement.values_written()))
-                || statement_captures_any(statement, &hidden_operands)
+            statement.any_local_read(&mut |local| hidden_operands.contains(local))
+                || (in_body && statement.any_local_write(&mut |local| hidden_operands.contains(local)))
         };
-        if self.function.blocks().filter(|(node, _)| *node != info.header).any(|(node, block)| {
-            let in_body = info.nodes.contains(&node);
-            block.iter().any(|statement| touches_hidden(statement, in_body))
-        }) {
+        if self.analysis.proof_nodes(self.function, hidden_operands.iter().map(RcLocal::stable_id),
+            PROOF_READ | PROOF_WRITE).iter().filter(|node| **node != info.header).any(|node| {
+            let in_body = info.nodes.contains(node);
+            self.function.block(*node).is_some_and(|block| block.iter().any(|statement| touches_hidden(statement, in_body)))
+        }) || self.analysis.captured_in(self.function, &hidden_operands, false, |node| node != info.header) {
             return None;
         }
-        output.extend(
-            numeric_suffix
-                .iter()
-                .cloned()
-                .map(|statement| self.rewrite_statement(statement)),
-        );
         // Luau inlines `return i` from inside a numeric `for` as a copy of
         // the counter into the call's result register and a jump past the
         // rest of the helper; the destructor coalesces that register with
@@ -3912,17 +5680,29 @@ impl<'a> Builder<'a> {
         // `nil` before the loop, written by every body `break`.
         let counter = numeric.counter.clone();
         let results = std::slice::from_ref(&counter);
-        let exports = self.result_exports(info, results);
+        let mut exports = self.result_exports(info, results);
         // The exhaustion path (FORNLOOP's exit, and FORNPREP's when the loop
         // never runs) may carry the rest of an inlined helper before the
         // join (`r = nil`, `print("miss"); r = -1`). It runs after the source
         // `for` only when no body `break` was taken, under a flag.
-        let normal_adapters = self.normal_adapter_nodes(info, results, &exports)?;
-        if !exports.is_empty() && !self.numeric_export_is_exact(info, &counter, &normal_adapters) {
-            self.trace_unsupported("numeric-counter-export", info.header, Some(info.join));
+        let plain = self.normal_adapter_nodes(info, results, &exports)
+            .filter(|adapters| exports.is_empty() || self.numeric_export_is_exact(info, &counter, adapters))
+            .and_then(|adapters| Some((self.exhaustion_adapter_output(&adapters, results, &exports)?, adapters)));
+        let exhaustion_region = plain.is_none();
+        if exhaustion_region
+            && !(self.may_build_exhaustion_region(info, results)
+                && (exports.is_empty() || self.counter_can_be_private(info, &counter)))
+        {
+            self.trace_unsupported("numeric-exhaustion-adapter", info.normal_exit, Some(info.join));
             return None;
         }
-        let adapter_output = self.exhaustion_adapter_output(&normal_adapters, results, &exports)?;
+        let (adapter_output, normal_adapters) = plain.unwrap_or_default();
+        // An exhaustion region may store the counter's register itself, so a
+        // `break` publishes a private counter to it.
+        let private_counter = (exhaustion_region && !exports.is_empty()).then(RcLocal::default);
+        if private_counter.is_some() {
+            exports = vec![(counter.clone(), counter.clone())];
+        }
         // Iterator operands are evaluated before entering the body.  Capture
         // their incoming rewrite environment now; a nested loop may publish
         // an export mapping while the body is structured, but that mapping
@@ -3930,12 +5710,15 @@ impl<'a> Builder<'a> {
         let initial = self.rewrite_rvalue(numeric.initial.clone());
         let limit = self.rewrite_rvalue(numeric.limit.clone());
         let step = self.rewrite_rvalue(numeric.step.clone());
-        let header_output: Block = header_prefix
-            .into_iter()
+        // Copy only the accepted prefix. Its rewrites are still the
+        // incoming ones, before exports from inside the body exist.
+        let mut output = self.loop_prefix(info, init_block, init_index, defer_init, 1 + exports.len());
+        let header_output: Block = header_prefix()
+            .cloned()
             .map(|statement| self.rewrite_statement(statement))
             .collect_vec()
             .into();
-        for (_, export) in &exports {
+        for (_, export) in exports.iter().filter(|_| !exhaustion_region) {
             output.push(Assign::new(vec![LValue::Local(export.clone())], vec![RValue::Literal(Literal::Nil)]).into());
         }
         // An adapter of trivia alone needs no guard; one with statements gets
@@ -3944,7 +5727,8 @@ impl<'a> Builder<'a> {
         let adapter_statements = normal_adapters.iter().any(|node| {
             self.function.block(*node).is_some_and(|block| block.iter().any(|statement| !is_ignorable(statement)))
         });
-        let exhaustion_flag = (!header_output.is_empty() || adapter_statements).then(RcLocal::default);
+        let exhaustion_flag =
+            (!header_output.is_empty() || adapter_statements || exhaustion_region).then(RcLocal::default);
         if let Some(flag) = &exhaustion_flag {
             output.push(
                 Assign::new(vec![LValue::Local(flag.clone())], vec![RValue::Literal(
@@ -3959,13 +5743,21 @@ impl<'a> Builder<'a> {
             exhaustion_flag: exhaustion_flag.clone(),
             shared_adapters: &normal_adapters,
             results,
-            adapter_entry: None,
+            // A bare `break` would run the header copies the region starts with.
+            adapter_entry: (exhaustion_region && header_output.is_empty()).then_some(info.normal_exit),
+            exit_dispatch: None,
         };
+        if let Some(private) = &private_counter {
+            self.rewrite.insert(counter.clone(), private.clone());
+        }
         let body_result = match self.build_path(info.body_entry, Some(info.header), Some(&context))
         {
             Some(result) => result,
             None => return None,
         };
+        if private_counter.is_some() {
+            self.rewrite.remove(&counter);
+        }
         if body_result.next != Some(info.header)
             && body_result.next != Some(info.join)
             && body_result.next.is_some()
@@ -3973,13 +5765,16 @@ impl<'a> Builder<'a> {
             return None;
         }
         let mut body = header_output.clone();
-        body.extend(body_result.block.0);
+        body.extend_block(body_result.block);
         strip_trailing_continues(&mut body);
         output
-            .push(ast::NumericFor::new(initial, limit, step, numeric.counter.clone(), body).into());
+            .push(ast::NumericFor::new(initial, limit, step, private_counter.unwrap_or(counter), body).into());
         if let Some(flag) = exhaustion_flag {
             let mut exhausted = header_output;
-            exhausted.extend(adapter_output.0);
+            exhausted.extend_block(adapter_output);
+            if exhaustion_region {
+                exhausted.extend_block(self.build_exhaustion_region(info, outer)?);
+            }
             if !exhausted.is_empty() {
                 output.push(If::new(RValue::Local(flag), exhausted, Block::default()).into());
             }
@@ -3987,12 +5782,31 @@ impl<'a> Builder<'a> {
         // A body break may share the exhaustion adapter; the break path has
         // then emitted it already (see the generic-for builder).
         self.visited.extend(normal_adapters);
-        for (local, export) in exports {
+        for (local, export) in exports.into_iter().filter(|_| !exhaustion_region) {
             self.rewrite.insert(local, export);
         }
         Some(PathResult {
             block: output,
             next: Some(info.join),
+        })
+    }
+
+    /// Whether no closure in the loop captures `counter` and no edge there
+    /// carries it, so a private counter can stand for it in the loop body.
+    fn counter_can_be_private(&self, info: &LoopInfo, counter: &RcLocal) -> bool {
+        let one = std::slice::from_ref(counter);
+        // `proof_nodes` gives candidates; each is checked here.
+        self.analysis.proof_nodes(self.function, [counter.stable_id()], PROOF_READ | PROOF_WRITE | PROOF_CAPTURE).iter().filter(|node| {
+            **node == info.init || info.nodes.contains(node)
+        }).all(|node| {
+            self.function.block(*node).is_none_or(|block| !block.iter().any(|statement| statement_captures_any(statement, one)))
+                && self.function.edges(*node).all(|edge| {
+                    edge.weight().arguments.iter().all(|(destination, value)| {
+                        destination != counter
+                            && !value.any_local_read(&mut |read| read == counter)
+                            && !rvalue_captures_any(value, one)
+                    })
+                })
         })
     }
 
@@ -4019,13 +5833,13 @@ impl<'a> Builder<'a> {
                 block.iter().all(|statement| {
                     !statement_captures_any(statement, one)
                         && (markers_and_adapters(node)
-                            || !statement.values_written().into_iter().any(|written| written == counter))
+                            || !statement.any_local_write(&mut |written| written == counter))
                 })
             });
             let edges_ok = self.function.edges(*node).all(|edge| {
                 edge.weight().arguments.iter().all(|(destination, value)| {
                     destination != counter
-                        && !value.values_read().into_iter().any(|read| read == counter)
+                        && !value.any_local_read(&mut |read| read == counter)
                         && !rvalue_captures_any(value, one)
                 })
             });
@@ -4038,8 +5852,8 @@ impl<'a> Builder<'a> {
                     let store = matches!(statement, Statement::Assign(assign)
                         if assign.left.len() == 1 && assign.right.len() == 1
                             && assign.left[0].as_local() == Some(counter));
-                    let reads = statement.values_read().into_iter().any(|read| read == counter);
-                    let writes = statement.values_written().into_iter().any(|written| written == counter);
+                    let reads = statement.any_local_read(&mut |read| read == counter);
+                    let writes = statement.any_local_write(&mut |written| written == counter);
                     if store && !reads {
                         stored = true;
                         true
@@ -4118,6 +5932,8 @@ impl<'a> Builder<'a> {
     /// `outer`: the loop this one is nested in, which owns the code after it.
     fn build_while_loop(&mut self, info: &LoopInfo, outer: Option<&LoopContext<'_>>) -> Option<PathResult> {
         if info.whole_header {
+            let attempt_visited = self.visited.checkpoint();
+            let attempt_rewrite = self.rewrite.clone();
             let context = LoopContext {
                 info,
                 exports: &[],
@@ -4125,13 +5941,26 @@ impl<'a> Builder<'a> {
                 shared_adapters: &[],
                 results: &[],
                 adapter_entry: None,
+                exit_dispatch: None,
             };
-            let result = self.build_path_inner_with_entry(
-                info.header,
-                Some(info.header),
-                Some(&context),
-                true,
-            )?;
+            let needs_ancestor_dispatch = self.last_resort
+                && info.join != info.header
+                && self.loop_needs_direct_dispatch(info, outer);
+            let Some(result) = (!needs_ancestor_dispatch)
+                .then(|| {
+                    self.build_path_inner_with_entry(
+                        info.header,
+                        Some(info.header),
+                        Some(&context),
+                        true,
+                    )
+                })
+                .flatten()
+            else {
+                self.visited.restore(&attempt_visited);
+                self.rewrite = attempt_rewrite;
+                return self.build_dispatched_while_loop(info, outer, None, Block::default());
+            };
             if result
                 .next
                 .is_some_and(|next| next != info.header && next != info.join)
@@ -4204,13 +6033,25 @@ impl<'a> Builder<'a> {
             shared_adapters: &[],
             results: &[],
             adapter_entry: None,
+            exit_dispatch: None,
         };
         let attempt_visited = self.visited.checkpoint();
         let attempt_rewrite = self.rewrite.clone();
-        let Some((normal_adapter, body_result)) = self.while_body_with_exit_adapter(&context) else {
+        let needs_ancestor_dispatch = self.last_resort
+            && info.join != info.header
+            && self.loop_needs_direct_dispatch(info, outer);
+        let Some((normal_adapter, body_result)) = (!needs_ancestor_dispatch)
+            .then(|| self.while_body_with_exit_adapter(&context))
+            .flatten()
+        else {
+            self.visited.restore(&attempt_visited);
+            self.rewrite = attempt_rewrite.clone();
+            if let Some(flagged) = self.build_flagged_while_loop(info, outer, rewritten_condition.clone(), prefix.clone()) {
+                return Some(flagged);
+            }
             self.visited.restore(&attempt_visited);
             self.rewrite = attempt_rewrite;
-            return self.build_flagged_while_loop(info, outer, rewritten_condition, prefix);
+            return self.build_dispatched_while_loop(info, outer, Some((condition, rewritten_condition)), prefix);
         };
         if body_result.next != Some(info.header)
             && body_result.next != Some(info.join)
@@ -4285,7 +6126,7 @@ impl<'a> Builder<'a> {
                 )
                 .into(),
             );
-            guarded.extend(body.0);
+            guarded.extend_block(body);
             body = guarded;
             loop_condition = Literal::Boolean(true).into();
             if !ends_with_break_test(&body) && let Some(ret) = self.join_return(info.join, info) {
@@ -4294,7 +6135,7 @@ impl<'a> Builder<'a> {
                 return Some(PathResult { block: output, next: None });
             }
         } else {
-            output.extend(prefix.0);
+            output.extend_block(prefix);
         }
         output.push(ast::While::new(loop_condition, body).into());
         Some(PathResult {
@@ -4366,6 +6207,7 @@ impl<'a> Builder<'a> {
             shared_adapters: &[],
             results: &[],
             adapter_entry: Some(info.normal_exit),
+            exit_dispatch: None,
         };
         let body_result = self.build_path(info.body_entry, Some(info.header), Some(&context))?;
         if body_result.next.is_some_and(|next| next != info.header && next != info.join) {
@@ -4379,10 +6221,7 @@ impl<'a> Builder<'a> {
         {
             return None;
         }
-        let adapter = self.build_path(info.normal_exit, Some(info.join), outer)?;
-        if adapter.next.is_some_and(|next| next != info.join) {
-            return None;
-        }
+        let adapter = self.build_exhaustion_region(info, outer)?;
         let mut body = body_result.block;
         strip_trailing_continues(&mut body);
         let mut output = Block::from(vec![
@@ -4397,17 +6236,500 @@ impl<'a> Builder<'a> {
                 Block::from(vec![Statement::Break(ast::Break {})]),
                 Block::default(),
             ).into());
-            guarded.extend(body.0);
+            guarded.extend_block(body);
             body = guarded;
             loop_condition = Literal::Boolean(true).into();
         } else {
-            output.extend(prefix.0);
+            output.extend_block(prefix);
         }
         output.push(ast::While::new(loop_condition, body).into());
-        output.push(If::new(RValue::Local(flag), adapter.block, Block::default()).into());
+        output.push(If::new(RValue::Local(flag), adapter, Block::default()).into());
         Some(PathResult {
             block: output,
             next: Some(info.join),
+        })
+    }
+
+    /// Generalize [`Self::build_flagged_while_loop`] to loops (including
+    /// `whole_header` loops) with multiple non-linear exit targets before
+    /// `info.join`. Each exiting edge records its target's selector before
+    /// `break`, keeping iteration-local reference captures inside the native
+    /// `while` body without falling back to a state-machine dispatcher.
+    fn is_outer_dispatch_target(target: NodeIndex, outer: Option<&LoopContext<'_>>) -> bool {
+        outer.is_some_and(|o| {
+            target == o.info.header
+                || o.exit_dispatch
+                    .as_ref()
+                    .is_some_and(|(_, ts)| ts.iter().any(|&(dt, _)| dt == target))
+        })
+    }
+
+    fn loop_needs_direct_dispatch(&self, info: &LoopInfo, outer: Option<&LoopContext<'_>>) -> bool {
+        let mut ext_non_ret = FxHashSet::default();
+        for &node in &info.nodes {
+            for target in self.function.successor_blocks(node) {
+                if info.nodes.contains(&target) || target == info.join {
+                    continue;
+                }
+                if Self::is_outer_dispatch_target(target, outer) {
+                    return true;
+                }
+                if !is_return_block(self.function, target) {
+                    ext_non_ret.insert(target);
+                    if ext_non_ret.len() >= 4 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn build_dispatched_while_loop(
+        &mut self,
+        info: &LoopInfo,
+        outer: Option<&LoopContext<'_>>,
+        cond: Option<(RValue, RValue)>,
+        prefix: Block,
+    ) -> Option<PathResult> {
+        if !self.last_resort || info.join == info.header {
+            return None;
+        }
+        let probe_ctx = LoopContext {
+            info,
+            exports: &[],
+            exhaustion_flag: None,
+            shared_adapters: &[],
+            results: &[],
+            adapter_entry: None,
+            exit_dispatch: None,
+        };
+        let mut raw_targets = info
+            .nodes
+            .iter()
+            .flat_map(|&node| self.function.successor_blocks(node))
+            .filter(|&target| {
+                !info.nodes.contains(&target)
+                    && target != info.join
+                    && target != info.header
+                    && !is_return_block(self.function, target)
+                    && (Self::is_outer_dispatch_target(target, outer)
+                        || !self.external_region_reaches_header(target, &probe_ctx))
+            })
+            .unique()
+            .sorted_by_key(|node| node.index())
+            .collect_vec();
+        const MAX_DISPATCH_TARGETS: usize = 128;
+        if raw_targets.is_empty() || raw_targets.len() > MAX_DISPATCH_TARGETS {
+            return None;
+        }
+        // If `info.join` itself flows into one of the sibling exit targets
+        // (for instance when `loop_continuation` fell back to `normal_exit`
+        // across multi-block terminal exits), promote that downstream target
+        // to the post-loop join so `info.join` is structured up to it once
+        // instead of emitting the downstream target twice.
+        let mut effective_join = info.join;
+        let can_reach_outside = |from: NodeIndex, goal: NodeIndex, limit: Option<NodeIndex>| {
+            let mut seen = FxHashSet::default();
+            let mut work = vec![from];
+            while let Some(node) = work.pop() {
+                if node == goal {
+                    return true;
+                }
+                if Some(node) == limit
+                    || !self.analysis.reachable.contains(&node)
+                    || info.nodes.contains(&node)
+                    || outer.is_some_and(|o| node == o.info.header || !o.info.nodes.contains(&node))
+                    || !seen.insert(node)
+                {
+                    continue;
+                }
+                work.extend(self.function.successor_blocks(node));
+            }
+            false
+        };
+        if let Some(pos) = raw_targets.iter().position(|&t| {
+            !Self::is_outer_dispatch_target(t, outer)
+                && can_reach_outside(effective_join, t, None)
+                && !can_reach_outside(t, effective_join, None)
+        }) {
+            let promoted = raw_targets[pos];
+            raw_targets[pos] = effective_join;
+            raw_targets.sort_by_key(|node| node.index());
+            effective_join = promoted;
+        }
+        let inside_inner_loop = |node: NodeIndex| {
+            self.analysis
+                .while_loops_by_header
+                .values()
+                .chain(self.analysis.loops_by_header.values())
+                .chain(self.analysis.numeric_loops_by_header.values())
+                .any(|l| {
+                    l.header != info.header
+                        && !l.nodes.contains(&info.header)
+                        && node != l.header
+                        && (l.nodes.contains(&node)
+                            || (self.analysis.dominators.dominates(l.header, node)
+                                && can_reach_outside(l.header, node, Some(effective_join))
+                                && can_reach_outside(node, l.header, Some(effective_join))
+                                && !self.visited.contains(&l.header)))
+                })
+        };
+        // Promote any outermost loop header outside `info` that multiple sibling
+        // exit targets can reach before `effective_join` into its own dispatch
+        // arm so neither arm swallows or duplicates the shared post-loop cycle.
+        // Skip nested loop headers (owned by an enclosing external loop), which
+        // would otherwise split the enclosing loop across two dispatch arms.
+        let shared_headers = self
+            .analysis
+            .while_loops_by_header
+            .keys()
+            .copied()
+            .filter(|&h| {
+                h != effective_join
+                    && !info.nodes.contains(&h)
+                    && !raw_targets.contains(&h)
+                    && !self.visited.contains(&h)
+                    && !inside_inner_loop(h)
+                    && outer.is_none_or(|o| h != o.info.header && o.info.nodes.contains(&h))
+                    && raw_targets.iter().filter(|&&t| can_reach_outside(t, h, Some(effective_join))).count() >= 2
+            })
+            .sorted_by_key(|node| node.index())
+            .collect_vec();
+        for h in shared_headers {
+            if raw_targets.len() >= MAX_DISPATCH_TARGETS {
+                break;
+            }
+            raw_targets.push(h);
+        }
+        // Similarly promote any nearest shared merge node (outside inner loop
+        // interiors) reachable from at least two sibling exit targets before
+        // `effective_join`, so sibling dispatch arms forward to it instead of
+        // colliding on `revisited-node`.
+        while raw_targets.len() < MAX_DISPATCH_TARGETS {
+            let bfs_out = |start: NodeIndex| {
+                let mut dist = FxHashMap::<NodeIndex, usize>::default();
+                let mut queue = std::collections::VecDeque::from([(start, 0usize)]);
+                dist.insert(start, 0);
+                while let Some((node, d)) = queue.pop_front() {
+                    if node == effective_join || (node != start && raw_targets.contains(&node)) {
+                        continue;
+                    }
+                    for succ in self.function.successor_blocks(node) {
+                        if succ == effective_join
+                            || !self.analysis.reachable.contains(&succ)
+                            || info.nodes.contains(&succ)
+                            || self.visited.contains(&succ)
+                            || outer.is_some_and(|o| succ == o.info.header || !o.info.nodes.contains(&succ))
+                            || dist.contains_key(&succ)
+                        {
+                            continue;
+                        }
+                        dist.insert(succ, d + 1);
+                        queue.push_back((succ, d + 1));
+                    }
+                }
+                dist
+            };
+            let maps = raw_targets.iter().copied().map(bfs_out).collect_vec();
+            let mut best_merge: Option<(usize, usize, NodeIndex)> = None;
+            for i in 0..maps.len() {
+                for (&node, &di) in &maps[i] {
+                    if di == 0
+                        || raw_targets.contains(&node)
+                        || is_return_block(self.function, node)
+                        || is_copyable_block(self.function, node)
+                        || inside_inner_loop(node)
+                    {
+                        continue;
+                    }
+                    for m_j in &maps[i + 1..] {
+                        if let Some(&dj) = m_j.get(&node) && dj > 0 {
+                            let key = (di + dj, node.index(), node);
+                            if best_merge.is_none_or(|cur| (key.0, key.1) < (cur.0, cur.1)) {
+                                best_merge = Some(key);
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((_, _, merge)) = best_merge else {
+                break;
+            };
+            raw_targets.push(merge);
+        }
+        let mut eff_info = info.clone();
+        eff_info.join = effective_join;
+        let targets = raw_targets
+            .into_iter()
+            .enumerate()
+            .map(|(index, target)| (target, index + 1))
+            .collect_vec();
+        let selector = RcLocal::default();
+        let context = LoopContext {
+            info: &eff_info,
+            exports: &[],
+            exhaustion_flag: None,
+            shared_adapters: &[],
+            results: &[],
+            adapter_entry: None,
+            exit_dispatch: Some((selector.clone(), &targets)),
+        };
+        let body_result = if cond.is_some() {
+            self.build_path(info.body_entry, Some(info.header), Some(&context))?
+        } else {
+            self.build_path_inner_with_entry(info.header, Some(info.header), Some(&context), true)?
+        };
+        if body_result.next.is_some_and(|next| next != info.header && next != effective_join) {
+            return None;
+        }
+        if let Some((raw_cond, _)) = &cond
+            && let RValue::Local(condition_local) = raw_cond
+            && body_result.block.iter().any(|statement| matches!(statement, Statement::GenericFor(for_loop)
+                if for_loop.res_locals.contains(condition_local)))
+        {
+            return None;
+        }
+        // Order sibling exit targets upstream-first so that when one exit
+        // flows into another before `effective_join`, the upstream region
+        // stops at the downstream target and forwards `selector` instead of
+        // duplicating or revisiting it.
+        let mut ordered_targets = Vec::with_capacity(targets.len());
+        let mut remaining = targets.clone();
+        while !remaining.is_empty() {
+            let pick = remaining
+                .iter()
+                .position(|&(t, _)| {
+                    !remaining
+                        .iter()
+                        .any(|&(other, _)| other != t && can_reach_outside(other, t, Some(effective_join)) && !can_reach_outside(t, other, Some(effective_join)))
+                })
+                .unwrap_or(0);
+            ordered_targets.push(remaining.remove(pick));
+        }
+        let mut arms = Vec::with_capacity(ordered_targets.len());
+        let mut uses_forwarding = false;
+        for (pos, &(target, code)) in ordered_targets.iter().enumerate() {
+            let downstream = &ordered_targets[pos + 1..];
+            let mut stop_candidates = Vec::new();
+            let reachable_downstream = downstream
+                .iter()
+                .copied()
+                .filter(|&(dt, _)| can_reach_outside(target, dt, Some(effective_join)))
+                .collect_vec();
+            let arm_ckpt = self.visited.checkpoint();
+            let arm_rw = self.rewrite.clone();
+            let mut built = None;
+            // When an exit region branches toward multiple later dispatch
+            // targets (e.g. a guard chain routing into both an upstream tail
+            // loop and its downstream join), wrap just that region in a single-
+            // shot `repeat ... until true` that forwards `selector` and breaks
+            // at each downstream target so downstream loops are emitted once.
+            let sentinel = NodeIndex::end();
+            let mut fwd_dispatch = reachable_downstream.clone();
+            let mut outer_forwards: Vec<(usize, Block)> = Vec::new();
+            if let Some(outer) = outer {
+                if let Some((outer_sel, outer_targets)) = &outer.exit_dispatch {
+                    for &(ot, ocode) in *outer_targets {
+                        if ot != effective_join && !fwd_dispatch.iter().any(|&(t, _)| t == ot) {
+                            let fcode = targets.len() + 1 + outer_forwards.len();
+                            fwd_dispatch.push((ot, fcode));
+                            outer_forwards.push((
+                                fcode,
+                                Block::from(vec![
+                                    Assign::new(
+                                        vec![LValue::Local(outer_sel.clone())],
+                                        vec![Literal::Number(ocode as f64).into()],
+                                    )
+                                    .into(),
+                                    Statement::Break(ast::Break {}),
+                                ]),
+                            ));
+                        }
+                    }
+                }
+                if outer.info.header != sentinel
+                    && outer.info.header != effective_join
+                    && !fwd_dispatch.iter().any(|&(t, _)| t == outer.info.header)
+                {
+                    let fcode = targets.len() + 1 + outer_forwards.len();
+                    fwd_dispatch.push((outer.info.header, fcode));
+                    outer_forwards.push((fcode, Block::from(vec![Statement::Continue(ast::Continue {})])));
+                }
+                if outer.info.join != sentinel
+                    && outer.info.join != effective_join
+                    && !outer.info.nodes.contains(&outer.info.join)
+                    && outer.exports.is_empty()
+                    && outer.exhaustion_flag.is_none()
+                    && (outer.adapter_entry.is_none() || outer.adapter_entry == Some(outer.info.join))
+                    && !fwd_dispatch.iter().any(|&(t, _)| t == outer.info.join)
+                {
+                    let fcode = targets.len() + 1 + outer_forwards.len();
+                    fwd_dispatch.push((outer.info.join, fcode));
+                    outer_forwards.push((fcode, Block::from(vec![Statement::Break(ast::Break {})])));
+                }
+            }
+            if reachable_downstream.len() >= 2
+                || (!reachable_downstream.is_empty() && !outer_forwards.is_empty())
+            {
+                let mut fwd_nodes = FxHashSet::default();
+                let mut work = vec![target];
+                while let Some(node) = work.pop() {
+                    if node == effective_join
+                        || fwd_dispatch.iter().any(|&(dt, _)| dt == node)
+                        || !self.analysis.reachable.contains(&node)
+                        || info.nodes.contains(&node)
+                        || (self.visited.contains(&node) && !is_copyable_block(self.function, node))
+                        || is_return_block(self.function, node)
+                        || outer.is_some_and(|o| node == o.info.header || !o.info.nodes.contains(&node))
+                        || !fwd_nodes.insert(node)
+                    {
+                        continue;
+                    }
+                    work.extend(self.function.successor_blocks(node));
+                }
+                if fwd_nodes.contains(&target) {
+                    let fwd_info = LoopInfo {
+                        header: sentinel,
+                        init: target,
+                        body_entry: target,
+                        normal_exit: sentinel,
+                        join: effective_join,
+                        nodes: fwd_nodes,
+                        res_locals: Vec::new(),
+                        right: Vec::new(),
+                        origin: None,
+                        while_condition: None,
+                        whole_header: false,
+                        numeric: None,
+                    };
+                    let fwd_ctx = LoopContext {
+                        info: &fwd_info,
+                        exports: &[],
+                        exhaustion_flag: None,
+                        shared_adapters: &[],
+                        results: &[],
+                        adapter_entry: None,
+                        exit_dispatch: Some((selector.clone(), &fwd_dispatch)),
+                    };
+                    let res_opt = self.build_path(target, Some(effective_join), Some(&fwd_ctx));
+                    let rw_conflict = self.rewrite.iter().any(|(local, export)| {
+                        arm_rw.get(local) != Some(export)
+                            && std::iter::once(effective_join)
+                                .chain(fwd_dispatch.iter().map(|&(dt, _)| dt))
+                                .filter(|&port| port != sentinel)
+                                .any(|port| self.analysis.liveness(self.function).live_in(port, local))
+                    });
+                    if let Some(res) = res_opt
+                        && res.next.is_none_or(|n| n == effective_join || n == sentinel)
+                        && !rw_conflict
+                    {
+                        self.rewrite = arm_rw.clone();
+                        let mut arm_stmts = vec![
+                            ast::Repeat::new(Literal::Boolean(true).into(), res.block).into(),
+                        ];
+                        for (fcode, fblock) in outer_forwards {
+                            let test = ast::Binary::new(
+                                RValue::Local(selector.clone()),
+                                Literal::Number(fcode as f64).into(),
+                                ast::BinaryOperation::Equal,
+                            )
+                            .into();
+                            arm_stmts.push(If::new(test, fblock, Block::default()).into());
+                        }
+                        built = Some(Block(arm_stmts));
+                        uses_forwarding = true;
+                    } else {
+                        self.visited.restore(&arm_ckpt);
+                        self.rewrite = arm_rw.clone();
+                    }
+                }
+            }
+            if built.is_none() {
+                for &(dt, dcode) in &reachable_downstream {
+                    stop_candidates.push((dt, Some(dcode)));
+                }
+                stop_candidates.push((effective_join, None));
+                for (stop_node, fwd_code) in stop_candidates {
+                    let mut step_info = eff_info.clone();
+                    step_info.join = stop_node;
+                    if let Some(mut arm_block) = self.build_exit_region_from(target, &step_info, outer) {
+                        if let Some(next_code) = fwd_code && !block_ends_terminal(&arm_block) {
+                            arm_block.push(Assign::new(
+                                vec![LValue::Local(selector.clone())],
+                                vec![Literal::Number(next_code as f64).into()],
+                            ).into());
+                            uses_forwarding = true;
+                        }
+                        built = Some(arm_block);
+                        break;
+                    }
+                    self.visited.restore(&arm_ckpt);
+                    self.rewrite = arm_rw.clone();
+                }
+            }
+            let Some(arm_block) = built else {
+                return None;
+            };
+            arms.push((code, arm_block));
+        }
+        let mut body = body_result.block;
+        strip_trailing_continues(&mut body);
+        let mut output = Block::from(vec![
+            Assign::new(vec![LValue::Local(selector.clone())], vec![Literal::Number(0.0).into()]).into(),
+        ]);
+        let loop_condition = if let Some((_, rewritten_condition)) = cond {
+            let normal_code = targets.iter().find(|&&(t, _)| t == info.normal_exit).map(|&(_, c)| c);
+            if prefix.iter().any(|statement| !is_ignorable(statement)) || normal_code.is_some() {
+                let mut guarded = prefix;
+                let mut exit_block = Block::default();
+                if let Some(code) = normal_code {
+                    exit_block.push(Assign::new(
+                        vec![LValue::Local(selector.clone())],
+                        vec![Literal::Number(code as f64).into()],
+                    ).into());
+                }
+                exit_block.push(Statement::Break(ast::Break {}));
+                guarded.push(If::new(
+                    Unary::new(rewritten_condition, UnaryOperation::Not).reduce_condition(),
+                    exit_block,
+                    Block::default(),
+                ).into());
+                guarded.extend_block(body);
+                body = guarded;
+                Literal::Boolean(true).into()
+            } else {
+                output.extend_block(prefix);
+                rewritten_condition
+            }
+        } else {
+            Literal::Boolean(true).into()
+        };
+        output.push(ast::While::new(loop_condition, body).into());
+        if uses_forwarding {
+            for (code, arm_block) in arms {
+                let test = ast::Binary::new(
+                    RValue::Local(selector.clone()),
+                    Literal::Number(code as f64).into(),
+                    ast::BinaryOperation::Equal,
+                ).into();
+                output.push(If::new(test, arm_block, Block::default()).into());
+            }
+        } else {
+            let mut chain = Block::default();
+            for (code, arm_block) in arms.into_iter().rev() {
+                let test = ast::Binary::new(
+                    RValue::Local(selector.clone()),
+                    Literal::Number(code as f64).into(),
+                    ast::BinaryOperation::Equal,
+                ).into();
+                chain = Block::from(vec![If::new(test, arm_block, chain).into()]);
+            }
+            output.extend_block(chain);
+        }
+        Some(PathResult {
+            block: output,
+            next: Some(effective_join),
         })
     }
 
@@ -4420,7 +6742,9 @@ impl<'a> Builder<'a> {
         // `while true` wrapper.  Inside an enclosing loop, returning `next =
         // None` would escape the nested path and alter the parent's control
         // flow, so keep the conservative generic-for lowering there.
+        self.open_loops += 1;
         let result = self.build_loop_inner_with_reentry(info, context.is_none(), context);
+        self.open_loops -= 1;
         if result.is_none() {
             self.trace_unsupported("loop", info.init, Some(info.join));
         }
@@ -4474,9 +6798,7 @@ impl<'a> Builder<'a> {
             // rather than silently turning a non-empty loop into `while nil`.
             if block.iter().any(|statement| {
                 statement
-                    .values_read()
-                    .into_iter()
-                    .any(|read| scoped_locals.iter().any(|local| local == read))
+                    .any_local_read(&mut |read| scoped_locals.iter().any(|local| local == read))
                     || statement_captures_any(statement, &scoped_locals)
             }) {
                 return None;
@@ -4676,7 +6998,7 @@ impl<'a> Builder<'a> {
                     .map(|statement| self.rewrite_statement(statement))
                     .collect_vec()
                     .into();
-                output.extend(result.block.0);
+                output.extend_block(result.block);
                 result.block = output;
                 Some(result)
             }
@@ -4717,7 +7039,7 @@ impl<'a> Builder<'a> {
                 let mut then_block = then_result.block;
                 let mut else_block = else_result.block;
                 simplify_conditional(&mut condition, &mut then_block, &mut else_block);
-                output.push(If::new(condition, then_block, else_block).into());
+                output.push(If::new(condition, then_block, else_block).from_branch(if_statement.node_origin.clone()).into());
                 Some(ReentryTailResult {
                     block: output,
                     reenters: then_result.reenters || else_result.reenters,
@@ -4743,9 +7065,7 @@ impl<'a> Builder<'a> {
         fn block_reads_or_captures(block: &Block, local: &RcLocal) -> bool {
             block.iter().any(|statement| {
                 statement
-                    .values_read()
-                    .into_iter()
-                    .any(|read| read == local)
+                    .any_local_read(&mut |read| read == local)
                     || statement_captures_any(statement, std::slice::from_ref(local))
                     || match statement {
                         Statement::If(node) => {
@@ -4785,9 +7105,7 @@ impl<'a> Builder<'a> {
         fn block_has_bad_writes(block: &Block, local: &RcLocal) -> bool {
             block.iter().any(|statement| {
                 (statement
-                    .values_written()
-                    .into_iter()
-                    .any(|written| written == local)
+                    .any_local_write(&mut |written| written == local)
                     && !is_bool_assignment(statement, local, false))
                     || match statement {
                         Statement::If(node) => {
@@ -4810,9 +7128,7 @@ impl<'a> Builder<'a> {
         fn block_writes_local(block: &Block, local: &RcLocal) -> bool {
             block.iter().any(|statement| {
                 statement
-                    .values_written()
-                    .into_iter()
-                    .any(|written| written == local)
+                    .any_local_write(&mut |written| written == local)
                     || match statement {
                         Statement::If(node) => {
                             block_writes_local(&node.then_block.lock(), local)
@@ -4958,9 +7274,7 @@ impl<'a> Builder<'a> {
                 count
                     + usize::from(
                         statement
-                            .values_written()
-                            .into_iter()
-                            .any(|written| written == local),
+                            .any_local_write(&mut |written| written == local),
                     )
                     + match statement {
                         Statement::If(node) => {
@@ -5105,7 +7419,7 @@ impl<'a> Builder<'a> {
                     && !for_loop
                         .right
                         .iter()
-                        .any(|value| value.values_read().into_iter().any(|read| read == &guard))
+                        .any(|value| value.any_local_read(&mut |read| read == &guard))
                     && !for_loop
                         .right
                         .iter()
@@ -5146,7 +7460,7 @@ impl<'a> Builder<'a> {
         if for_loop
             .right
             .iter()
-            .any(|value| value.values_read().into_iter().any(|read| read == &local))
+            .any(|value| value.any_local_read(&mut |read| read == &local))
             || for_loop
                 .right
                 .iter()
@@ -5194,7 +7508,7 @@ impl<'a> Builder<'a> {
             return None;
         }
         let mut body = generic;
-        body.extend(tail_result.block.0);
+        body.extend_block(tail_result.block);
         Some(PathResult {
             block: Block::from(vec![
                 ast::While::new(RValue::Literal(Literal::Boolean(true)), body).into(),
@@ -5226,8 +7540,10 @@ impl<'a> Builder<'a> {
         if info.while_condition.is_some() {
             return self.build_while_loop(info, outer);
         }
+        let defer_init = self.defer && allow_reentry && outer.is_none()
+            && self.open_loops == 1 && self.rewrite.is_empty();
         if info.numeric.is_some() {
-            return self.build_numeric_loop(info);
+            return self.build_numeric_loop(info, outer, defer_init);
         }
         if !self.visited.insert(info.init) {
             return None;
@@ -5239,11 +7555,10 @@ impl<'a> Builder<'a> {
         let init_index = init_block
             .iter()
             .position(|statement| statement.as_generic_for_init().is_some())?;
-        let init_edges = self.function.edges(info.init).collect_vec();
-        if init_edges.len() != 1
-            || init_edges[0].target() != info.header
+        let init_edge = self.function.edges(info.init).exactly_one().ok()?;
+        if init_edge.target() != info.header
             || !matches!(
-                init_edges[0].weight().branch_type,
+                init_edge.weight().branch_type,
                 cfg::block::BranchType::Unconditional
             )
         {
@@ -5268,19 +7583,13 @@ impl<'a> Builder<'a> {
         // `for` is only legal when it is total/pure and independent of the
         // iterator RHS. Calls, metamethod-sensitive expressions, dynamic
         // table keys, and data dependencies remain fail-closed.
-        let init_suffix = init_block
-            .iter()
-            .skip(init_index + 1)
-            .filter(|statement| !is_ignorable(statement))
-            .cloned()
-            .collect_vec();
+        let init_suffix = || init_block[init_index + 1..].iter().filter(|statement| !is_ignorable(statement));
         // A suffix is emitted before the source-level `for`, so accept it only
         // after the explicit purity/dependency/cell checks below prove that
         // this tuple-staging commute cannot change an observable event.  The
         // checks reject calls, reads, protocol/result aliases, protected or
         // captured writes, and every non-local assignment.
-        if init_suffix
-            .iter()
+        if init_suffix()
             .any(|statement| !is_reorderable_for_init_suffix(statement))
         {
             return self.reject_unsafe(UnsafeStructureReason::ForInitSuffixOrder);
@@ -5292,91 +7601,81 @@ impl<'a> Builder<'a> {
         {
             return None;
         }
-        let mut output: Block = init_block
-            .iter()
-            .take(init_index)
-            .cloned()
-            .map(|statement| self.rewrite_statement(statement))
-            .collect_vec()
-            .into();
-        let right_reads = info
-            .right
-            .iter()
-            .flat_map(|value| value.values_read())
-            .cloned()
-            .collect::<FxHashSet<_>>();
-        let right_captures = info
-            .right
-            .iter()
-            .fold(FxHashSet::default(), |mut captures, value| {
-                // Only reference captures retain a mutable cell identity.
-                // `Upvalue::Copy` snapshots the value at closure construction,
-                // so rebinding that local in the init suffix cannot be
-                // observed through the iterator RHS.
-                collect_rvalue_ref_captures(value, &mut captures);
-                captures
-            });
-        let pre_init_captures = self
-            .analysis
-            .ref_captured_locals_before_init(self.function, info.init);
-        // A total/pure suffix expression may read an ordinary local when the
-        // iterator RHS cannot observe or mutate that local.  The previous
-        // read-free restriction rejected common optimizer output such as
-        // `local count = flag and 2 or 1`, even though the value-flow proof
-        // below establishes that `flag` is independent of the iterator tuple.
-        // Captured locals remain fail-closed because an indirect callable RHS
-        // has no effect summary precise enough to prove their stability.
-        if init_suffix.iter().any(|statement| {
-            statement
-                .values_read()
-                .into_iter()
-                .any(|read| pre_init_captures.contains(read) || right_captures.contains(read))
-        }) {
-            return None;
-        }
-        if init_suffix.iter().any(|statement| {
-            statement.values_written().into_iter().any(|written| {
-                right_reads.contains(written) || self.protected_locals.contains(written)
-            })
-        }) {
-            return None;
-        }
-        if init_suffix.iter().any(|statement| {
-            statement
-                .values_written()
-                .into_iter()
-                .any(|written| right_captures.contains(written))
-        }) {
-            // A closure in the iterator RHS may observe this cell while the
-            // iterator is prepared.  Moving the suffix write before that call
-            // would change the captured value.  Captures that occur only in
-            // the loop body are safe: the suffix already executes before the
-            // first FORGLOOP iteration, so moving it before the source-level
-            // `for` preserves the value seen when those closures are created.
-            return self.reject_unsafe(UnsafeStructureReason::CapturedCellReorder);
-        }
-        // The RHS can call through an existing local closure.  Since this
-        // structurer cannot summarize indirect callable effects precisely,
-        // keep any write to a closure-captured cell established before this
-        // preparation fail-closed.  Closures created only in the loop body or
-        // after it cannot observe the iterator call and are safe to ignore.
-        if init_suffix.iter().any(|statement| {
-            statement
-                .values_written()
-                .into_iter()
-                .any(|written| pre_init_captures.contains(written))
-        }) {
-            return self.reject_unsafe(UnsafeStructureReason::CapturedCellReorder);
-        }
-        output.extend(
-            init_suffix
+        let mut output = self.loop_prefix(info, init_block, init_index, defer_init, 1);
+        if init_suffix().next().is_some() {
+            let right_reads = info
+                .right
                 .iter()
+                .flat_map(|value| value.values_read())
                 .cloned()
-                .map(|statement| self.rewrite_statement(statement)),
-        );
+                .collect::<FxHashSet<_>>();
+            let right_captures = info
+                .right
+                .iter()
+                .fold(FxHashSet::default(), |mut captures, value| {
+                    // Only reference captures retain a mutable cell identity.
+                    // `Upvalue::Copy` snapshots the value at closure construction,
+                    // so rebinding that local in the init suffix cannot be
+                    // observed through the iterator RHS.
+                    collect_rvalue_ref_captures(value, &mut captures);
+                    captures
+                });
+            let pre_init_captures = self
+                .analysis
+                .ref_captured_locals_before_init(self.function, info.init);
+            // A total/pure suffix expression may read an ordinary local when the
+            // iterator RHS cannot observe or mutate that local.  The previous
+            // read-free restriction rejected common optimizer output such as
+            // `local count = flag and 2 or 1`, even though the value-flow proof
+            // below establishes that `flag` is independent of the iterator tuple.
+            // Captured locals remain fail-closed because an indirect callable RHS
+            // has no effect summary precise enough to prove their stability.
+            if init_suffix().any(|statement| {
+                statement
+                    .any_local_read(&mut |read| pre_init_captures.contains(read) || right_captures.contains(read))
+            }) {
+                return None;
+            }
+            if init_suffix().any(|statement| {
+                statement.any_local_write(&mut |written| {
+                    right_reads.contains(written) || self.protected_locals.contains(written)
+                })
+            }) {
+                return None;
+            }
+            if init_suffix().any(|statement| {
+                statement
+                    .any_local_write(&mut |written| right_captures.contains(written))
+            }) {
+                // A closure in the iterator RHS may observe this cell while the
+                // iterator is prepared.  Moving the suffix write before that call
+                // would change the captured value.  Captures that occur only in
+                // the loop body are safe: the suffix already executes before the
+                // first FORGLOOP iteration, so moving it before the source-level
+                // `for` preserves the value seen when those closures are created.
+                return self.reject_unsafe(UnsafeStructureReason::CapturedCellReorder);
+            }
+            // The RHS can call through an existing local closure.  Since this
+            // structurer cannot summarize indirect callable effects precisely,
+            // keep any write to a closure-captured cell established before this
+            // preparation fail-closed.  Closures created only in the loop body or
+            // after it cannot observe the iterator call and are safe to ignore.
+            if init_suffix().any(|statement| {
+                statement
+                    .any_local_write(&mut |written| pre_init_captures.contains(written))
+            }) {
+                return self.reject_unsafe(UnsafeStructureReason::CapturedCellReorder);
+            }
+            output.extend(
+                init_suffix()
+                    .cloned()
+                    .map(|statement| self.rewrite_statement(statement)),
+            );
+        }
         let mut exports = self.exports_for(info);
-        let adapters = match self.normal_adapter_nodes(info, &info.res_locals, &exports) {
-            Some(adapters) => adapters,
+        let (adapters, exhaustion_region) = match self.normal_adapter_nodes(info, &info.res_locals, &exports) {
+            Some(adapters) => (adapters, false),
+            None if self.may_build_exhaustion_region(info, &info.res_locals) => (Vec::new(), true),
             None => {
                 self.trace_unsupported(
                     "generic-exhaustion-adapter",
@@ -5395,7 +7694,9 @@ impl<'a> Builder<'a> {
         // The VM result is emitted as a private for-binding; explicit exit
         // copies publish it to the original cell. This avoids rewriting any
         // closure body or making sibling paths share a branch-local export.
-        let preserve_export_bindings = self.has_unsafe_export_write(info, &exports, &adapters)
+        // An exhaustion region stores the original binding too.
+        let preserve_export_bindings = exhaustion_region
+            || self.has_unsafe_export_write(info, &exports, &adapters)
             || self.has_unsafe_captured_result_escape(info)
             || exports
                 .iter()
@@ -5508,9 +7809,7 @@ impl<'a> Builder<'a> {
                     .iter()
                     .any(|protocol| protocol == destination)
                     || value
-                        .values_read()
-                        .into_iter()
-                        .any(|read| protocol_locals.iter().any(|protocol| protocol == read))
+                        .any_local_read(&mut |read| protocol_locals.iter().any(|protocol| protocol == read))
                     || rvalue_captures_any(value, &protocol_locals)
             })
         };
@@ -5520,7 +7819,7 @@ impl<'a> Builder<'a> {
         // the surrounding path would run it before the RHS, while emitting it
         // in the body would run it once per iteration.  Reject every such
         // transfer until tuple staging gives it an exact placement.
-        if !init_edges[0].weight().arguments.is_empty() {
+        if !init_edge.weight().arguments.is_empty() {
             return self.reject_unsafe(UnsafeStructureReason::ForInitEdgeTransferOrder);
         }
         if self.analysis.proof_nodes(self.function, protocol_locals.iter().map(RcLocal::stable_id),
@@ -5531,7 +7830,7 @@ impl<'a> Builder<'a> {
         }) {
             return self.reject_unsafe(UnsafeStructureReason::ForProtocolEdgeTransfer);
         }
-        if init_suffix.iter().any(|statement| {
+        if init_suffix().any(|statement| {
             statement
                 .values_read()
                 .into_iter()
@@ -5615,15 +7914,11 @@ impl<'a> Builder<'a> {
                 .any(|local| protocol_locals.iter().any(|protocol| protocol == local))
                 || statement_captures_any(statement, &protocol_locals)
         };
+        let inside = |node: NodeIndex| node == info.header || node == info.init;
         if self.analysis.proof_nodes(self.function, protocol_locals.iter().map(RcLocal::stable_id),
-            PROOF_READ | PROOF_WRITE | PROOF_CAPTURE).iter().any(|node| {
-            *node != info.header
-                && *node != info.init
-                && self
-                    .function
-                    .block(*node)
-                    .is_some_and(|block| block.iter().any(touches_protocol))
-        }) {
+            PROOF_READ | PROOF_WRITE).iter().any(|node| {
+            !inside(*node) && self.function.block(*node).is_some_and(|block| block.iter().any(touches_protocol))
+        }) || self.analysis.captured_in(self.function, &protocol_locals, false, |node| !inside(node)) {
             return None;
         }
         if init_block.iter().take(init_index).any(touches_protocol)
@@ -5634,9 +7929,7 @@ impl<'a> Builder<'a> {
                 .iter()
                 .find_map(|statement| statement.as_generic_for_init())
                 .is_some_and(|init| {
-                    init.values_read()
-                        .into_iter()
-                        .any(|local| protocol_locals.iter().any(|protocol| protocol == local))
+                    init.any_local_read(&mut |local| protocol_locals.iter().any(|protocol| protocol == local))
                 })
         {
             return None;
@@ -5645,7 +7938,7 @@ impl<'a> Builder<'a> {
             *node != info.header
                 && self.function.block(*node).is_some_and(|block| {
                     block.iter().any(|statement| {
-                        statement.values_written().into_iter().any(|written| {
+                        statement.any_local_write(&mut |written| {
                             protocol_locals.iter().any(|protocol| written == protocol)
                         })
                     })
@@ -5662,7 +7955,9 @@ impl<'a> Builder<'a> {
         // Walk backwards from the init rather than relying only on dominance:
         // a closure created on one branch of a preheader need not dominate the
         // init, but it is still able to retain the old register.
-        if self.has_unsafe_pre_init_result_capture(info, &adapters, init_index) {
+        if self.has_unsafe_pre_init_result_capture(info, &adapters, init_index)
+            && !(preserve_export_bindings && outer.is_some_and(|outer| self.results_start_anew(info, outer)))
+        {
             return None;
         }
         // An exhaustion adapter is a post-loop CFG path.  Source-level
@@ -5670,7 +7965,7 @@ impl<'a> Builder<'a> {
         // source-readable sentinel to guard the adapter when the body has an
         // explicit break.  The flag is local to this lowered loop and is
         // never used as a dispatcher/state-machine program counter.
-        let exhaustion_flag = (!adapters.is_empty()).then(RcLocal::default);
+        let exhaustion_flag = (exhaustion_region || !adapters.is_empty()).then(RcLocal::default);
         if let Some(flag) = &exhaustion_flag {
             output.push(
                 Assign::new(
@@ -5686,7 +7981,8 @@ impl<'a> Builder<'a> {
             exhaustion_flag: exhaustion_flag.clone(),
             shared_adapters: &adapters,
             results: &info.res_locals,
-            adapter_entry: None,
+            adapter_entry: exhaustion_region.then_some(info.normal_exit),
+            exit_dispatch: None,
         };
         // The iterator RHS is evaluated before the loop body.  Capture its
         // rewrite environment now; nested loops in the body may introduce
@@ -5771,7 +8067,7 @@ impl<'a> Builder<'a> {
             && self.function.block(info.normal_exit).is_some_and(|block| {
                 block.iter().any(|statement| {
                     info.res_locals.iter().any(|local| {
-                        statement.values_written().into_iter().any(|written| {
+                        statement.any_local_write(&mut |written| {
                             written == local && !Self::is_nil_assignment(statement, local)
                         })
                     })
@@ -5792,6 +8088,11 @@ impl<'a> Builder<'a> {
         output.push(generic_for.into());
         for local in iteration_bindings.keys() {
             self.rewrite.remove(local);
+        }
+        if exhaustion_region {
+            let region = self.build_exhaustion_region(info, outer)?;
+            output.push(If::new(RValue::Local(exhaustion_flag?), region, Block::default()).into());
+            return Some(PathResult { block: output, next: Some(info.join) });
         }
         // Exhaustion adapters run after the VM FORGLOOP marker and may copy a
         // live result register (for example, the lower interpolation
@@ -5857,7 +8158,7 @@ impl<'a> Builder<'a> {
             if let Some(flag) = exhaustion_flag {
                 output.push(If::new(RValue::Local(flag), adapter_output, Block::default()).into());
             } else {
-                output.extend(adapter_output.0);
+                output.extend_block(adapter_output);
             }
         }
         for (local, export) in exports.iter().filter(|_| !preserve_export_bindings) {
@@ -5875,7 +8176,12 @@ impl<'a> Builder<'a> {
         stop: Option<NodeIndex>,
         context: Option<&LoopContext<'_>>,
     ) -> Option<PathResult> {
+        if !self.growth.enter() {
+            self.trace_unsupported("region-depth-or-size", start, stop);
+            return None;
+        }
         let result = self.build_path_inner(start, stop, context);
+        self.growth.leave();
         if result.is_none() {
             self.trace_unsupported("path", start, stop);
         }
@@ -5916,6 +8222,11 @@ impl<'a> Builder<'a> {
         let mut output = Block::default();
         let mut current = start;
         loop {
+            let Some(steps_left) = self.steps_left.checked_sub(1) else {
+                self.trace_unsupported("step-budget", current, stop);
+                return None;
+            };
+            self.steps_left = steps_left;
             let entering = std::mem::take(&mut enter_header);
             if !entering
                 && (Some(current) == stop || context.is_some_and(|ctx| current == ctx.info.header))
@@ -5923,6 +8234,32 @@ impl<'a> Builder<'a> {
                 return Some(PathResult {
                     block: output,
                     next: Some(current),
+                });
+            }
+            if !entering
+                && let Some(ctx) = context
+                && ctx.info.header == NodeIndex::end()
+                && current == ctx.info.join
+            {
+                output.push(Statement::Break(ast::Break {}));
+                return Some(PathResult {
+                    block: output,
+                    next: Some(ctx.info.join),
+                });
+            }
+            if !entering
+                && let Some(ctx) = context
+                && let Some((selector, targets)) = &ctx.exit_dispatch
+                && let Some(&(_, code)) = targets.iter().find(|&&(t, _)| t == current)
+            {
+                output.push(Assign::new(
+                    vec![LValue::Local(selector.clone())],
+                    vec![Literal::Number(code as f64).into()],
+                ).into());
+                output.push(Statement::Break(ast::Break {}));
+                return Some(PathResult {
+                    block: output,
+                    next: Some(ctx.info.join),
                 });
             }
             if self.analysis.loops_by_header.contains_key(&current)
@@ -5935,21 +8272,53 @@ impl<'a> Builder<'a> {
             // sibling branches. It has no continuation or declarations to
             // claim twice, so each incoming path may emit its own return.
             if !self.visited.insert(current)
-                && !is_return_block(self.function, current)
-                && !is_copyable_store_block(self.function, current)
+                && (self.analysis.while_loops_by_header.contains_key(&current)
+                    || !is_return_block(self.function, current)
+                        && !is_copyable_block(self.function, current))
             {
                 self.trace_unsupported("revisited-node", current, stop);
                 return None;
             }
-            if let Some(info) = self
+            if let Some(mut info) = self
                 .analysis
                 .while_loops_by_header
                 .get(&current)
-                .filter(|_| !entering)
+                .filter(|_| {
+                    !entering
+                        || context.is_some_and(|ctx| {
+                            ctx.info.header == NodeIndex::end() && current == ctx.info.init
+                        })
+                })
                 .or_else(|| self.analysis.loops_by_init.get(&current))
                 .or_else(|| self.analysis.numeric_loops_by_init.get(&current))
                 .cloned()
             {
+                if let Some(ctx) = context
+                    && self.last_resort
+                    && info.while_condition.is_some()
+                    && info.nodes.is_subset(&ctx.info.nodes)
+                    && info.join != ctx.info.header
+                    && ctx.info.join != info.header
+                {
+                    let outside_owner = !ctx.info.nodes.contains(&info.join)
+                        && info.join != ctx.info.join
+                        && !ctx.exit_dispatch.as_ref().is_some_and(|(_, ts)| ts.iter().any(|&(t, _)| t == info.join));
+                    let valid_stop = stop.filter(|&s| {
+                        ctx.info.nodes.contains(&s)
+                            && s != info.header
+                            && s != ctx.info.header
+                            && !info.nodes.contains(&s)
+                            && s != info.join
+                    });
+                    if outside_owner {
+                        info.join = valid_stop.unwrap_or(ctx.info.join);
+                    } else if let Some(s) = valid_stop
+                        && self.loop_needs_direct_dispatch(&info, Some(ctx))
+                        && self.reaches_in_iteration(s, info.join, ctx.info)
+                    {
+                        info.join = s;
+                    }
+                }
                 // A nested loop whose exit is the enclosing loop's own exit is
                 // the source `inner loop; break`: Luau threads the jump of the
                 // `break` after the inner loop, so every inner exit targets the
@@ -5958,16 +8327,23 @@ impl<'a> Builder<'a> {
                 let breaks_enclosing = context.is_some_and(|ctx| {
                     info.join == ctx.info.join && !ctx.info.nodes.contains(&info.join)
                 });
+                let dispatches_enclosing = context.and_then(|ctx| {
+                    ctx.exit_dispatch.as_ref().and_then(|(sel, ts)| {
+                        ts.iter()
+                            .find(|&&(t, _)| t == info.join)
+                            .map(|&(_, code)| (sel.clone(), code, ctx.info.join))
+                    })
+                });
+                let continues_enclosing = context.and_then(|ctx| {
+                    (info.join == ctx.info.header && info.header != ctx.info.header)
+                        .then_some(ctx.info.header)
+                });
                 if let Some(ctx) = context {
-                    // Otherwise a source-level nested loop may only join back
-                    // inside its enclosing loop.  If the inferred join is
-                    // elsewhere outside the enclosing region, emitting an
-                    // inner `break` would execute only one Luau `break` and
-                    // accidentally continue the parent.  Reject the shape so
-                    // the semantics-preserving fallback handles the outer
-                    // escape explicitly.
                     if !info.nodes.is_subset(&ctx.info.nodes)
-                        || !(ctx.info.nodes.contains(&info.join) || breaks_enclosing)
+                        || !(ctx.info.nodes.contains(&info.join)
+                            || breaks_enclosing
+                            || dispatches_enclosing.is_some()
+                            || continues_enclosing.is_some())
                     {
                         self.trace_unsupported("nested-loop-outside-owner", current, stop);
                         return None;
@@ -5978,7 +8354,7 @@ impl<'a> Builder<'a> {
                     Some(nested) => nested,
                     None => return None,
                 };
-                output.extend(nested.block.0);
+                output.extend_block(nested.block);
                 let Some(next) = nested.next else {
                     // A terminal structured loop (currently the proven
                     // generic-for re-entry wrapper) owns the remainder of
@@ -5989,6 +8365,24 @@ impl<'a> Builder<'a> {
                         next: None,
                     });
                 };
+                if let Some((selector, code, outer_join)) = dispatches_enclosing {
+                    output.push(Assign::new(
+                        vec![LValue::Local(selector)],
+                        vec![Literal::Number(code as f64).into()],
+                    ).into());
+                    output.push(Statement::Break(ast::Break {}));
+                    return Some(PathResult {
+                        block: output,
+                        next: Some(outer_join),
+                    });
+                }
+                if let Some(outer_header) = continues_enclosing {
+                    output.push(Statement::Continue(ast::Continue {}));
+                    return Some(PathResult {
+                        block: output,
+                        next: Some(outer_header),
+                    });
+                }
                 if let Some(ctx) = context.filter(|_| breaks_enclosing) {
                     self.push_body_break(&mut output, ctx);
                     return Some(PathResult {
@@ -6000,6 +8394,10 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let block = self.function.block(current)?;
+            if !self.growth.visit(current.index(), block) {
+                self.trace_unsupported("region-copy-budget", current, stop);
+                return None;
+            }
             if block_has_rewritten_closure(block, &self.rewrite) {
                 self.trace_unsupported("rewritten-closure", current, stop);
                 return None;
@@ -6031,12 +8429,7 @@ impl<'a> Builder<'a> {
                         self.trace_unsupported("nonlinear-terminal", current, stop);
                         return None;
                     }
-                    output.extend(
-                        block
-                            .iter()
-                            .cloned()
-                            .map(|statement| self.rewrite_statement(statement)),
-                    );
+                    self.copy_statements(current, block, context, &mut output);
                     if context.is_some() && !block_ends_terminal(&output) {
                         // CFG fallthrough terminates the function. Inside a
                         // source loop it needs an explicit return, otherwise
@@ -6072,13 +8465,8 @@ impl<'a> Builder<'a> {
                         self.trace_unsupported("nonlinear-single-successor", current, stop);
                         return None;
                     }
-                    output.extend(
-                        block
-                            .iter()
-                            .cloned()
-                            .map(|statement| self.rewrite_statement(statement)),
-                    );
-                    output.extend(self.edge_transfer(edges[0].weight(), &self.rewrite)?.0);
+                    self.copy_statements(current, block, context, &mut output);
+                    output.extend_block(self.edge_transfer(edges[0].weight(), &self.rewrite)?);
                     if let Some(ctx) = context {
                         // A legitimate inner `break` may first land in a
                         // linear adapter block that belongs to an enclosing
@@ -6108,6 +8496,19 @@ impl<'a> Builder<'a> {
                             current = *target;
                             continue;
                         }
+                        if let Some((selector, targets)) = &ctx.exit_dispatch
+                            && let Some(&(_, code)) = targets.iter().find(|&&(t, _)| t == *target)
+                        {
+                            output.push(Assign::new(
+                                vec![LValue::Local(selector.clone())],
+                                vec![Literal::Number(code as f64).into()],
+                            ).into());
+                            output.push(Statement::Break(ast::Break {}));
+                            return Some(PathResult {
+                                block: output,
+                                next: Some(ctx.info.join),
+                            });
+                        }
                         if ctx.adapter_entry == Some(*target) {
                             output.push(Statement::Break(ast::Break {}));
                             return Some(PathResult {
@@ -6118,7 +8519,7 @@ impl<'a> Builder<'a> {
                         if !ctx.info.nodes.contains(target) {
                             if *target != ctx.info.join && is_return_block(self.function, *target) {
                                 let terminal = self.build_path(*target, None, Some(ctx))?;
-                                output.extend(terminal.block.0);
+                                output.extend_block(terminal.block);
                                 return Some(PathResult { block: output, next: None });
                             }
                             // This edge originates in the loop body, not in
@@ -6126,13 +8527,19 @@ impl<'a> Builder<'a> {
                             // target the header's normal-exhaustion adapter,
                             // that adapter is part of the body break path and
                             // must execute before the break.
-                            let adapter = self.build_exit_adapter(
+                            let adapter = match self.build_exit_adapter(
                                 *target,
                                 ctx.info.join,
                                 ctx,
                                 Some(current),
-                            )?;
-                            output.extend(adapter.block.0);
+                            ) {
+                                Some(a) => a,
+                                None => {
+                                    self.trace_unsupported("exit-adapter", *target, Some(ctx.info.join));
+                                    return None;
+                                }
+                            };
+                            output.extend_block(adapter.block);
                             // A one-successor break path bypasses
                             // `build_transfer_arm_inner`, so it marks the
                             // explicit break itself.  Without the flag write
@@ -6150,7 +8557,7 @@ impl<'a> Builder<'a> {
                     current = *target;
                 }
                 [_, _] => {
-                    let if_statement = copy_if_terminator(block.last()?)?;
+                    let if_statement = if_terminator(block.last()?)?;
                     // The CFG owns the branch bodies.  A pre-populated AST
                     // body here would be discarded when we rebuild the If,
                     // so let the existing structurer handle that shape.
@@ -6165,7 +8572,7 @@ impl<'a> Builder<'a> {
                     let (then_edge, else_edge) = self.function.conditional_edges(current)?;
                     let then_target = then_edge.target();
                     let else_target = else_edge.target();
-                    let prefix = block.iter().take(block.len() - 1).cloned().collect_vec();
+                    let prefix = &block[..block.len() - 1];
                     if prefix
                         .iter()
                         .any(|statement| !is_linear_statement(statement))
@@ -6173,20 +8580,16 @@ impl<'a> Builder<'a> {
                         self.trace_unsupported("nonlinear-conditional-prefix", current, stop);
                         return None;
                     }
-                    let prefix = prefix
-                        .into_iter()
-                        .map(|statement| self.rewrite_statement(statement))
-                        .collect_vec();
-                    output.extend(prefix);
+                    self.copy_statements(current, prefix, context, &mut output);
                     let conditional = self.build_conditional(
                         current,
-                        if_statement,
+                        &if_statement,
                         then_target,
                         else_target,
                         context,
                         stop,
                     )?;
-                    output.extend(conditional.block.0);
+                    output.extend_block(conditional.block);
                     // A conditional consumes both arms up to their common
                     // post-dominator.  Continue at that join so a normal
                     // top-level diamond can be followed by its tail, and so a
@@ -6264,7 +8667,7 @@ impl<'a> Builder<'a> {
         let mut path_nodes = Vec::new();
         while current != join {
             let shared = context.shared_adapters.contains(&current);
-            let copyable = is_copyable_store_block(self.function, current);
+            let copyable = is_copyable_block(self.function, current);
             if context.info.nodes.contains(&current) || (self.visited.contains(&current) && !shared && !copyable) {
                 return None;
             }
@@ -6310,7 +8713,7 @@ impl<'a> Builder<'a> {
                 && block.iter().all(is_linear_statement)
                 && !block.iter().any(|statement| {
                     matches!(statement, Statement::Assign(assign) if assign.prefix)
-                        || statement.values_read().into_iter().any(|read| context.results.contains(read))
+                        || statement.any_local_read(&mut |read| context.results.contains(read))
                         || statement_captures_any(statement, context.results)
                 });
             if !trivia_or_nil && !linear_tail && !shared_copy && !copyable {
@@ -6333,7 +8736,7 @@ impl<'a> Builder<'a> {
                     .cloned()
                     .map(|statement| self.rewrite_statement(statement)),
             );
-            output.extend(self.edge_transfer(edges[0].weight(), &self.rewrite)?.0);
+            output.extend_block(self.edge_transfer(edges[0].weight(), &self.rewrite)?);
             previous = Some(current);
             current = successors[0];
         }
@@ -6347,24 +8750,1069 @@ impl<'a> Builder<'a> {
     fn build_conditional(
         &mut self,
         source: NodeIndex,
-        statement: If,
+        statement: &If,
         then_target: NodeIndex,
         else_target: NodeIndex,
         context: Option<&LoopContext<'_>>,
         stop: Option<NodeIndex>,
     ) -> Option<PathResult> {
-        let result = self.build_conditional_inner(
+        if let Some(ctx) = context
+            && let Some(result) = self.loop_chain(source, ctx, stop)
+        {
+            return Some(result);
+        }
+        let one_pass = self.one_pass
+            .then(|| self.build_one_pass_region(source, statement, then_target, else_target, context, stop)).flatten();
+        let result = one_pass.or_else(|| self.build_conditional_inner(
             source,
             statement,
             then_target,
             else_target,
             context,
             stop,
-        );
+        ));
         if result.is_none() {
             self.trace_unsupported("conditional", source, stop);
         }
         result
+    }
+
+    /// A long `elseif` chain whose tests hold an inlined call (`elseif c == "="
+    /// and peek() == "="`): each test's parts lead to the next test, which
+    /// nested conditionals can only copy into every one of them.
+    fn build_one_pass_region(
+        &mut self,
+        source: NodeIndex,
+        statement: &If,
+        then_target: NodeIndex,
+        else_target: NodeIndex,
+        outer: Option<&LoopContext<'_>>,
+        stop: Option<NodeIndex>,
+    ) -> Option<PathResult> {
+        // In a loop nothing leaves, the next iteration is the join.
+        let (join, nodes) = common_postdominator(&[then_target, else_target], &self.analysis.post_dominators)
+            .into_iter().chain(stop).chain(outer.map(|outer| outer.info.header)).find_map(|join| {
+                let arm = |start: NodeIndex| {
+                    let mut nodes = FxHashSet::default();
+                    let mut work = vec![start];
+                    while let Some(node) = work.pop() {
+                        let returns = outer.is_some_and(|outer| !outer.info.nodes.contains(&node)) && is_return_block(self.function, node);
+                        if node != join && !returns && nodes.insert(node) {
+                            work.extend(self.function.successor_blocks(node));
+                        }
+                    }
+                    nodes
+                };
+                let (mut nodes, else_nodes) = (arm(then_target), arm(else_target));
+                if nodes.is_disjoint(&else_nodes) {
+                    return None;
+                }
+                nodes.extend(else_nodes);
+                let owned = !nodes.contains(&source)
+                    && outer.is_none_or(|outer| (join == outer.info.header || outer.info.nodes.contains(&join))
+                        && !nodes.contains(&outer.info.header) && nodes.is_subset(&outer.info.nodes))
+                    && nodes.iter().all(|node| !self.visited.contains(node)
+                        && self.function.predecessor_blocks(*node).all(|previous| previous == source || nodes.contains(&previous)));
+                owned.then_some((join, nodes))
+            })?;
+        // No path leads back to its start.
+        let header = NodeIndex::end();
+        let info = LoopInfo {
+            header,
+            init: source,
+            body_entry: source,
+            normal_exit: header,
+            join,
+            nodes,
+            res_locals: Vec::new(),
+            right: Vec::new(),
+            origin: None,
+            while_condition: None,
+            whole_header: false,
+            numeric: None,
+        };
+        let context = LoopContext {
+            info: &info,
+            exports: &[],
+            exhaustion_flag: None,
+            shared_adapters: &[],
+            results: &[],
+            adapter_entry: None,
+            exit_dispatch: None,
+        };
+        let base_rewrite = self.rewrite.clone();
+        let base_visited = self.visited.checkpoint();
+        let mut result = self.build_conditional_inner(source, statement, then_target, else_target, Some(&context), None);
+        if let Some(PathResult { block, next: Some(next) }) = &mut result && info.nodes.contains(next) {
+            let mut body = std::mem::take(block);
+            result = self.build_path(*next, Some(join), Some(&context)).map(|rest| {
+                body.extend_block(rest.block);
+                PathResult { block: body, next: rest.next }
+            });
+        }
+        let result = result.filter(|result| result.next.is_none_or(|next| next == join || next == header)
+            && !self.rewrite.iter().any(|(local, export)| base_rewrite.get(local) != Some(export)
+                && self.analysis.liveness(self.function).live_in(join, local)));
+        self.rewrite = base_rewrite;
+        let Some(result) = result else {
+            self.visited.restore(&base_visited);
+            return None;
+        };
+        Some(PathResult {
+            block: Block(vec![ast::Repeat::new(Literal::Boolean(true).into(), result.block).into()]),
+            next: Some(join),
+        })
+    }
+
+    /// When both arms of a post-dominated diamond inside a loop can jump into
+    /// the same inner `while` loop before `join` (such as a long `if/elseif`
+    /// chain feeding one shared tail loop), factor that loop out after a
+    /// single-shot `repeat ... until true` so it is structured once instead of
+    /// once per branch.
+    fn build_shared_loop_diamond(
+        &mut self,
+        source: NodeIndex,
+        statement: &If,
+        then_target: NodeIndex,
+        else_target: NodeIndex,
+        join: NodeIndex,
+        outer: &LoopContext<'_>,
+        allow_non_loop: bool,
+    ) -> Option<PathResult> {
+        let reach_before = |start: NodeIndex, stop_a: NodeIndex, stop_b: Option<NodeIndex>, keep_returns: bool| {
+            let mut seen = FxHashSet::default();
+            let mut work = vec![start];
+            while let Some(node) = work.pop() {
+                if node == stop_a
+                    || Some(node) == stop_b
+                    || node == outer.info.header
+                    || !outer.info.nodes.contains(&node)
+                    || !self.analysis.reachable.contains(&node)
+                    || (!keep_returns && is_return_block(self.function, node))
+                    || !seen.insert(node)
+                {
+                    continue;
+                }
+                work.extend(self.function.successor_blocks(node));
+            }
+            seen
+        };
+        let then_reach = reach_before(then_target, join, None, false);
+        let else_reach = reach_before(else_target, join, None, false);
+        let inside_unvisited_loop = |node: NodeIndex| {
+            self.analysis
+                .while_loops_by_header
+                .values()
+                .chain(self.analysis.loops_by_header.values())
+                .chain(self.analysis.numeric_loops_by_header.values())
+                .any(|enc| {
+                    enc.header != node
+                        && enc.header != outer.info.header
+                        && !self.visited.contains(&enc.header)
+                        && enc.nodes.is_subset(&outer.info.nodes)
+                        && enc.nodes.contains(&node)
+                })
+        };
+        let candidates = then_reach
+            .intersection(&else_reach)
+            .copied()
+            .filter(|&node| {
+                node != source
+                    && node != join
+                    && !self.visited.contains(&node)
+                    && !inside_unvisited_loop(node)
+                    && if let Some(linfo) = self.analysis.while_loops_by_header.get(&node) {
+                        linfo.nodes.is_subset(&outer.info.nodes)
+                            && self.function.predecessor_blocks(node).filter(|p| {
+                                !linfo.nodes.contains(p)
+                                    && (*p == source || then_reach.contains(p) || else_reach.contains(p))
+                            }).count() >= 2
+                    } else {
+                        allow_non_loop
+                            && !is_return_block(self.function, node)
+                            && !is_copyable_block(self.function, node)
+                            && !self.analysis.loops_by_header.contains_key(&node)
+                            && !self.analysis.numeric_loops_by_header.contains_key(&node)
+                            && self.function.predecessor_blocks(node).filter(|p| {
+                                *p == source || then_reach.contains(p) || else_reach.contains(p)
+                            }).count() >= 2
+                    }
+            })
+            .collect_vec();
+        let cand_reach: Vec<(NodeIndex, FxHashSet<NodeIndex>)> = candidates
+            .into_iter()
+            .map(|c| (c, reach_before(c, join, None, false)))
+            .collect();
+        let shared_loop = cand_reach
+            .iter()
+            .min_by_key(|(node, reach)| {
+                let downstream_cands = cand_reach
+                    .iter()
+                    .filter(|(other, _)| other != node && reach.contains(other))
+                    .count();
+                (downstream_cands, reach.len(), node.index())
+            })
+            .map(|(node, _)| *node)?;
+        let mut fwd_nodes = reach_before(then_target, join, Some(shared_loop), true);
+        fwd_nodes.extend(reach_before(else_target, join, Some(shared_loop), true));
+        if fwd_nodes.contains(&source)
+            || fwd_nodes.iter().any(|n| {
+                self.visited.contains(n)
+                    && (self.analysis.while_loops_by_header.contains_key(n)
+                        || (!is_return_block(self.function, *n)
+                            && !is_copyable_block(self.function, *n)))
+            })
+        {
+            return None;
+        }
+        let sentinel = NodeIndex::end();
+        let selector = RcLocal::default();
+        let mut dispatch = vec![(shared_loop, 1usize)];
+        let mut outer_forwards: Vec<(usize, Block)> = Vec::new();
+        if let Some((outer_sel, outer_targets)) = &outer.exit_dispatch {
+            for &(ot, ocode) in *outer_targets {
+                if ot != join && !dispatch.iter().any(|&(t, _)| t == ot) {
+                    let code = dispatch.len() + 1;
+                    dispatch.push((ot, code));
+                    outer_forwards.push((
+                        code,
+                        Block::from(vec![
+                            Assign::new(
+                                vec![LValue::Local(outer_sel.clone())],
+                                vec![Literal::Number(ocode as f64).into()],
+                            )
+                            .into(),
+                            Statement::Break(ast::Break {}),
+                        ]),
+                    ));
+                }
+            }
+        }
+        if outer.info.header != sentinel
+            && outer.info.header != join
+            && !dispatch.iter().any(|&(t, _)| t == outer.info.header)
+        {
+            let code = dispatch.len() + 1;
+            dispatch.push((outer.info.header, code));
+            outer_forwards.push((code, Block::from(vec![Statement::Continue(ast::Continue {})])));
+        }
+        if outer.info.join != sentinel
+            && outer.info.join != join
+            && !outer.info.nodes.contains(&outer.info.join)
+            && outer.exports.is_empty()
+            && outer.exhaustion_flag.is_none()
+            && (outer.adapter_entry.is_none() || outer.adapter_entry == Some(outer.info.join))
+            && !dispatch.iter().any(|&(t, _)| t == outer.info.join)
+        {
+            let code = dispatch.len() + 1;
+            dispatch.push((outer.info.join, code));
+            outer_forwards.push((code, Block::from(vec![Statement::Break(ast::Break {})])));
+        }
+        let fwd_info = LoopInfo {
+            header: sentinel,
+            init: source,
+            body_entry: source,
+            normal_exit: sentinel,
+            join,
+            nodes: fwd_nodes,
+            res_locals: Vec::new(),
+            right: Vec::new(),
+            origin: None,
+            while_condition: None,
+            whole_header: false,
+            numeric: None,
+        };
+        let fwd_ctx = LoopContext {
+            info: &fwd_info,
+            exports: &[],
+            exhaustion_flag: None,
+            shared_adapters: &[],
+            results: &[],
+            adapter_entry: None,
+            exit_dispatch: Some((selector.clone(), &dispatch)),
+        };
+        let base_ckpt = self.visited.checkpoint();
+        let base_rw = self.rewrite.clone();
+        let mut res = self.build_conditional_inner(
+            source,
+            statement,
+            then_target,
+            else_target,
+            Some(&fwd_ctx),
+            Some(join),
+        );
+        if let Some(PathResult { block, next: Some(next) }) = &mut res
+            && fwd_info.nodes.contains(next)
+        {
+            let mut body = std::mem::take(block);
+            res = self.build_path(*next, Some(join), Some(&fwd_ctx)).map(|rest| {
+                body.extend_block(rest.block);
+                PathResult { block: body, next: rest.next }
+            });
+        }
+        let rw_conflict = self.rewrite.iter().any(|(local, export)| {
+            base_rw.get(local) != Some(export)
+                && [join, shared_loop]
+                    .into_iter()
+                    .any(|port| self.analysis.liveness(self.function).live_in(port, local))
+        });
+        let Some(res) = res.filter(|r| {
+            !rw_conflict
+                && !self.visited.contains(&shared_loop)
+                && r.next.is_none_or(|n| n == join || n == sentinel)
+        }) else {
+            self.visited.restore(&base_ckpt);
+            self.rewrite = base_rw;
+            return None;
+        };
+        self.rewrite = base_rw.clone();
+        let mut step_info = outer.info.clone();
+        step_info.join = join;
+        let Some(tail_block) = self.build_exit_region_from(shared_loop, &step_info, Some(outer)) else {
+            self.visited.restore(&base_ckpt);
+            self.rewrite = base_rw;
+            return None;
+        };
+        let test = ast::Binary::new(
+            RValue::Local(selector.clone()),
+            Literal::Number(1.0).into(),
+            ast::BinaryOperation::Equal,
+        )
+        .into();
+        let mut chain = Block::default();
+        for (code, fwd_block) in outer_forwards.into_iter().rev() {
+            let ftest = ast::Binary::new(
+                RValue::Local(selector.clone()),
+                Literal::Number(code as f64).into(),
+                ast::BinaryOperation::Equal,
+            )
+            .into();
+            chain = Block::from(vec![If::new(ftest, fwd_block, chain).into()]);
+        }
+        let output = Block::from(vec![
+            Assign::new(vec![LValue::Local(selector)], vec![Literal::Number(0.0).into()]).into(),
+            ast::Repeat::new(Literal::Boolean(true).into(), res.block).into(),
+            If::new(test, tail_block, chain).into(),
+        ]);
+        Some(PathResult {
+            block: output,
+            next: Some(join),
+        })
+    }
+
+    /// Linearize an acyclic loop-contracted conditional DAG inside `outer` in
+    /// one topological pass using a forward-only selector variable and a
+    /// single-shot `repeat ... until true` per segment. Every inner natural
+    /// loop remains intact as its own native structured loop inside its
+    /// segment, avoiding exponential backtracking and preserving iteration-
+    /// local reference captures without falling back to a dispatcher loop.
+    fn build_topological_dag_diamond(
+        &mut self,
+        source: NodeIndex,
+        statement: &If,
+        then_target: NodeIndex,
+        else_target: NodeIndex,
+        join: NodeIndex,
+        outer: &LoopContext<'_>,
+    ) -> Option<PathResult> {
+        if outer.info.header == NodeIndex::end() && source == outer.info.init {
+            return None;
+        }
+        if !self.dag_tried.insert(source) {
+            return None;
+        }
+        if let Some(&mp) = self.dag_hint.get(&source) {
+            let res = self.build_topological_dag_diamond_mode(
+                source, statement, then_target, else_target, join, outer, mp,
+            );
+            if res.is_some() {
+                self.dag_tried.remove(&source);
+            }
+            return res;
+        }
+        let saved_dag_tried = self.dag_tried.clone();
+        if let Some(res) = self.build_topological_dag_diamond_mode(
+            source, statement, then_target, else_target, join, outer, false,
+        ) {
+            self.dag_tried.remove(&source);
+            self.dag_hint.insert(source, false);
+            return Some(res);
+        }
+        // With copying bounded, an internal join can have several owners
+        // even with steps left. Give each such join its own segment.
+        if self.steps_left == 0
+            || (self.last_resort && self.one_pass && self.arm_copies == ArmCopies::Bounded)
+        {
+            self.dag_tried = saved_dag_tried;
+            let res = self.build_topological_dag_diamond_mode(
+                source, statement, then_target, else_target, join, outer, true,
+            );
+            if res.is_some() {
+                self.dag_tried.remove(&source);
+                self.dag_hint.insert(source, true);
+            }
+            return res;
+        }
+        None
+    }
+
+    fn build_topological_dag_diamond_mode(
+        &mut self,
+        source: NodeIndex,
+        statement: &If,
+        then_target: NodeIndex,
+        else_target: NodeIndex,
+        join: NodeIndex,
+        outer: &LoopContext<'_>,
+        split_all_multipred: bool,
+    ) -> Option<PathResult> {
+        let sentinel = NodeIndex::end();
+        let is_outer_exit = |node: NodeIndex| {
+            node == join
+                || node == outer.info.header
+                || !outer.info.nodes.contains(&node)
+                || !self.analysis.reachable.contains(&node)
+                || outer
+                    .exit_dispatch
+                    .as_ref()
+                    .is_some_and(|(_, ts)| ts.iter().any(|&(t, _)| t == node))
+        };
+        let mut region = FxHashSet::default();
+        let mut work = vec![then_target, else_target];
+        while let Some(node) = work.pop() {
+            if is_outer_exit(node) || is_return_block(self.function, node) || !region.insert(node) {
+                continue;
+            }
+            if node == source {
+                return None;
+            }
+            if self.visited.contains(&node)
+                && (self.analysis.while_loops_by_header.contains_key(&node)
+                    || !is_copyable_block(self.function, node))
+            {
+                return None;
+            }
+            work.extend(self.function.successor_blocks(node));
+        }
+        if region.is_empty() {
+            return None;
+        }
+        // Contract each outermost unvisited inner loop inside `region` to its entry node.
+        let inner_loops: Vec<&LoopInfo> = self
+            .analysis
+            .while_loops_by_header
+            .values()
+            .chain(self.analysis.loops_by_init.values())
+            .chain(self.analysis.numeric_loops_by_init.values())
+            .filter(|l| {
+                l.init != outer.info.header
+                    && l.header != outer.info.header
+                    && region.contains(&l.init)
+                    && !self.visited.contains(&l.init)
+                    && l.nodes.is_subset(&outer.info.nodes)
+            })
+            .collect();
+        let mut rep_map = FxHashMap::<NodeIndex, NodeIndex>::default();
+        let mut loop_by_entry = FxHashMap::<NodeIndex, &LoopInfo>::default();
+        for &l in &inner_loops {
+            let enclosed = inner_loops.iter().any(|other| {
+                other.init != l.init
+                    && other.nodes.contains(&l.init)
+                    && (other.nodes.len() > l.nodes.len() || other.init.index() < l.init.index())
+            });
+            if enclosed {
+                continue;
+            }
+            loop_by_entry.insert(l.init, l);
+            for &n in &l.nodes {
+                if region.contains(&n) {
+                    rep_map.insert(n, l.init);
+                }
+            }
+        }
+        let rep = |n: NodeIndex| rep_map.get(&n).copied().unwrap_or(n);
+        let mut dag_nodes = FxHashSet::default();
+        for &n in &region {
+            dag_nodes.insert(rep(n));
+        }
+        let mut succs = FxHashMap::<NodeIndex, Vec<NodeIndex>>::default();
+        let mut indeg = FxHashMap::<NodeIndex, usize>::default();
+        let mut raw_preds = FxHashMap::<NodeIndex, usize>::default();
+        for &u in &dag_nodes {
+            succs.insert(u, Vec::new());
+            indeg.insert(u, 0);
+            raw_preds.insert(u, 0);
+        }
+        for t in [then_target, else_target] {
+            if region.contains(&t) {
+                *raw_preds.entry(rep(t)).or_default() += 1;
+            }
+        }
+        for &n in &region {
+            let u = rep(n);
+            for s in self.function.successor_blocks(n) {
+                if !region.contains(&s) {
+                    continue;
+                }
+                let v = rep(s);
+                if u == v {
+                    continue;
+                }
+                *raw_preds.entry(v).or_default() += 1;
+                let list = succs.get_mut(&u).unwrap();
+                if !list.contains(&v) {
+                    list.push(v);
+                    *indeg.get_mut(&v).unwrap() += 1;
+                }
+            }
+        }
+        let mut ready: Vec<NodeIndex> = indeg
+            .iter()
+            .filter_map(|(&u, &d)| (d == 0).then_some(u))
+            .sorted_by_key(|u| std::cmp::Reverse(u.index()))
+            .collect();
+        let mut topo = Vec::with_capacity(dag_nodes.len());
+        while let Some(u) = ready.pop() {
+            topo.push(u);
+            if let Some(list) = succs.get(&u) {
+                let mut newly_ready = Vec::new();
+                for &v in list {
+                    let d = indeg.get_mut(&v).unwrap();
+                    *d -= 1;
+                    if *d == 0 {
+                        newly_ready.push(v);
+                    }
+                }
+                newly_ready.sort_by_key(|v| std::cmp::Reverse(v.index()));
+                ready.extend(newly_ready);
+            }
+        }
+        let is_cyclic = topo.len() != dag_nodes.len();
+        let mut cycle_cuts = FxHashSet::default();
+        if is_cyclic {
+            while topo.len() < dag_nodes.len() {
+                let Some(&cut) = dag_nodes
+                    .iter()
+                    .filter(|u| indeg.get(u).copied().unwrap_or(0) > 0)
+                    .max_by(|a, b| {
+                        let ka = (
+                            raw_preds.get(a).copied().unwrap_or(0),
+                            indeg.get(a).copied().unwrap_or(0),
+                            std::cmp::Reverse(a.index()),
+                        );
+                        let kb = (
+                            raw_preds.get(b).copied().unwrap_or(0),
+                            indeg.get(b).copied().unwrap_or(0),
+                            std::cmp::Reverse(b.index()),
+                        );
+                        ka.cmp(&kb)
+                    })
+                else {
+                    return None;
+                };
+                cycle_cuts.insert(cut);
+                indeg.insert(cut, 0);
+                ready.push(cut);
+                while let Some(u) = ready.pop() {
+                    topo.push(u);
+                    if let Some(list) = succs.get(&u) {
+                        let mut newly_ready = Vec::new();
+                        for &v in list {
+                            let d = indeg.get_mut(&v).unwrap();
+                            if *d > 0 {
+                                *d -= 1;
+                                if *d == 0 {
+                                    newly_ready.push(v);
+                                }
+                            }
+                        }
+                        newly_ready.sort_by_key(|v| std::cmp::Reverse(v.index()));
+                        ready.extend(newly_ready);
+                    }
+                }
+            }
+        }
+        // Minimal owner-cut: assign every node in topological order the single
+        // segment owner that can reach it; promote a node to `shared_ordered`
+        // only when edges from at least two distinct owners meet there (or it
+        // breaks a cycle inside an irreducible subregion). This guarantees
+        // pairwise-disjoint segments (no cross-segment revisits) while keeping
+        // every single-owner diamond intact as structured `if`.
+        let (shared_ordered, shared_set) = if split_all_multipred {
+            let ordered: Vec<NodeIndex> = topo
+                .into_iter()
+                .filter(|u| cycle_cuts.contains(u) || raw_preds.get(u).copied().unwrap_or(0) >= 2)
+                .collect();
+            let set: FxHashSet<NodeIndex> = ordered.iter().copied().collect();
+            (ordered, set)
+        } else {
+            let then_owner = usize::MAX - 1;
+            let else_owner = usize::MAX - 2;
+            let mut owner = FxHashMap::<NodeIndex, usize>::default();
+            let mut shared_ordered = Vec::new();
+            let mut shared_set = FxHashSet::default();
+            let mut dag_preds = FxHashMap::<NodeIndex, Vec<NodeIndex>>::default();
+            for (&u, list) in &succs {
+                for &v in list {
+                    dag_preds.entry(v).or_default().push(u);
+                }
+            }
+            for &u in &topo {
+                let mut single: Option<usize> = None;
+                let mut mixed = cycle_cuts.contains(&u);
+                let mut feed = |o: usize| match single {
+                    None => single = Some(o),
+                    Some(prev) if prev != o => mixed = true,
+                    _ => {}
+                };
+                if region.contains(&then_target) && rep(then_target) == u {
+                    feed(then_owner);
+                }
+                if region.contains(&else_target) && rep(else_target) == u {
+                    feed(else_owner);
+                }
+                if let Some(ps) = dag_preds.get(&u) {
+                    for &p in ps {
+                        if shared_set.contains(&p) || cycle_cuts.contains(&p) {
+                            feed(p.index());
+                        } else if let Some(&po) = owner.get(&p) {
+                            feed(po);
+                        }
+                    }
+                }
+                if mixed {
+                    shared_set.insert(u);
+                    shared_ordered.push(u);
+                    owner.insert(u, u.index());
+                } else if let Some(o) = single {
+                    owner.insert(u, o);
+                }
+            }
+            (shared_ordered, shared_set)
+        };
+        if shared_ordered.is_empty() || shared_ordered.len() > 1024 {
+            return None;
+        }
+        let selector = RcLocal::default();
+        let mut all_dispatch: Vec<(NodeIndex, usize)> = shared_ordered
+            .iter()
+            .enumerate()
+            .map(|(i, &u)| (u, i + 1))
+            .collect();
+        let mut outer_forwards: Vec<(usize, Block)> = Vec::new();
+        if let Some((outer_sel, outer_targets)) = &outer.exit_dispatch {
+            for &(ot, ocode) in *outer_targets {
+                if ot != join && !all_dispatch.iter().any(|&(t, _)| t == ot) {
+                    let code = all_dispatch.len() + 1;
+                    all_dispatch.push((ot, code));
+                    outer_forwards.push((
+                        code,
+                        Block::from(vec![
+                            Assign::new(
+                                vec![LValue::Local(outer_sel.clone())],
+                                vec![Literal::Number(ocode as f64).into()],
+                            )
+                            .into(),
+                            Statement::Break(ast::Break {}),
+                        ]),
+                    ));
+                }
+            }
+        }
+        if outer.info.header != sentinel
+            && outer.info.header != join
+            && !all_dispatch.iter().any(|&(t, _)| t == outer.info.header)
+        {
+            let code = all_dispatch.len() + 1;
+            all_dispatch.push((outer.info.header, code));
+            outer_forwards.push((code, Block::from(vec![Statement::Continue(ast::Continue {})])));
+        }
+        if outer.info.join != sentinel
+            && outer.info.join != join
+            && !outer.info.nodes.contains(&outer.info.join)
+            && outer.exports.is_empty()
+            && outer.exhaustion_flag.is_none()
+            && (outer.adapter_entry.is_none() || outer.adapter_entry == Some(outer.info.join))
+            && !all_dispatch.iter().any(|&(t, _)| t == outer.info.join)
+        {
+            let code = all_dispatch.len() + 1;
+            all_dispatch.push((outer.info.join, code));
+            outer_forwards.push((code, Block::from(vec![Statement::Break(ast::Break {})])));
+        }
+        let collect_segment = |starts: &[NodeIndex], entry_node: Option<NodeIndex>| {
+            let mut seg = FxHashSet::default();
+            let mut q = starts.to_vec();
+            while let Some(node) = q.pop() {
+                if is_outer_exit(node) {
+                    continue;
+                }
+                if Some(node) != entry_node && shared_set.contains(&node) {
+                    continue;
+                }
+                if !seg.insert(node) {
+                    continue;
+                }
+                if let Some(linfo) = loop_by_entry.get(&node) {
+                    for &ln in &linfo.nodes {
+                        if seg.insert(ln) {
+                            q.extend(self.function.successor_blocks(ln));
+                        }
+                    }
+                }
+                q.extend(self.function.successor_blocks(node));
+            }
+            seg
+        };
+        let base_ckpt = self.visited.checkpoint();
+        let base_rw = self.rewrite.clone();
+        // Prior backtracking in `build_transfer_arm` may have drained
+        // `steps_left` right before this single-pass topological fallback.
+        let is_loop_root = outer.info.header != sentinel && source == outer.info.header;
+        let min_dag_steps = region.len().saturating_mul(256).max(32768);
+        if self.steps_left < min_dag_steps
+            && (self.dag_refills_left > 16 || (is_loop_root && self.dag_refills_left > 0))
+        {
+            self.dag_refills_left -= 1;
+            self.steps_left = min_dag_steps;
+        }
+        let has_live_rw_conflict = |this: &Self, ports: &[(NodeIndex, usize)]| {
+            this.rewrite.iter().any(|(local, export)| {
+                base_rw.get(local) != Some(export)
+                    && std::iter::once(join)
+                        .chain(ports.iter().map(|&(p, _)| p))
+                        .filter(|&p| p != sentinel)
+                        .any(|port| this.analysis.liveness(this.function).live_in(port, local))
+            })
+        };
+        let entry_nodes = collect_segment(&[then_target, else_target], None);
+        let mut written_in_region = FxHashSet::<RcLocal>::default();
+        let max_internal = shared_ordered.len();
+        let escapes = |local: &RcLocal| {
+            let liveness = self.analysis.liveness(self.function);
+            std::iter::once(join)
+                .chain(all_dispatch[max_internal..].iter().map(|&(port, _)| port))
+                .any(|port| port != sentinel && liveness.live_in(port, local))
+        };
+        if is_cyclic {
+            let mut ref_caps = FxHashSet::<RcLocal>::default();
+            let collect_rval_caps = |value: &RValue, out: &mut FxHashSet<RcLocal>| {
+                if let RValue::Closure(closure) = value {
+                    for upv in &closure.upvalues {
+                        if let ast::Upvalue::Ref(local) = upv {
+                            out.insert(local.clone());
+                        }
+                    }
+                }
+                value.traverse_rvalues_ref(&mut |nested| {
+                    if let RValue::Closure(closure) = nested {
+                        for upv in &closure.upvalues {
+                            if let ast::Upvalue::Ref(local) = upv {
+                                out.insert(local.clone());
+                            }
+                        }
+                    }
+                });
+            };
+            for &node in &region {
+                if let Some(block) = self.function.block(node) {
+                    for stmt in &block.0 {
+                        written_in_region.extend(stmt.values_written().into_iter().cloned());
+                        stmt.traverse_rvalues_ref(&mut |value| {
+                            if let RValue::Closure(closure) = value {
+                                for upv in &closure.upvalues {
+                                    if let ast::Upvalue::Ref(local) = upv {
+                                        ref_caps.insert(local.clone());
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+                for edge in self.function.edges(node) {
+                    for (param, value) in &edge.weight().arguments {
+                        written_in_region.insert(param.clone());
+                        collect_rval_caps(value, &mut ref_caps);
+                    }
+                }
+            }
+            if !ref_caps.is_empty() {
+                let liveness = self.analysis.liveness(self.function);
+                let seg_sets: Vec<FxHashSet<NodeIndex>> = std::iter::once(entry_nodes.clone())
+                    .chain(shared_ordered.iter().map(|&u| collect_segment(&[u], Some(u))))
+                    .collect();
+                let seg_touches = |nodes: &FxHashSet<NodeIndex>, target: &RcLocal| {
+                    nodes.iter().any(|&node| {
+                        let in_block = self.function.block(node).is_some_and(|block| {
+                            block.0.iter().any(|stmt| {
+                                stmt.values_read().into_iter().any(|l| l == target)
+                                    || stmt.values_written().into_iter().any(|l| l == target)
+                            })
+                        });
+                        in_block
+                            || self.function.edges(node).any(|edge| {
+                                edge.weight().arguments.iter().any(|(p, v)| {
+                                    p == target || v.values_read().into_iter().any(|l| l == target)
+                                })
+                            })
+                    })
+                };
+                for local in &ref_caps {
+                    if !written_in_region.contains(local) || liveness.live_in(source, local) {
+                        continue;
+                    }
+                    let hits = seg_sets.iter().filter(|s| seg_touches(s, local)).count();
+                    if hits > 1 || escapes(local) {
+                        return None;
+                    }
+                }
+            }
+        }
+        let entry_info = LoopInfo {
+            header: sentinel,
+            init: source,
+            body_entry: source,
+            normal_exit: sentinel,
+            join,
+            nodes: entry_nodes,
+            res_locals: Vec::new(),
+            right: Vec::new(),
+            origin: None,
+            while_condition: None,
+            whole_header: false,
+            numeric: None,
+        };
+        let entry_ctx = LoopContext {
+            info: &entry_info,
+            exports: &[],
+            exhaustion_flag: None,
+            shared_adapters: &[],
+            results: &[],
+            adapter_entry: None,
+            exit_dispatch: Some((selector.clone(), &all_dispatch)),
+        };
+        let stop_opt = (join != sentinel).then_some(join);
+        let mut entry_res = self.build_conditional_inner(
+            source,
+            statement,
+            then_target,
+            else_target,
+            Some(&entry_ctx),
+            stop_opt,
+        );
+        if let Some(PathResult { block, next: Some(next) }) = &mut entry_res
+            && entry_info.nodes.contains(next)
+        {
+            let mut body = std::mem::take(block);
+            entry_res = self.build_path(*next, stop_opt, Some(&entry_ctx)).map(|rest| {
+                body.extend_block(rest.block);
+                PathResult { block: body, next: rest.next }
+            });
+        }
+        let Some(entry_res) = entry_res.filter(|r| {
+            !has_live_rw_conflict(self, &all_dispatch)
+                && r.next.is_none_or(|n| n == join || n == sentinel)
+        }) else {
+            self.visited.restore(&base_ckpt);
+            self.rewrite = base_rw;
+            return None;
+        };
+        self.rewrite = base_rw.clone();
+        let mut output = Block::from(vec![
+            Assign::new(vec![LValue::Local(selector.clone())], vec![Literal::Number(0.0).into()]).into(),
+            ast::Repeat::new(Literal::Boolean(true).into(), entry_res.block).into(),
+        ]);
+        let mut cyclic_arms: Vec<(usize, Block)> = Vec::new();
+        for (i, &u) in shared_ordered.iter().enumerate() {
+            let code = i + 1;
+            let seg_dispatch = if is_cyclic { &all_dispatch[..] } else { &all_dispatch[i + 1..] };
+            let seg_nodes = collect_segment(&[u], Some(u));
+            let min_seg_steps = seg_nodes.len().saturating_mul(32).max(2048);
+            if self.steps_left < min_seg_steps
+                && (self.dag_refills_left > 16 || (is_loop_root && self.dag_refills_left > 0))
+            {
+                self.dag_refills_left -= 1;
+                self.steps_left = min_seg_steps;
+            }
+            let seg_info = LoopInfo {
+                header: sentinel,
+                init: u,
+                body_entry: u,
+                normal_exit: sentinel,
+                join,
+                nodes: seg_nodes,
+                res_locals: Vec::new(),
+                right: Vec::new(),
+                origin: None,
+                while_condition: None,
+                whole_header: false,
+                numeric: None,
+            };
+            let seg_ctx = LoopContext {
+                info: &seg_info,
+                exports: &[],
+                exhaustion_flag: None,
+                shared_adapters: &[],
+                results: &[],
+                adapter_entry: None,
+                exit_dispatch: Some((selector.clone(), seg_dispatch)),
+            };
+            let built = if is_cyclic {
+                self.build_path_inner_with_entry(u, stop_opt, Some(&seg_ctx), true)
+            } else {
+                self.build_path(u, stop_opt, Some(&seg_ctx))
+            };
+            let Some(seg_res) = built.filter(|r| {
+                !has_live_rw_conflict(self, seg_dispatch)
+                    && r.next.is_none_or(|n| n == join || n == sentinel)
+            }) else {
+                self.visited.restore(&base_ckpt);
+                self.rewrite = base_rw;
+                return None;
+            };
+            self.rewrite = base_rw.clone();
+            let arm_block = Block::from(vec![
+                Assign::new(vec![LValue::Local(selector.clone())], vec![Literal::Number(0.0).into()]).into(),
+                ast::Repeat::new(Literal::Boolean(true).into(), seg_res.block).into(),
+            ]);
+            if is_cyclic {
+                cyclic_arms.push((code, arm_block));
+            } else {
+                let test = ast::Binary::new(
+                    RValue::Local(selector.clone()),
+                    Literal::Number(code as f64).into(),
+                    ast::BinaryOperation::Equal,
+                )
+                .into();
+                output.push(If::new(test, arm_block, Block::default()).into());
+            }
+        }
+        if is_cyclic && !cyclic_arms.is_empty() {
+            // Only wrap the minimal slice containing cyclic back-edges in a
+            // `while` loop so leading and trailing acyclic dispatch segments
+            // stay outside loop scope during local coalescing.
+            let n_int = shared_ordered.len();
+            let mut in_cycle_band = vec![false; n_int];
+            for (i, &u) in shared_ordered.iter().enumerate() {
+                if cycle_cuts.contains(&u) {
+                    in_cycle_band[i] = true;
+                }
+            }
+            let code_of: FxHashMap<NodeIndex, usize> = shared_ordered
+                .iter()
+                .enumerate()
+                .map(|(i, &u)| (u, i))
+                .collect();
+            for (i, &u) in shared_ordered.iter().enumerate() {
+                let seg = collect_segment(&[u], Some(u));
+                for &n in &seg {
+                    for s in self.function.successor_blocks(n) {
+                        if let Some(&j) = code_of.get(&rep(s))
+                            && j <= i
+                        {
+                            for k in j..=i {
+                                in_cycle_band[k] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let first_cyc = in_cycle_band.iter().position(|&b| b).unwrap_or(0);
+            let last_cyc = in_cycle_band.iter().rposition(|&b| b).unwrap_or(n_int - 1);
+            let mut mid_arms = Vec::new();
+            let mut post_arms = Vec::new();
+            for (idx, (code, arm_block)) in cyclic_arms.into_iter().enumerate() {
+                if idx < first_cyc {
+                    let test = ast::Binary::new(
+                        RValue::Local(selector.clone()),
+                        Literal::Number(code as f64).into(),
+                        ast::BinaryOperation::Equal,
+                    )
+                    .into();
+                    output.push(If::new(test, arm_block, Block::default()).into());
+                } else if idx <= last_cyc {
+                    mid_arms.push((code, arm_block));
+                } else {
+                    post_arms.push((code, arm_block));
+                }
+            }
+            if !mid_arms.is_empty() {
+                // One turn runs one arm, so what an arm leaves for another
+                // outlives the turn. Passes behind this one declare a local
+                // where its uses are: with all of them in the loop, a new one
+                // each turn. A store above the loop keeps it one variable.
+                let mut outside = FxHashSet::default();
+                for block in std::iter::once(&output).chain(post_arms.iter().map(|(_, arm)| arm)) {
+                    collect_locals(block, &mut outside);
+                }
+                let liveness = self.analysis.liveness(self.function);
+                let carried = written_in_region
+                    .iter()
+                    .filter(|local| {
+                        !outside.contains(*local)
+                            && !self.protected_locals.contains(*local)
+                            && !self.rewrite.contains_key(*local)
+                            && !escapes(local)
+                            && !liveness.live_in(source, local)
+                            && shared_ordered[first_cyc..=last_cyc].iter().any(|&arm| liveness.live_in(arm, local))
+                    })
+                    .sorted_by_key(|local| local.stable_id());
+                for local in carried {
+                    output.push(Assign::new(vec![LValue::Local(local.clone())], vec![Literal::Nil.into()]).into());
+                }
+                let mut body_chain = Block::default();
+                for (code, arm_block) in mid_arms.into_iter().rev() {
+                    let test = ast::Binary::new(
+                        RValue::Local(selector.clone()),
+                        Literal::Number(code as f64).into(),
+                        ast::BinaryOperation::Equal,
+                    )
+                    .into();
+                    body_chain = Block::from(vec![If::new(test, arm_block, body_chain).into()]);
+                }
+                let lo_code = (first_cyc + 1) as f64;
+                let hi_code = (last_cyc + 1) as f64;
+                let ge_lo: RValue = ast::Binary::new(
+                    RValue::Local(selector.clone()),
+                    Literal::Number(lo_code).into(),
+                    ast::BinaryOperation::GreaterThanOrEqual,
+                )
+                .into();
+                let le_hi: RValue = ast::Binary::new(
+                    RValue::Local(selector.clone()),
+                    Literal::Number(hi_code).into(),
+                    ast::BinaryOperation::LessThanOrEqual,
+                )
+                .into();
+                let cond = ast::Binary::new(ge_lo, le_hi, ast::BinaryOperation::And).into();
+                output.push(ast::While::new(cond, body_chain).into());
+            }
+            for (code, arm_block) in post_arms {
+                let test = ast::Binary::new(
+                    RValue::Local(selector.clone()),
+                    Literal::Number(code as f64).into(),
+                    ast::BinaryOperation::Equal,
+                )
+                .into();
+                output.push(If::new(test, arm_block, Block::default()).into());
+            }
+        }
+        if !outer_forwards.is_empty() {
+            let mut chain = Block::default();
+            for (code, fwd_block) in outer_forwards.into_iter().rev() {
+                let ftest = ast::Binary::new(
+                    RValue::Local(selector.clone()),
+                    Literal::Number(code as f64).into(),
+                    ast::BinaryOperation::Equal,
+                )
+                .into();
+                chain = Block::from(vec![If::new(ftest, fwd_block, chain).into()]);
+            }
+            output.extend_block(chain);
+        }
+        Some(PathResult {
+            block: output,
+            next: stop_opt,
+        })
     }
 
     fn reaches_in_iteration(&self, start: NodeIndex, join: NodeIndex, info: &LoopInfo) -> bool {
@@ -6388,13 +9836,34 @@ impl<'a> Builder<'a> {
     fn build_conditional_inner(
         &mut self,
         source: NodeIndex,
-        statement: If,
+        statement: &If,
         then_target: NodeIndex,
         else_target: NodeIndex,
         context: Option<&LoopContext<'_>>,
         stop: Option<NodeIndex>,
     ) -> Option<PathResult> {
         if let Some(ctx) = context {
+            if self.last_resort
+                && self.allow_shared_tail
+                && !(ctx.info.header == NodeIndex::end() && source == ctx.info.init)
+            {
+                let visits = self.cond_visits.entry(source).or_insert(0);
+                *visits = visits.saturating_add(1);
+                if self.dag_hint.contains_key(&source)
+                    || (!self.dag_hint.is_empty() && *visits >= 20)
+                {
+                    let hint_join = stop
+                        .filter(|&j| j != NodeIndex::end() && (j == ctx.info.header || ctx.info.nodes.contains(&j)))
+                        .unwrap_or_else(|| if ctx.info.header != NodeIndex::end() { ctx.info.header } else { ctx.info.join });
+                    if hint_join != NodeIndex::end()
+                        && let Some(res) = self.build_topological_dag_diamond(
+                            source, statement, then_target, else_target, hint_join, ctx,
+                        )
+                    {
+                        return Some(res);
+                    }
+                }
+            }
             // A common compiler diamond can expose a shared tail through one
             // arm of a nested conditional:
             //
@@ -6409,19 +9878,37 @@ impl<'a> Builder<'a> {
             // the nested node is a pure conditional terminator and all four
             // edges carry no phi transfers; edge-sensitive variants remain
             // on the certified fallback path.
-            if let Some((inner, common_target, alternate_target, inner_then_is_common)) =
-                self.shared_tail_shape(source, then_target, else_target, ctx)
+            // Both arms are walked to the header, so a nested conditional that
+            // meets its caller's stop on the way must leave that node to it.
+            if let Some((inner, common_target, alternate_target, inner_then_is_common)) = self
+                .shared_tail_shape(source, then_target, else_target, ctx)
+                .filter(|&(_, common, alternate, _)| {
+                    stop.is_none_or(|stop| {
+                        stop == ctx.info.header
+                            || !ctx.info.nodes.contains(&stop)
+                            || !(self.reaches_in_iteration(common, stop, ctx.info)
+                                || self.reaches_in_iteration(alternate, stop, ctx.info))
+                    })
+                })
             {
-                return self.build_shared_tail_conditional(
+                let st_rw = self.rewrite.clone();
+                let st_vis = self.visited.checkpoint();
+                let st_sj = self.shared_joins.len();
+                if let Some(result) = self.build_shared_tail_conditional(
                     source,
                     statement,
                     then_target,
                     common_target,
-                    inner,
+                    &inner,
                     alternate_target,
                     inner_then_is_common,
                     ctx,
-                );
+                ) {
+                    return Some(result);
+                }
+                self.rewrite = st_rw;
+                self.visited.restore(&st_vis);
+                self.shared_joins.truncate(st_sj);
             }
             let inside_join =
                 common_postdominator(&[then_target, else_target], &self.analysis.post_dominators)
@@ -6430,20 +9917,50 @@ impl<'a> Builder<'a> {
                     // in a later iteration. That is not a join of the current
                     // arms; prefer their actual shared continuation instead.
                     .filter(|join| {
-                        !ctx.info.whole_header
-                            || (self.reaches_in_iteration(then_target, *join, ctx.info)
-                                && self.reaches_in_iteration(else_target, *join, ctx.info))
+                        self.reaches_in_iteration(then_target, *join, ctx.info)
+                            && self.reaches_in_iteration(else_target, *join, ctx.info)
                     });
             if let Some(join) = inside_join {
-                return self.build_inside_join_conditional(
+                if self.last_resort
+                    && self.allow_shared_tail
+                    && let Some(factored) = self.build_shared_loop_diamond(
+                        source,
+                        statement,
+                        then_target,
+                        else_target,
+                        join,
+                        ctx,
+                        false,
+                    )
+                {
+                    return Some(factored);
+                }
+                let ij_rw = self.rewrite.clone();
+                let ij_vis = self.visited.checkpoint();
+                if let Some(res) = self.build_inside_join_conditional(
                     source,
-                    &statement,
+                    statement,
                     then_target,
                     else_target,
                     join,
                     ctx.info.whole_header,
                     ctx,
-                );
+                ) {
+                    return Some(res);
+                }
+                if self.last_resort && self.allow_shared_tail {
+                    self.rewrite = ij_rw;
+                    self.visited.restore(&ij_vis);
+                    return self.build_topological_dag_diamond(
+                        source,
+                        statement,
+                        then_target,
+                        else_target,
+                        join,
+                        ctx,
+                    );
+                }
+                return None;
             }
             // No post-dominator join exists when an arm terminates (`return`,
             // `break`, `continue`).  If the arms still share a tail inside the
@@ -6457,6 +9974,8 @@ impl<'a> Builder<'a> {
                     && *join != ctx.info.header
                     && ctx.info.nodes.contains(join)
                     && self.may_guard_to(*join)
+                    && (self.reaches_in_iteration(then_target, *join, ctx.info)
+                        || self.reaches_in_iteration(else_target, *join, ctx.info))
             });
             let candidates = [
                 self.shared_tail_join(then_target, else_target, Some(ctx), stop),
@@ -6464,7 +9983,12 @@ impl<'a> Builder<'a> {
             ];
             let mut tried = None;
             for join in candidates.into_iter().flatten() {
-                if tried == Some(join) {
+                if tried == Some(join)
+                    || ctx
+                        .exit_dispatch
+                        .as_ref()
+                        .is_some_and(|(_, ts)| ts.iter().any(|&(t, _)| t == join))
+                {
                     continue;
                 }
                 tried = Some(join);
@@ -6473,7 +9997,7 @@ impl<'a> Builder<'a> {
                 self.shared_joins.push(join);
                 let result = self.build_inside_join_conditional(
                     source,
-                    &statement,
+                    statement,
                     then_target,
                     else_target,
                     join,
@@ -6481,11 +10005,16 @@ impl<'a> Builder<'a> {
                     ctx,
                 );
                 self.shared_joins.pop();
+                let can_reenter_join = !self.visited.contains(&join)
+                    || (!self.analysis.while_loops_by_header.contains_key(&join)
+                        && (is_return_block(self.function, join)
+                            || is_copyable_block(self.function, join)));
                 if let Some(result) = result
-                    // The continuation must still be able to start at the
-                    // join: an arm may have consumed it through a nested
-                    // region (for example a loop exit adapter).
-                    && !self.visited.contains(&join)
+                    // The continuation must still be able to walk from the
+                    // join without colliding with non-copyable nodes that a
+                    // bypassing arm just consumed.
+                    && can_reenter_join
+                    && !self.continuation_hits_branch(join, Some(ctx), stop, &base_visited)
                 {
                     if ast::env_flag!("MEDAL_DEBUG_RESTRUCTURE") {
                         eprintln!(
@@ -6517,7 +10046,38 @@ impl<'a> Builder<'a> {
                 .weight()
                 .clone();
             let then_transfer = self.edge_transfer(&then_edge, &base_rewrite)?;
-            let then_result = self.build_transfer_arm(source, then_target, ctx)?;
+            let try_shared_loop_fallback = |this: &mut Self,
+                                            base_rw: &FxHashMap<RcLocal, RcLocal>,
+                                            base_vis: &VisitCheckpoint| {
+                this.rewrite = base_rw.clone();
+                this.visited.restore(base_vis);
+                if !(this.last_resort && this.allow_shared_tail) {
+                    return None;
+                }
+                let fallback_join = stop
+                    .filter(|&j| j != NodeIndex::end() && (j == ctx.info.header || ctx.info.nodes.contains(&j)))
+                    .unwrap_or_else(|| {
+                        if ctx.info.header != NodeIndex::end() {
+                            ctx.info.header
+                        } else {
+                            ctx.info.join
+                        }
+                    });
+                if fallback_join == NodeIndex::end() {
+                    return None;
+                }
+                this.build_topological_dag_diamond(
+                    source,
+                    statement,
+                    then_target,
+                    else_target,
+                    fallback_join,
+                    ctx,
+                )
+            };
+            let Some(then_result) = self.build_transfer_arm(source, then_target, ctx) else {
+                return try_shared_loop_fallback(self, &base_rewrite, &base_visited);
+            };
             let mut then_rewrite = self.rewrite.clone();
             self.rewrite = base_rewrite.clone();
             let then_visited = self.visited.take_branch(&base_visited);
@@ -6530,8 +10090,13 @@ impl<'a> Builder<'a> {
                 .weight()
                 .clone();
             let else_transfer = self.edge_transfer(&else_edge, &base_rewrite)?;
-            let else_result = self.build_transfer_arm(source, else_target, ctx)?;
+            let Some(else_result) = self.build_transfer_arm(source, else_target, ctx) else {
+                return try_shared_loop_fallback(self, &base_rewrite, &base_visited);
+            };
             let mut else_rewrite = self.rewrite.clone();
+            if !self.allow_arm_copy(&then_visited, &base_visited) {
+                return try_shared_loop_fallback(self, &base_rewrite, &base_visited);
+            }
             let copied_cells = self.copied_cell_renames(&then_visited);
             self.visited.merge(then_visited);
             let continuation = (then_result.next == Some(ctx.info.header)
@@ -6546,15 +10111,20 @@ impl<'a> Builder<'a> {
             // created by only one such arm cannot be published globally: the
             // non-reaching arm has no continuation environment to receive the
             // export, and the post-loop path is distinct from the header.
-            // Reject the mixed-port rewrite before optional-gap materialization
-            // so no assignment can be appended after a terminal statement.
-            if !both_reach_continuation && then_rewrite != else_rewrite {
+            // Reject a mixed-port rewrite some port reads before optional-gap
+            // materialization so no assignment can be appended after a
+            // terminal statement.
+            if !both_reach_continuation && then_rewrite.keys().chain(else_rewrite.keys()).any(|key| {
+                then_rewrite.get(key) != else_rewrite.get(key)
+                    && [ctx.info.header, ctx.info.normal_exit, ctx.info.join].into_iter()
+                        .any(|port| self.analysis.liveness(self.function).live_in(port, key))
+            }) {
                 return self.reject_unsafe(UnsafeStructureReason::LiveBranchRewrite);
             }
             let mut then_block = then_transfer;
-            then_block.extend(then_result.block.0);
+            then_block.extend_block(then_result.block);
             let mut else_block = else_transfer;
-            else_block.extend(else_result.block.0);
+            else_block.extend_block(else_result.block);
             rename_copied_cells(&mut else_block, &copied_cells);
             self.materialize_optional_export_gaps(
                 &base_rewrite,
@@ -6567,17 +10137,12 @@ impl<'a> Builder<'a> {
             )?;
             self.rewrite =
                 self.reconcile_rewrite(&base_rewrite, &then_rewrite, &else_rewrite, continuation)?;
-            let mut condition = statement.condition.clone();
-            for local in condition.values_read_mut() {
-                if let Some(replacement) = base_rewrite.get(local) {
-                    *local = replacement.clone();
-                }
-            }
+            let mut condition = self.rewrite_rvalue_with(statement.condition.clone(), &base_rewrite);
             strip_terminal_continue(&mut then_block);
             strip_terminal_continue(&mut else_block);
             simplify_conditional(&mut condition, &mut then_block, &mut else_block);
             Some(PathResult {
-                block: Block::from(vec![If::new(condition, then_block, else_block).into()]),
+                block: Block::from(vec![If::new(condition, then_block, else_block).from_branch(statement.node_origin.clone()).into()]),
                 next: Some(ctx.info.header),
             })
         } else {
@@ -6607,15 +10172,20 @@ impl<'a> Builder<'a> {
                     self.shared_joins.push(shared);
                     let result = self.build_plain_conditional(
                         source,
-                        &statement,
+                        statement,
                         then_target,
                         else_target,
                         Some(shared),
                         true,
                     );
                     self.shared_joins.pop();
+                    let can_reenter_shared = !self.visited.contains(&shared)
+                        || (!self.analysis.while_loops_by_header.contains_key(&shared)
+                            && (is_return_block(self.function, shared)
+                                || is_copyable_block(self.function, shared)));
                     if let Some(result) = result
-                        && !self.visited.contains(&shared)
+                        && can_reenter_shared
+                        && !self.continuation_hits_branch(shared, None, stop, &base_visited)
                     {
                         if ast::env_flag!("MEDAL_DEBUG_RESTRUCTURE") {
                             eprintln!(
@@ -6637,7 +10207,56 @@ impl<'a> Builder<'a> {
                     self.visited.restore(&base_visited);
                 }
             }
-            self.build_plain_conditional(source, &statement, then_target, else_target, join, false)
+            let plain_base_rw = self.rewrite.clone();
+            let plain_base_vis = self.visited.checkpoint();
+            if let Some(res) =
+                self.build_plain_conditional(source, statement, then_target, else_target, join, false)
+            {
+                return Some(res);
+            }
+            if self.last_resort && self.allow_shared_tail {
+                self.rewrite = plain_base_rw;
+                self.visited.restore(&plain_base_vis);
+                let sentinel = NodeIndex::end();
+                let fallback_join = join.or(stop).unwrap_or(sentinel);
+                let root_info = LoopInfo {
+                    header: sentinel,
+                    init: sentinel,
+                    body_entry: source,
+                    normal_exit: sentinel,
+                    join: fallback_join,
+                    nodes: self
+                        .function
+                        .graph()
+                        .node_indices()
+                        .filter(|n| self.analysis.reachable.contains(n))
+                        .collect(),
+                    res_locals: Vec::new(),
+                    right: Vec::new(),
+                    origin: None,
+                    while_condition: None,
+                    whole_header: false,
+                    numeric: None,
+                };
+                let root_ctx = LoopContext {
+                    info: &root_info,
+                    exports: &[],
+                    exhaustion_flag: None,
+                    shared_adapters: &[],
+                    results: &[],
+                    adapter_entry: None,
+                    exit_dispatch: None,
+                };
+                return self.build_topological_dag_diamond(
+                    source,
+                    statement,
+                    then_target,
+                    else_target,
+                    fallback_join,
+                    &root_ctx,
+                );
+            }
+            None
         }
     }
 
@@ -6730,12 +10349,15 @@ impl<'a> Builder<'a> {
             // into; leave this shape to the ordinary arm builder.
             return None;
         }
+        if !self.allow_arm_copy(&then_visited, &base_visited) {
+            return None;
+        }
         let copied_cells = self.copied_cell_renames(&then_visited);
         self.visited.merge(then_visited);
         let mut then_block = then_transfer;
-        then_block.extend(then_result.block.0);
+        then_block.extend_block(then_result.block);
         let mut else_block = else_transfer;
-        else_block.extend(else_result.block.0);
+        else_block.extend_block(else_result.block);
         rename_copied_cells(&mut else_block, &copied_cells);
         self.materialize_optional_export_gaps(
             &base_rewrite,
@@ -6752,15 +10374,10 @@ impl<'a> Builder<'a> {
             &else_rewrite,
             Some(join),
         )?;
-        let mut condition = statement.condition.clone();
-        for local in condition.values_read_mut() {
-            if let Some(replacement) = base_rewrite.get(local) {
-                *local = replacement.clone();
-            }
-        }
+        let mut condition = self.rewrite_rvalue_with(statement.condition.clone(), &base_rewrite);
         simplify_conditional(&mut condition, &mut then_block, &mut else_block);
         return Some(PathResult {
-            block: Block::from(vec![If::new(condition, then_block, else_block).into()]),
+            block: Block::from(vec![If::new(condition, then_block, else_block).from_branch(statement.node_origin.clone()).into()]),
             next: Some(join),
         });
     }
@@ -6813,13 +10430,19 @@ impl<'a> Builder<'a> {
         if shared_tail && !both_reach && then_rewrite != else_rewrite {
             return None;
         }
+        if !self.allow_arm_copy(&then_visited, &base_visited) {
+            return None;
+        }
         let copied_cells = self.copied_cell_renames(&then_visited);
         self.visited.merge(then_visited);
         let mut then_block = then_transfer;
-        then_block.extend(then_result.block.0);
+        then_block.extend_block(then_result.block);
         let mut else_block = else_transfer;
-        else_block.extend(else_result.block.0);
-        rename_copied_cells(&mut else_block, &copied_cells);
+        else_block.extend_block(else_result.block);
+        if !copied_cells.is_empty() {
+            fill_deferred(&mut else_block, &mut |node| self.function.block(node).unwrap().clone());
+            rename_copied_cells(&mut else_block, &copied_cells);
+        }
         self.materialize_optional_export_gaps(
             &base_rewrite,
             &mut then_rewrite,
@@ -6831,15 +10454,10 @@ impl<'a> Builder<'a> {
         )?;
         self.rewrite =
             self.reconcile_rewrite(&base_rewrite, &then_rewrite, &else_rewrite, join)?;
-        let mut condition = statement.condition.clone();
-        for local in condition.values_read_mut() {
-            if let Some(replacement) = base_rewrite.get(local) {
-                *local = replacement.clone();
-            }
-        }
+        let mut condition = self.rewrite_rvalue_with(statement.condition.clone(), &base_rewrite);
         simplify_conditional(&mut condition, &mut then_block, &mut else_block);
         Some(PathResult {
-            block: Block::from(vec![If::new(condition, then_block, else_block).into()]),
+            block: Block::from(vec![If::new(condition, then_block, else_block).from_branch(statement.node_origin.clone()).into()]),
             next: join,
         })
     }
@@ -6864,41 +10482,113 @@ impl<'a> Builder<'a> {
                 && !self.visited.contains(&node)
                 && ctx.is_none_or(|ctx| node != ctx.info.header && ctx.info.nodes.contains(&node))
         };
-        // Forward reachability that records but never expands `stop` (the
-        // enclosing walk's end) and `candidate` (the join under test).
-        let reach = |start: NodeIndex, candidate: Option<NodeIndex>| {
+        let mut sc = self.tail_scratch.borrow_mut();
+        sc.ensure_len(self.function.graph().node_bound());
+        let g_all = sc.next_all();
+
+        // Forward reachability into a generation-stamped array, recording
+        // visited nodes (excluding `candidate`) into `out` when provided.
+        let reach_into = |start: NodeIndex,
+                          candidate: Option<NodeIndex>,
+                          stamp: &mut [u32],
+                          gen_mark: u32,
+                          work: &mut Vec<NodeIndex>,
+                          mut out: Option<&mut Vec<NodeIndex>>| {
             #[cfg(test)]
             SHARED_TAIL_REACH_CALLS.with(|count| count.set(count.get() + 1));
-            let mut seen = FxHashSet::default();
-            let mut work = vec![start];
+            if let Some(ref mut v) = out {
+                v.clear();
+            }
+            work.clear();
+            work.push(start);
             while let Some(node) = work.pop() {
                 #[cfg(test)]
                 SHARED_TAIL_NODE_POPS.with(|count| count.set(count.get() + 1));
-                if !allowed(node) || !seen.insert(node) {
+                let idx = node.index();
+                if !allowed(node) || stamp[idx] == gen_mark {
                     continue;
+                }
+                stamp[idx] = gen_mark;
+                if Some(node) != candidate
+                    && let Some(ref mut v) = out
+                {
+                    v.push(node);
                 }
                 if Some(node) == candidate || Some(node) == stop {
                     continue;
                 }
                 work.extend(self.function.successor_blocks(node));
             }
-            seen
+            if let Some(cand) = candidate {
+                stamp[cand.index()] = 0;
+            }
         };
-        let then_all = reach(then_target, None);
-        let else_all = reach(else_target, None);
-        let mut common = then_all.intersection(&else_all).copied().collect_vec();
-        if common.is_empty() || common.len() > 256 {
+
+        {
+            let SharedTailScratch {
+                then_all,
+                else_all,
+                work,
+                common,
+                ..
+            } = &mut *sc;
+            reach_into(then_target, None, then_all, g_all, work, None);
+            // Collect `else_all` and `common = then_all ∩ else_all` in one pass.
+            #[cfg(test)]
+            SHARED_TAIL_REACH_CALLS.with(|count| count.set(count.get() + 1));
+            common.clear();
+            work.clear();
+            work.push(else_target);
+            while let Some(node) = work.pop() {
+                #[cfg(test)]
+                SHARED_TAIL_NODE_POPS.with(|count| count.set(count.get() + 1));
+                let idx = node.index();
+                if !allowed(node) || else_all[idx] == g_all {
+                    continue;
+                }
+                else_all[idx] = g_all;
+                if then_all[idx] == g_all {
+                    common.push(node);
+                }
+                if Some(node) == stop {
+                    continue;
+                }
+                work.extend(self.function.successor_blocks(node));
+            }
+        }
+
+        if sc.common.is_empty() {
             return None;
         }
-        common.sort_by_key(|node| node.index());
+        sc.common.sort_by_key(|node| node.index());
+        if sc.common.len() > 256 {
+            // Too many to try each: the join leads into the rest of the shared
+            // code, so it is entered from outside of it.
+            // shortcut: the first 256 entries, until a search linear in the tail replaces it.
+            let SharedTailScratch {
+                then_all,
+                else_all,
+                common,
+                ..
+            } = &mut *sc;
+            common.retain(|&node| {
+                self.function.predecessor_blocks(node).any(|predecessor| {
+                    let pi = predecessor.index();
+                    !(then_all[pi] == g_all && else_all[pi] == g_all)
+                })
+            });
+            common.truncate(256);
+        }
         let mut best: Option<(usize, NodeIndex)> = None;
-        let mut viable: Option<FxHashSet<NodeIndex>> = None;
-        for candidate in common {
+        let mut g_viable: Option<u32> = None;
+        let n_common = sc.common.len();
+        for ci in 0..n_common {
+            let candidate = sc.common[ci];
             #[cfg(test)]
             let prune = !REFERENCE_SHARED_TAIL.with(std::cell::Cell::get);
             #[cfg(not(test))]
             let prune = true;
-            if prune && viable.as_ref().is_some_and(|nodes| !nodes.contains(&candidate)) {
+            if prune && g_viable.is_some_and(|gv| sc.viable[candidate.index()] != gv) {
                 continue;
             }
             // The continuation walk must be able to start at the join: a
@@ -6910,14 +10600,61 @@ impl<'a> Builder<'a> {
             {
                 continue;
             }
-            let mut pre_then = reach(then_target, Some(candidate));
-            let mut pre_else = reach(else_target, Some(candidate));
-            pre_then.remove(&candidate);
-            pre_else.remove(&candidate);
-            if !pre_then.is_disjoint(&pre_else) {
+            let g_pre = sc.next_pre();
+            {
+                let SharedTailScratch {
+                    pre_then,
+                    pre_else,
+                    work,
+                    pre_then_nodes,
+                    pre_else_nodes,
+                    ..
+                } = &mut *sc;
+                reach_into(then_target, Some(candidate), pre_then, g_pre, work, Some(pre_then_nodes));
+                reach_into(else_target, Some(candidate), pre_else, g_pre, work, Some(pre_else_nodes));
+            }
+            let overlaps = sc.pre_else_nodes.iter().any(|&node| {
+                sc.pre_then[node.index()] == g_pre
+                    && (self.analysis.while_loops_by_header.contains_key(&node)
+                        || (!is_return_block(self.function, node)
+                            && !is_copyable_block(self.function, node)))
+            });
+            if overlaps {
                 continue;
             }
-            let size = pre_then.len() + pre_else.len();
+            let may_rehit_pre = |node: NodeIndex, then_all: &[u32], else_all: &[u32]| {
+                let ni = node.index();
+                node != candidate
+                    && then_all[ni] == g_all
+                    && else_all[ni] == g_all
+                    && (self.analysis.while_loops_by_header.contains_key(&node)
+                        || (!is_return_block(self.function, node)
+                            && !is_copyable_block(self.function, node)))
+            };
+            let needs_post = sc
+                .pre_then_nodes
+                .iter()
+                .chain(&sc.pre_else_nodes)
+                .any(|&node| may_rehit_pre(node, &sc.then_all, &sc.else_all));
+            if needs_post {
+                let g_post = sc.next_post();
+                {
+                    let SharedTailScratch { post, work, .. } = &mut *sc;
+                    reach_into(candidate, None, post, g_post, work, None);
+                }
+                let rehits = sc
+                    .pre_then_nodes
+                    .iter()
+                    .chain(&sc.pre_else_nodes)
+                    .any(|&node| {
+                        sc.post[node.index()] == g_post
+                            && may_rehit_pre(node, &sc.then_all, &sc.else_all)
+                    });
+                if rehits {
+                    continue;
+                }
+            }
+            let size = sc.pre_then_nodes.len() + sc.pre_else_nodes.len();
             if best.is_none_or(|(best_size, _)| size < best_size) {
                 best = Some((size, candidate));
             }
@@ -6926,10 +10663,50 @@ impl<'a> Builder<'a> {
             // avoiding that other join, so their prefixes still overlap at c.
             // Keep the original node order and proof for every viable join;
             // cycles may expose several valid candidates with different sizes.
-            pre_then.extend(pre_else);
-            viable = Some(pre_then);
+            let gv = sc.next_viable();
+            {
+                let SharedTailScratch {
+                    viable,
+                    pre_then_nodes,
+                    pre_else_nodes,
+                    ..
+                } = &mut *sc;
+                for &node in pre_then_nodes.iter().chain(pre_else_nodes.iter()) {
+                    viable[node.index()] = gv;
+                }
+            }
+            g_viable = Some(gv);
         }
         best.map(|(_, join)| join)
+    }
+
+    fn continuation_hits_branch(
+        &self,
+        join: NodeIndex,
+        ctx: Option<&LoopContext<'_>>,
+        stop: Option<NodeIndex>,
+        base_visited: &VisitCheckpoint,
+    ) -> bool {
+        let mut seen = FxHashSet::default();
+        let mut work = vec![join];
+        while let Some(node) = work.pop() {
+            if !self.analysis.reachable.contains(&node)
+                || ctx.is_some_and(|ctx| node == ctx.info.header || !ctx.info.nodes.contains(&node))
+                || Some(node) == stop
+                || !seen.insert(node)
+            {
+                continue;
+            }
+            if self.visited.contains_since(&node, base_visited)
+                && (self.analysis.while_loops_by_header.contains_key(&node)
+                    || (!is_return_block(self.function, node)
+                        && !is_copyable_block(self.function, node)))
+            {
+                return true;
+            }
+            work.extend(self.function.successor_blocks(node));
+        }
+        false
     }
 
     /// Whether a conditional may use the enclosing walk's stop `join` as its
@@ -6957,7 +10734,7 @@ impl<'a> Builder<'a> {
             && self.function.predecessor_blocks(join).any(|predecessor| {
                 self.function.block(predecessor).is_some_and(|block| {
                     block.iter().any(|statement| {
-                        statement.values_written().into_iter().any(|local| read.contains(local))
+                        statement.any_local_write(&mut |local| read.contains(local))
                     })
                 })
             })
@@ -7043,6 +10820,20 @@ impl<'a> Builder<'a> {
         // arm to the current loop join.  A direct ancestor escape cannot pass
         // that proof because its header has already been visited (and any
         // cycle/ambiguous path is rejected there).
+        if let Some((selector, targets)) = &context.exit_dispatch
+            && let Some(&(_, code)) = targets.iter().find(|&&(t, _)| t == target)
+        {
+            return Some(PathResult {
+                block: Block::from(vec![
+                    Assign::new(
+                        vec![LValue::Local(selector.clone())],
+                        vec![Literal::Number(code as f64).into()],
+                    ).into(),
+                    Statement::Break(ast::Break {}),
+                ]),
+                next: Some(context.info.join),
+            });
+        }
         if context.adapter_entry == Some(target) {
             return Some(PathResult {
                 block: Block::from(vec![Statement::Break(ast::Break {})]),
@@ -7054,7 +10845,7 @@ impl<'a> Builder<'a> {
         // `normal_exit` is still a body-side break and must run that adapter;
         // only the header's Else edge represents implicit exhaustion.
         let adapter = self.build_exit_adapter(target, context.info.join, context, Some(source))?;
-        block.extend(adapter.block.0);
+        block.extend_block(adapter.block);
         self.push_body_break(&mut block, context);
         Some(PathResult {
             block,
@@ -7072,7 +10863,7 @@ impl<'a> Builder<'a> {
         inner_target: NodeIndex,
         common_target: NodeIndex,
         context: &LoopContext<'_>,
-    ) -> Option<(If, NodeIndex, NodeIndex, bool)> {
+    ) -> Option<(std::borrow::Cow<'a, If>, NodeIndex, NodeIndex, bool)> {
         if inner_target == common_target || !context.info.nodes.contains(&inner_target) {
             return None;
         }
@@ -7095,7 +10886,7 @@ impl<'a> Builder<'a> {
         {
             return None;
         }
-        let inner = copy_if_terminator(statement)?;
+        let inner = if_terminator(statement)?;
         if !inner.then_block.lock().is_empty() || !inner.else_block.lock().is_empty() {
             return None;
         }
@@ -7123,10 +10914,10 @@ impl<'a> Builder<'a> {
     fn build_shared_tail_conditional(
         &mut self,
         source: NodeIndex,
-        statement: If,
+        statement: &If,
         inner_target: NodeIndex,
         common_target: NodeIndex,
-        inner: If,
+        inner: &If,
         alternate_target: NodeIndex,
         inner_then_is_common: bool,
         context: &LoopContext<'_>,
@@ -7197,18 +10988,8 @@ impl<'a> Builder<'a> {
         // construction; marking it visited prevents a later shared-tail walk
         // from trying to consume it again.
         self.visited.insert(inner_target);
-        let mut outer_condition = statement.condition.clone();
-        let mut inner_condition = inner.condition.clone();
-        for local in outer_condition.values_read_mut() {
-            if let Some(replacement) = base_rewrite.get(local) {
-                *local = replacement.clone();
-            }
-        }
-        for local in inner_condition.values_read_mut() {
-            if let Some(replacement) = base_rewrite.get(local) {
-                *local = replacement.clone();
-            }
-        }
+        let outer_condition = self.rewrite_rvalue_with(statement.condition.clone(), &base_rewrite);
+        let mut inner_condition = self.rewrite_rvalue_with(inner.condition.clone(), &base_rewrite);
         if inner_then_is_common {
             inner_condition = Unary::new(inner_condition, UnaryOperation::Not).reduce_condition();
         }
@@ -7388,12 +11169,38 @@ fn is_reorderable_for_init_suffix(statement: &Statement) -> bool {
 /// Whether control cannot fall out of the end of `block`: its last real
 /// statement is `return`/`break`/`continue`, or an `if` whose two arms both
 /// end that way.
+fn contains_loop_exit_or_goto(block: &Block, in_nested_loop: bool) -> bool {
+    block.0.iter().any(|statement| match statement {
+        Statement::Break(_) => !in_nested_loop,
+        Statement::Goto(_) => true,
+        Statement::If(branch) => {
+            contains_loop_exit_or_goto(&branch.then_block.lock(), in_nested_loop)
+                || contains_loop_exit_or_goto(&branch.else_block.lock(), in_nested_loop)
+        }
+        Statement::While(node) => contains_loop_exit_or_goto(&node.block.lock(), true),
+        Statement::Repeat(node) => contains_loop_exit_or_goto(&node.block.lock(), true),
+        Statement::NumericFor(node) => contains_loop_exit_or_goto(&node.block.lock(), true),
+        Statement::GenericFor(node) => contains_loop_exit_or_goto(&node.block.lock(), true),
+        _ => false,
+    })
+}
+
 fn block_ends_terminal(block: &Block) -> bool {
     let Some(last) = block.iter().rev().find(|statement| !is_ignorable(statement)) else {
         return false;
     };
     match last {
-        Statement::Return(_) | Statement::Break(_) | Statement::Continue(_) => true,
+        // A `goto` defers a block ending in a return.
+        Statement::Return(_) | Statement::Break(_) | Statement::Continue(_) | Statement::Goto(_) => true,
+        // An unconditional loop with no `break` targeting it (or deferred `goto`) never falls through.
+        Statement::While(while_statement) => {
+            matches!(while_statement.condition, RValue::Literal(Literal::Boolean(true)))
+                && !contains_loop_exit_or_goto(&while_statement.block.lock(), false)
+        }
+        Statement::Repeat(repeat_statement) => {
+            matches!(repeat_statement.condition, RValue::Literal(Literal::Boolean(false)))
+                && !contains_loop_exit_or_goto(&repeat_statement.block.lock(), false)
+        }
         Statement::If(if_statement) => {
             let then_block = if_statement.then_block.lock();
             let else_block = if_statement.else_block.lock();
@@ -7486,7 +11293,8 @@ fn insert_before_terminal(block: &mut Block, statement: Statement) {
 
 fn simplify_conditional(condition: &mut RValue, then_block: &mut Block, else_block: &mut Block) {
     if then_block.is_empty() && !else_block.is_empty() {
-        *condition = Unary::new(condition.clone(), UnaryOperation::Not).reduce_condition();
+        let value = std::mem::replace(condition, Literal::Nil.into());
+        *condition = Unary::new(value, UnaryOperation::Not).reduce_condition();
         std::mem::swap(then_block, else_block);
     }
 }
@@ -7531,14 +11339,14 @@ fn source_proves_for_prep_kind_with_alias(
         init,
         origin,
         alias_context,
-        &FxHashSet::default(),
-        &FxHashMap::default(),
+        &|_| false,
+        &|_, _| false,
     )
 }
 
 /// Like [`source_proves_for_prep_kind_with_alias`], additionally accepting a
-/// callee that is one of `stable_upvalues`: an incoming upvalue of this
-/// function that no statement or edge transfer in the function ever writes.
+/// callee that `is_stable_upvalue`: an incoming upvalue of this function that
+/// no statement or edge transfer in the function ever writes.
 ///
 /// Luau's compiler emits `FORGPREP_NEXT`/`FORGPREP_INEXT` only after proving,
 /// on the source side, that the callee is a never-written alias chain ending
@@ -7547,16 +11355,16 @@ fn source_proves_for_prep_kind_with_alias(
 /// that such an alias is the builtin, and printing the alias call preserves the
 /// exact source form; recompiling the emitted source selects the same prep.
 ///
-/// `dominating_globals` are locals of this function whose only write is
-/// `local = <global>` in a block that strictly dominates the marker's block
-/// (`local pairs = pairs` before an earlier loop): the same never-written
-/// alias, defined outside the marker's own block.
+/// `is_dominating_global` holds for a local of this function whose only write
+/// is `local = <the named global>` in a block that strictly dominates the
+/// marker's block (`local pairs = pairs` before an earlier loop): the same
+/// never-written alias, defined outside the marker's own block.
 fn source_proves_for_prep_kind_with_alias_and_upvalues(
     init: &ast::GenericForInit,
     origin: ast::ForOrigin,
     alias_context: Option<(&ast::Block, usize)>,
-    stable_upvalues: &FxHashSet<RcLocal>,
-    dominating_globals: &FxHashMap<RcLocal, ast::Global>,
+    is_stable_upvalue: &dyn Fn(&RcLocal) -> bool,
+    is_dominating_global: &dyn Fn(&RcLocal, &str) -> bool,
 ) -> bool {
     let ipairs_aux = origin.aux & 0x8000_0000 != 0;
     let canonical_aux = (if ipairs_aux { 0x8000_0000 } else { 0 }) | origin.result_count as u32;
@@ -7568,7 +11376,7 @@ fn source_proves_for_prep_kind_with_alias_and_upvalues(
     // incoming upvalue (see above) or when the latest write to it in the same
     // pre-marker block is the direct builtin global assignment.
     let local_is_builtin_alias = |callee: &RcLocal, name: &str| {
-        if stable_upvalues.contains(callee) {
+        if is_stable_upvalue(callee) {
             return true;
         }
         let Some((block, marker)) = alias_context else {
@@ -7578,14 +11386,10 @@ fn source_proves_for_prep_kind_with_alias_and_upvalues(
         // assignment.  A later non-global write must invalidate the alias.
         let definition = block.iter().take(marker).rev().find(|statement| {
             statement
-                .values_written()
-                .into_iter()
-                .any(|written| written == callee)
+                .any_local_write(&mut |written| written == callee)
         });
         let Some(definition) = definition else {
-            return dominating_globals
-                .get(callee)
-                .is_some_and(|global| global_is_named(global, name));
+            return is_dominating_global(callee, name);
         };
         let Statement::Assign(assign) = definition else {
             return false;
@@ -7653,74 +11457,52 @@ fn validate_for_origins(
     let Some(entry) = function.entry().as_ref().copied() else {
         return Ok(());
     };
+    if !function.blocks().any(|(_, block)| block.iter().any(|statement|
+        matches!(statement, Statement::GenericForInit(_) | Statement::GenericForNext(_))))
+    {
+        return Ok(());
+    }
     // Incoming upvalues that this function never writes (through a statement
     // or an edge transfer) and that are not parameters.  See
     // `source_proves_for_prep_kind_with_alias_and_upvalues`.
-    let stable_upvalues = {
-        let mut written = FxHashSet::default();
-        for (_, block) in function.blocks() {
-            for statement in block.iter() {
-                written.extend(statement.values_written().into_iter().cloned());
-            }
-        }
-        for edge in function.graph().edge_weights() {
-            written.extend(edge.arguments.iter().map(|(param, _)| param.clone()));
-        }
-        protected_locals
-            .iter()
-            .filter(|local| !function.parameters.contains(local) && !written.contains(*local))
-            .cloned()
-            .collect::<FxHashSet<_>>()
+    let is_stable_upvalue = |local: &RcLocal| {
+        protected_locals.contains(local)
+            && !function.parameters.contains(local)
+            && !function.blocks().any(|(_, block)| block.iter().any(|statement| statement.any_local_write(&mut |written| written == local)))
+            && !function.graph().edge_weights().any(|edge| edge.arguments.iter().any(|(param, _)| param == local))
     };
-    // Locals whose only write in this function is `local = <global>`: no
-    // parameter, capture group or edge transfer, which could hold another
-    // value. `dominating_globals` keeps those whose write dominates a marker.
-    let single_global_writes = {
-        let mut writes = FxHashMap::<RcLocal, (usize, Option<(NodeIndex, ast::Global)>)>::default();
+    // Whether a local's only write in this function is `local = <global>` in
+    // another block dominating the marker's: no parameter, capture group or
+    // edge transfer, which could hold another value.
+    let dominators = OnceCell::new();
+    let is_dominating_global = |marker_block: NodeIndex, local: &RcLocal, name: &str| {
+        if protected_locals.contains(local)
+            || function.parameters.contains(local)
+            || function.graph().edge_weights().any(|edge| edge.arguments.iter().any(|(param, _)| param == local))
+        {
+            return false;
+        }
+        let mut writes = 0;
+        let mut definition = None;
         for (node, block) in function.blocks() {
             for statement in block.iter() {
-                let global_assignment = statement.as_assign().and_then(|assign| {
-                    match (assign.left.as_slice(), assign.right.as_slice()) {
-                        ([LValue::Local(local)], [RValue::Global(global)]) => Some((local, global)),
-                        _ => None,
-                    }
+                statement.visit_local_writes(&mut |written| {
+                    writes += usize::from(written == local);
+                    true
                 });
-                for written in statement.values_written() {
-                    let entry = writes.entry(written.clone()).or_insert((0, None));
-                    entry.0 += 1;
-                    entry.1 = global_assignment
-                        .filter(|(local, _)| *local == written)
-                        .map(|(_, global)| (node, global.clone()));
+                if let Statement::Assign(assign) = statement
+                    && let ([LValue::Local(written)], [RValue::Global(global)]) = (assign.left.as_slice(), assign.right.as_slice())
+                    && written == local
+                    && global_is_named(global, name)
+                {
+                    definition = Some(node);
                 }
             }
         }
-        for edge in function.graph().edge_weights() {
-            for (param, _) in &edge.arguments {
-                writes.entry(param.clone()).or_insert((0, None)).0 += 2;
-            }
-        }
-        writes
-            .into_iter()
-            .filter(|(local, (count, _))| {
-                *count == 1 && !protected_locals.contains(local) && !function.parameters.contains(local)
-            })
-            .filter_map(|(local, (_, definition))| Some((local, definition?)))
-            .collect::<FxHashMap<_, _>>()
-    };
-    let dominators = OnceCell::new();
-    let dominating_globals = |marker_block: NodeIndex| {
-        let dominators =
-            dominators.get_or_init(|| cfg::dominators::Dominators::new(function.graph(), entry));
-        single_global_writes
-            .iter()
-            .filter(|(_, (definition_block, _))| {
-                *definition_block != marker_block
-                    && dominators
-                        .dominators(marker_block)
-                        .is_some_and(|mut chain| chain.any(|node| node == *definition_block))
-            })
-            .map(|(local, (_, global))| (local.clone(), global.clone()))
-            .collect::<FxHashMap<_, _>>()
+        writes == 1 && definition.is_some_and(|definition| definition != marker_block
+            && dominators.get_or_init(|| cfg::dominators::Dominators::new(function.graph(), entry))
+                .dominators(marker_block)
+                .is_some_and(|mut chain| chain.any(|node| node == definition)))
     };
     let mut reachable = FxHashSet::default();
     let mut work = vec![entry];
@@ -7755,8 +11537,8 @@ fn validate_for_origins(
                         init,
                         origin,
                         Some((block, statement_index)),
-                        &stable_upvalues,
-                        &dominating_globals(node),
+                        &is_stable_upvalue,
+                        &|local, name| is_dominating_global(node, local, name),
                     );
                     init_source_proven.insert(origin.id(), proven);
                 }
@@ -7865,7 +11647,9 @@ fn terminal_single_block(function: &Function) -> Option<petgraph::stable_graph::
     if function.iteration_capture_obligations.iter().any(|(local, required)| {
         required.iter().any(|id| !function.iteration_capture_proofs.get(local)
             .is_some_and(|proven| proven.contains(id)))
-    }) || block_contains_hidden_unlowered_control(block) || block_contains_close(block) {
+    }) || block_hides_statements(block, function.may_hold_closures)
+        && (block_contains_hidden_unlowered_control(block) || block_contains_close(block))
+    {
         return None;
     }
     // The legacy zero-successor path clones these statements once, then runs
@@ -7885,12 +11669,48 @@ thread_local! {
     static TERMINAL_BLOCK_ADMISSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+mod terminal_block_regressions;
 
 /// Read-only proof and emission. The caller retains the original CFG for a
 /// possible certified fallback without cloning it for the speculative pass.
 pub fn lift_attempt_borrowed_with_ignored_locals(
     function: &Function,
     protected_locals: &FxHashSet<RcLocal>,
+) -> StructureAttempt {
+    lift_attempt(function, protected_locals, false)
+}
+
+/// As [`lift_attempt_borrowed_with_ignored_locals`], but a structured
+/// function's statements move out of its CFG where that copies them once.
+pub fn lift_attempt_moving_with_ignored_locals(
+    function: &mut Function,
+    protected_locals: &FxHashSet<RcLocal>,
+) -> StructureAttempt {
+    let base = ast::current_local_id();
+    let mut attempt = lift_attempt(function, protected_locals, true);
+    if let StructureAttempt::Structured(block) = &mut attempt {
+        let mut uses = vec![0usize; function.graph().node_bound()];
+        each_arm(block, &mut |block| for node in block.iter().filter_map(deferred_node) { uses[node.index()] += 1; });
+        if !growth::Growth::new(function.graph().node_count())
+            .permits_deferred(&uses, |node| function.block(NodeIndex::new(node))) {
+            ast::set_local_id_base(base);
+            ast::telemetry::count("region_deferred_budget", 1);
+            return StructureAttempt::Unsupported;
+        }
+        fill_deferred(block, &mut |node| {
+            uses[node.index()] -= 1;
+            let block = function.block_mut(node).unwrap();
+            if uses[node.index()] == 0 { std::mem::take(block) } else { block.clone() }
+        });
+    }
+    attempt
+}
+
+fn lift_attempt(
+    function: &Function,
+    protected_locals: &FxHashSet<RcLocal>,
+    defer: bool,
 ) -> StructureAttempt {
     struct LocalIdTransaction {
         base: u64,
@@ -7920,11 +11740,9 @@ pub fn lift_attempt_borrowed_with_ignored_locals(
         local_ids.committed = true;
         return StructureAttempt::Structured(block);
     }
-    let timer = ast::prof::Timer::new(&ast::prof::R_VALIDATE);
     if let Err(reason) = validate_for_origins(function, protected_locals) {
         return StructureAttempt::Unsafe(reason);
     }
-    drop(timer);
     // A body write can split the marker result and its captured SSA version.
     // Check original-register obligations before region discovery, so that
     // split cannot hide an unclosed cell from the source-region proof.
@@ -7942,14 +11760,11 @@ pub fn lift_attempt_borrowed_with_ignored_locals(
     {
         return StructureAttempt::Unsafe(UnsafeStructureReason::CapturedLoopResultRef);
     }
-    let timer = ast::prof::Timer::new(&ast::prof::R_ANALYSIS);
-    let analysis = Analysis::new(function);
-    drop(timer);
-    let Some(analysis) = analysis else {
+    let Some(analysis) = Analysis::new(function) else {
         return StructureAttempt::Unsupported;
     };
     let allow_shared_tail = !ast::env_flag!("MEDAL_NO_SHARED_TAIL");
-    let mut attempt = structure_once(function, &analysis, protected_locals, allow_shared_tail);
+    let mut attempt = structure_once(function, &analysis, protected_locals, allow_shared_tail, false, false, defer);
     if ast::env_flag!("MEDAL_DEBUG_RESTRUCTURE") {
         eprintln!(
             "source-like first attempt id={} -> {}",
@@ -7966,7 +11781,7 @@ pub fn lift_attempt_borrowed_with_ignored_locals(
         // before the rest of the enclosing region is proven.  Never let it
         // cost a function its structured output.
         ast::set_local_id_base(local_ids.base);
-        attempt = structure_once(function, &analysis, protected_locals, false);
+        attempt = structure_once(function, &analysis, protected_locals, false, false, false, defer);
         if ast::env_flag!("MEDAL_DEBUG_RESTRUCTURE") {
             eprintln!(
                 "source-like retry id={} -> {}",
@@ -7979,13 +11794,13 @@ pub fn lift_attempt_borrowed_with_ignored_locals(
             );
         }
     }
-    if matches!(attempt, StructureAttempt::Unsupported)
-        && let Some(fallback) = Analysis::build(function, true)
-            .filter(|fallback| fallback.while_loops_by_header.len() > analysis.while_loops_by_header.len())
-    {
+    let fallback = matches!(attempt, StructureAttempt::Unsupported)
+        .then(|| Analysis::build(function, true)).flatten()
+        .filter(|fallback| fallback.while_loops_by_header.len() > analysis.while_loops_by_header.len());
+    if let Some(fallback) = &fallback {
         for shared_tail in [allow_shared_tail, false].into_iter().dedup() {
             ast::set_local_id_base(local_ids.base);
-            attempt = structure_once(function, &fallback, protected_locals, shared_tail);
+            attempt = structure_once(function, fallback, protected_locals, shared_tail, false, false, defer);
             if ast::env_flag!("MEDAL_DEBUG_RESTRUCTURE") {
                 eprintln!("source-like preparation-headed while id={} -> {}", function.id,
                     if matches!(attempt, StructureAttempt::Structured(_)) { "Structured" } else { "rejected" });
@@ -7995,10 +11810,69 @@ pub fn lift_attempt_borrowed_with_ignored_locals(
             }
         }
     }
+    // Try acyclic arms sharing a continuation before the more permissive
+    // loop/DAG machinery. The enclosing function may itself contain loops.
+    if matches!(attempt, StructureAttempt::Unsupported) && allow_shared_tail {
+        ast::set_local_id_base(local_ids.base);
+        attempt = structure_once(function, &analysis, protected_locals, true, false, true, defer);
+        if ast::env_flag!("MEDAL_DEBUG_RESTRUCTURE") {
+            eprintln!("single-pass before fallback id={} structured={}", function.id,
+                matches!(attempt, StructureAttempt::Structured(_)));
+        }
+    }
+    if matches!(attempt, StructureAttempt::Unsupported) {
+        for ((one_pass, analysis), shared_tail) in [false, true].into_iter()
+            .cartesian_product(std::iter::once(&analysis).chain(&fallback))
+            .cartesian_product([allow_shared_tail, false].into_iter().dedup())
+        {
+            ast::set_local_id_base(local_ids.base);
+            attempt = structure_once(function, analysis, protected_locals, shared_tail, true, one_pass, defer);
+            if !matches!(attempt, StructureAttempt::Unsupported) {
+                break;
+            }
+        }
+    }
+    // Even without a large overlap in a single branch, nested loops can
+    // visit the same continuation many times. Try a single-pass traversal
+    // with bounded copies only for oversized output.
+    if allow_shared_tail && analysis.nodes.len() > 4 * SHARED_ARM_BUDGET {
+        let strategies = std::iter::once(&analysis)
+            .chain(&fallback)
+            .cartesian_product([true, false])
+            .map(|(analysis, shared_tail)| (analysis, shared_tail, true));
+        attempt = try_compact_region(
+            function, protected_locals, defer, local_ids.base, attempt, strategies,
+        );
+    }
     if matches!(attempt, StructureAttempt::Structured(_)) {
         local_ids.committed = true;
     }
     attempt
+}
+
+/// Accept a traversal only if it accounts for the whole reachable graph
+/// and has not lost a required close or capture.
+fn build_complete_region(builder: &mut Builder<'_>) -> StructureAttempt {
+    let Some(entry) = builder.function.entry().as_ref().copied() else {
+        return StructureAttempt::Unsupported;
+    };
+    let path = builder.build_path(entry, None, None);
+    if let Some(reason) = builder.unsafe_reason {
+        return StructureAttempt::Unsafe(reason);
+    }
+    if builder.growth.exhausted() {
+        ast::telemetry::count("region_growth_budget", 1);
+        return StructureAttempt::Unsupported;
+    }
+    match path {
+        Some(result)
+            if result.next.is_none()
+                && builder.visited.matches(&builder.analysis.reachable) =>
+        {
+            StructureAttempt::Structured(result.block)
+        }
+        _ => StructureAttempt::Unsupported,
+    }
 }
 
 fn structure_once(
@@ -8006,33 +11880,109 @@ fn structure_once(
     analysis: &Analysis,
     protected_locals: &FxHashSet<RcLocal>,
     allow_shared_tail: bool,
+    last_resort: bool,
+    one_pass: bool,
+    defer: bool,
 ) -> StructureAttempt {
-    let Some(entry) = function.entry().as_ref().copied() else {
-        return StructureAttempt::Unsupported;
-    };
-    let timer = ast::prof::Timer::new(&ast::prof::R_BUILDER_NEW);
-    let mut builder = Builder::new(function, analysis, protected_locals.clone());
-    drop(timer);
+    let mut builder = Builder::new(function, analysis, protected_locals);
     builder.allow_shared_tail = allow_shared_tail;
-    let timer = ast::prof::Timer::new(&ast::prof::R_BUILD_PATH);
-    let result = builder.build_path(entry, None, None);
-    drop(timer);
-    let Some(result) = result else {
-        return builder
-            .unsafe_reason
-            .map(StructureAttempt::Unsafe)
-            .unwrap_or(StructureAttempt::Unsupported);
+    builder.last_resort = last_resort;
+    builder.one_pass = one_pass;
+    builder.defer = defer;
+    let base = ast::current_local_id();
+    let original = build_complete_region(&mut builder);
+    if allow_shared_tail && builder.growth.exhausted() && matches!(original, StructureAttempt::Unsupported) {
+        // No oversized tree has been constructed. Try the same bounded
+        // single-pass strategy used for an oversized completed traversal.
+        drop(builder);
+        ast::set_local_id_base(base);
+        let mut compact = Builder::new(function, analysis, protected_locals);
+        compact.arm_copies = ArmCopies::Bounded;
+        compact.last_resort = true;
+        compact.one_pass = true;
+        compact.defer = defer;
+        return build_complete_region(&mut compact);
+    }
+    if !allow_shared_tail || builder.arm_copies != ArmCopies::LargeOverlap {
+        return original;
+    }
+    try_compact_region(
+        function, protected_locals, defer, base, original, [(analysis, true, one_pass)],
+    )
+}
+
+/// Count the statements a moving traversal will put back at each marker.
+/// The condition of a final if is already present in the structured tree.
+fn region_size(function: &Function, block: &Block, defer: bool) -> Option<u64> {
+    let size = if defer {
+        ast::telemetry::count_nodes_expanded(block, false, |statement| {
+            let source = function.block(deferred_node(statement)?)?;
+            Some(&source[..deferred_prefix_len(source)])
+        })
+    } else {
+        ast::telemetry::count_nodes(block, false)
     };
-    if let Some(reason) = builder.unsafe_reason {
-        return StructureAttempt::Unsafe(reason);
+    (!size.incomplete).then_some(size.statements + size.values)
+}
+
+fn try_compact_region<'a>(
+    function: &Function,
+    protected_locals: &FxHashSet<RcLocal>,
+    defer: bool,
+    base: u64,
+    original: StructureAttempt,
+    strategies: impl IntoIterator<Item = (&'a Analysis, bool, bool)>,
+) -> StructureAttempt {
+    // A failed safety check must never grant permission for another shape.
+    let StructureAttempt::Structured(ref block) = original else {
+        return original;
+    };
+    let Some(size) = region_size(function, block, defer).filter(|&n| n >= 2_048) else {
+        return original;
+    };
+    // A long function made of disjoint arms can be large without having
+    // grown. Do not pay for extra walks unless the output has expanded
+    // enough to justify a selector. Ignore unreachable input blocks.
+    let mut strategies = strategies.into_iter().peekable();
+    let Some((analysis, _, _)) = strategies.peek() else {
+        return original;
+    };
+    let mut input = 0;
+    for &node in &analysis.nodes {
+        let Some(block) = function.block(node) else {
+            return original;
+        };
+        let Some(cost) = region_size(function, block, false) else {
+            return original;
+        };
+        input += cost;
+        if input * 5 >= size * 3 {
+            return original;
+        }
     }
-    if result.next.is_some() || !builder.visited.matches(&builder.analysis.reachable) {
-        return builder
-            .unsafe_reason
-            .map(StructureAttempt::Unsafe)
-            .unwrap_or(StructureAttempt::Unsupported);
+    let saved = ast::current_local_id();
+    for (analysis, shared_tail, one_pass) in strategies {
+        ast::set_local_id_base(base);
+        let mut builder = Builder::new(function, analysis, protected_locals);
+        builder.arm_copies = ArmCopies::Bounded;
+        builder.allow_shared_tail = shared_tail;
+        builder.last_resort = true;
+        builder.one_pass = one_pass;
+        builder.defer = defer;
+        if let StructureAttempt::Structured(candidate) = build_complete_region(&mut builder)
+            && let Some(other) = region_size(function, &candidate, defer)
+        {
+            if ast::env_flag!("MEDAL_DEBUG_RESTRUCTURE") {
+                eprintln!("source-like bounded retry id={} nodes={size} -> {other}", function.id);
+            }
+            // A selector has a cost. Keep the usual shape on modest wins.
+            if other * 5 < size * 3 {
+                return StructureAttempt::Structured(candidate);
+            }
+        }
     }
-    StructureAttempt::Structured(result.block)
+    ast::set_local_id_base(saved);
+    original
 }
 
 /// Source-shaped structuring with an explicit set of function/closure-scope
@@ -8049,3 +11999,5879 @@ pub fn lift_with_ignored_locals(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{
+        Analysis, Builder, StructureAttempt, UnsafeStructureReason,
+    };
+    use ast::{
+        Assign, Block, Call, Close, Closure, ForOrigin, ForPrepKind, GenericFor, GenericForInit,
+        GenericForNext, Global, If, LValue, Literal, Local, LocalRw, NumForInit, NumForNext,
+        RValue, RcLocal, Statement, Table, Upvalue, VmProfileId,
+    };
+    use by_address::ByAddress;
+    use cfg::{
+        block::{BlockEdge, BranchType},
+        function::Function,
+    };
+    use parking_lot::Mutex;
+    use rustc_hash::{FxHashMap, FxHashSet};
+    use triomphe::Arc;
+
+    #[test]
+    fn optional_export_copy_precedes_terminal_through_trailing_trivia() {
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let export = RcLocal::new(Local::new(Some("export".into())));
+        let mut block = Block::from(vec![
+            Statement::Break(ast::Break {}).into(),
+            Statement::Comment(ast::Comment::new("trivia".into())).into(),
+        ]);
+        let copy = Assign::new(vec![LValue::Local(export)], vec![RValue::Local(value)]).into();
+
+        super::insert_before_terminal(&mut block, copy);
+
+        assert!(matches!(block.0[0], Statement::Assign(_)));
+        assert!(matches!(block.0[1], Statement::Break(_)));
+        assert!(matches!(block.0[2], Statement::Comment(_)));
+
+        let mut continue_block = Block::from(vec![
+            Statement::Continue(ast::Continue {}).into(),
+            Statement::Comment(ast::Comment::new("trivia".into())).into(),
+        ]);
+        super::strip_terminal_continue(&mut continue_block);
+        assert!(
+            continue_block
+                .0
+                .iter()
+                .all(|statement| !matches!(statement, Statement::Continue(_)))
+        );
+    }
+
+    #[test]
+    fn moves_reentry_exhaustion_flag_before_generic_for() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        function.set_entry(entry);
+
+        let flag = RcLocal::new(Local::new(Some("exhausted".into())));
+        let generic = GenericFor::new(
+            Vec::new(),
+            vec![RValue::Global(Global::from("items"))],
+            Block::default(),
+        );
+        let mut generic_block = Block::from(vec![
+            generic.into(),
+            Assign::new(
+                vec![LValue::Local(flag.clone())],
+                vec![RValue::Literal(Literal::Boolean(true))],
+            )
+            .into(),
+        ]);
+        let tail = Block::from(vec![
+            If::new(
+                RValue::Local(flag.clone()),
+                Block::default(),
+                Block::default(),
+            )
+            .into(),
+        ]);
+
+        let analysis = Analysis::new(&function).expect("linear fixture is analyzable");
+        let protected = FxHashSet::default();
+        let builder = Builder::new(&function, &analysis, &protected);
+        builder
+            .move_reentry_reset_before_for(&mut generic_block, &tail)
+            .expect("narrow exhaustion sentinel is source-safe");
+        assert!(matches!(
+            generic_block.0.first(),
+            Some(Statement::Assign(_))
+        ));
+        assert!(matches!(
+            generic_block.0.get(1),
+            Some(Statement::GenericFor(_))
+        ));
+    }
+
+    #[test]
+    fn moves_guarded_reentry_result_with_private_break_sentinel() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        function.set_entry(entry);
+
+        let result = RcLocal::new(Local::new(Some("all_loaded".into())));
+        let guard = RcLocal::new(Local::new(Some("exhausted".into())));
+        let condition = RcLocal::new(Local::new(Some("track_ready".into())));
+        let body = If::new(
+            RValue::Local(condition),
+            Block::from(vec![
+                Assign::new(
+                    vec![LValue::Local(result.clone())],
+                    vec![RValue::Literal(Literal::Boolean(false))],
+                )
+                .into(),
+                Assign::new(
+                    vec![LValue::Local(guard.clone())],
+                    vec![RValue::Literal(Literal::Boolean(false))],
+                )
+                .into(),
+                Statement::Break(ast::Break {}).into(),
+            ]),
+            Block::default(),
+        );
+        let generic = GenericFor::new(
+            Vec::new(),
+            vec![RValue::Global(Global::from("tracks"))],
+            Block::from(vec![body.into()]),
+        );
+        let mut generic_block = Block::from(vec![
+            Assign::new(
+                vec![LValue::Local(guard.clone())],
+                vec![RValue::Literal(Literal::Boolean(true))],
+            )
+            .into(),
+            generic.into(),
+            If::new(
+                RValue::Local(guard.clone()),
+                Block::from(vec![
+                    Assign::new(
+                        vec![LValue::Local(result.clone())],
+                        vec![RValue::Literal(Literal::Boolean(true))],
+                    )
+                    .into(),
+                ]),
+                Block::default(),
+            )
+            .into(),
+        ]);
+        let tail = Block::from(vec![
+            If::new(RValue::Local(result.clone()), Block::default(), Block::default()).into(),
+        ]);
+
+        let analysis = Analysis::new(&function).expect("linear fixture is analyzable");
+        let protected = FxHashSet::default();
+        let builder = Builder::new(&function, &analysis, &protected);
+        builder
+            .move_reentry_reset_before_for(&mut generic_block, &tail)
+            .expect("private break sentinel is proven source-safe");
+        assert_eq!(generic_block.0.len(), 2);
+        assert!(matches!(generic_block.0[0], Statement::Assign(_)));
+        assert!(matches!(generic_block.0[1], Statement::GenericFor(_)));
+        let Statement::Assign(reset) = &generic_block.0[0] else {
+            panic!("expected result reset before generic for")
+        };
+        assert_eq!(reset.left[0].as_local(), Some(&result));
+        assert!(matches!(
+            generic_block.0[1],
+            Statement::GenericFor(ref loop_node)
+                if !loop_node
+                    .block
+                    .lock()
+                    .iter()
+                    .any(|statement| statement.any_local_write(&mut |local| local == &guard))
+        ));
+    }
+
+    #[test]
+    fn refuses_reentry_flag_write_captured_by_nested_loop_break() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        function.set_entry(entry);
+
+        let flag = RcLocal::new(Local::new(Some("exhausted".into())));
+        let nested = GenericFor::new(
+            Vec::new(),
+            vec![RValue::Global(Global::from("inner_items"))],
+            Block::from(vec![
+                Assign::new(
+                    vec![LValue::Local(flag.clone())],
+                    vec![RValue::Literal(Literal::Boolean(false))],
+                )
+                .into(),
+                Statement::Break(ast::Break {}).into(),
+            ]),
+        );
+        let generic = GenericFor::new(
+            Vec::new(),
+            vec![RValue::Global(Global::from("items"))],
+            Block::from(vec![nested.into()]),
+        );
+        let mut generic_block = Block::from(vec![
+            generic.into(),
+            Assign::new(
+                vec![LValue::Local(flag.clone())],
+                vec![RValue::Literal(Literal::Boolean(true))],
+            )
+            .into(),
+        ]);
+        let tail = Block::from(vec![
+            If::new(RValue::Local(flag), Block::default(), Block::default()).into(),
+        ]);
+
+        let analysis = Analysis::new(&function).expect("linear fixture is analyzable");
+        let protected = FxHashSet::default();
+        let builder = Builder::new(&function, &analysis, &protected);
+        assert!(
+            builder
+                .move_reentry_reset_before_for(&mut generic_block, &tail)
+                .is_none()
+        );
+    }
+
+    // Hand-built CFG fixtures predate provenance-bearing marker constructors.
+    // Attach deterministic, source-proven test origins at the test boundary so
+    // those fixtures exercise the same proof path as real lifter output. Tests
+    // that specifically validate metadata loss call the production entry point
+    // through `super::` and therefore bypass this compatibility helper.
+    fn attach_test_origins(function: &mut Function) {
+        let nodes = function.blocks().map(|(node, _)| node).collect::<Vec<_>>();
+        let init_nodes = nodes
+            .iter()
+            .copied()
+            .filter(|node| {
+                function
+                    .block(*node)
+                    .is_some_and(|block| block.iter().any(|s| s.as_generic_for_init().is_some()))
+            })
+            .collect::<Vec<_>>();
+        let next_nodes = nodes
+            .iter()
+            .copied()
+            .filter(|node| {
+                function
+                    .block(*node)
+                    .is_some_and(|block| block.iter().any(|s| s.as_generic_for_next().is_some()))
+            })
+            .collect::<Vec<_>>();
+        for (index, (init_node, next_node)) in init_nodes
+            .into_iter()
+            .zip(next_nodes.into_iter())
+            .enumerate()
+        {
+            let Some(init) = function
+                .block(init_node)
+                .and_then(|block| block.iter().find_map(|s| s.as_generic_for_init()))
+                .cloned()
+            else {
+                continue;
+            };
+            let Some(next) = function
+                .block(next_node)
+                .and_then(|block| block.iter().find_map(|s| s.as_generic_for_next()))
+                .cloned()
+            else {
+                continue;
+            };
+            if init.origin().is_some() || next.origin().is_some() {
+                continue;
+            }
+            let result_count = next.res_locals.len() as u8;
+            let prep_kind = match init.0.right.as_slice() {
+                [RValue::Call(call)] if matches!(call.value.as_ref(), RValue::Global(global) if global.0 == b"pairs") => {
+                    ForPrepKind::Next
+                }
+                [RValue::Call(call)] if matches!(call.value.as_ref(), RValue::Global(global) if global.0 == b"ipairs") => {
+                    ForPrepKind::Inext
+                }
+                [RValue::Global(global), ..] if global.0 == b"next" => ForPrepKind::Next,
+                _ => ForPrepKind::Generic,
+            };
+            let aux = if prep_kind == ForPrepKind::Inext {
+                0x8000_0000 | result_count as u32
+            } else {
+                result_count as u32
+            };
+            let origin = ForOrigin {
+                prep_pc: index * 3 + 1,
+                step_pc: index * 3 + 2,
+                body_pc: index * 3 + 3,
+                follow_pc: index * 3 + 4,
+                prep_kind,
+                base_register: 0,
+                result_count,
+                aux,
+                bytecode_version: 6,
+                vm_profile: VmProfileId::Luau,
+                explicit_nil_args: false,
+            };
+            if let Some(block) = function.block_mut(init_node) {
+                if let Some(marker) = block.iter_mut().find_map(|s| s.as_generic_for_init_mut()) {
+                    marker.1 = Some(origin);
+                }
+            }
+            if let Some(block) = function.block_mut(next_node) {
+                if let Some(marker) = block.iter_mut().find_map(|s| s.as_generic_for_next_mut()) {
+                    marker.origin = Some(origin);
+                }
+            }
+        }
+    }
+
+    // Every production-entry fixture compares the full-snapshot backend too,
+    // including tests that intentionally bypass test-origin attachment.
+    fn production_lift(function: Function) -> Option<Block> {
+        let protected = function.parameters.iter().cloned().collect();
+        match super::visited_regressions::compare(&function, &protected) {
+            StructureAttempt::Structured(block) => Some(block),
+            StructureAttempt::Unsupported | StructureAttempt::Unsafe(_) => None,
+        }
+    }
+
+    fn production_lift_attempt(
+        function: Function,
+        protected_locals: &FxHashSet<RcLocal>,
+    ) -> StructureAttempt {
+        super::visited_regressions::compare(&function, protected_locals)
+    }
+
+    fn lift(mut function: Function) -> Option<Block> {
+        attach_test_origins(&mut function);
+        production_lift(function)
+    }
+
+    fn lift_attempt_with_ignored_locals(
+        mut function: Function,
+        protected_locals: &FxHashSet<RcLocal>,
+    ) -> StructureAttempt {
+        attach_test_origins(&mut function);
+        production_lift_attempt(function, protected_locals)
+    }
+
+    #[test]
+    fn refuses_edge_arguments_after_terminal_statement() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(entry);
+        *function.block_mut(entry).unwrap() =
+            Block::from(vec![Statement::Return(Default::default()).into()]);
+        function.set_edges(
+            entry,
+            vec![(
+                exit,
+                BlockEdge {
+                    branch_type: BranchType::Unconditional,
+                    arguments: vec![(
+                        RcLocal::new(Local::new(Some("x".into()))),
+                        RValue::Literal(Literal::Nil),
+                    )],
+                },
+            )],
+        );
+        *function.block_mut(exit).unwrap() = Block::default();
+        assert!(lift(function).is_none());
+    }
+
+    #[test]
+    fn materializes_parallel_edge_arguments_in_branch_arms() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        let then_node = function.new_block();
+        let else_node = function.new_block();
+        let join = function.new_block();
+        function.set_entry(entry);
+
+        let incoming = RcLocal::new(Local::new(Some("incoming".into())));
+        function.block_mut(entry).unwrap().push(
+            If::new(
+                RValue::Global(Global::from("condition")),
+                Block::default(),
+                Block::default(),
+            )
+            .into(),
+        );
+        function
+            .block_mut(join)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            entry,
+            vec![
+                (
+                    then_node,
+                    BlockEdge {
+                        branch_type: BranchType::Then,
+                        arguments: vec![(incoming.clone(), Literal::Number(1.0).into())],
+                    },
+                ),
+                (
+                    else_node,
+                    BlockEdge {
+                        branch_type: BranchType::Else,
+                        arguments: vec![(incoming.clone(), Literal::Number(2.0).into())],
+                    },
+                ),
+            ],
+        );
+        function.set_edges(
+            then_node,
+            vec![(join, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            else_node,
+            vec![(join, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        let output = lift(function)
+            .expect("branch-local phi transfers should be sourceable")
+            .to_string();
+        assert!(output.contains("incoming = 1"), "{output}");
+        assert!(output.contains("incoming = 2"), "{output}");
+    }
+
+    #[test]
+    fn refuses_malformed_branch_tags_without_panicking() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        let left = function.new_block();
+        let right = function.new_block();
+        function.set_entry(entry);
+        function.block_mut(entry).unwrap().push(
+            ast::If::new(
+                RValue::Global(Global::from("condition")),
+                Block::default(),
+                Block::default(),
+            )
+            .into(),
+        );
+        function
+            .block_mut(left)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function
+            .block_mut(right)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            entry,
+            vec![
+                (left, BlockEdge::new(BranchType::Unconditional)),
+                (right, BlockEdge::new(BranchType::Unconditional)),
+            ],
+        );
+        assert!(lift(function).is_none());
+    }
+
+    #[test]
+    fn refuses_prestructured_body_on_single_successor_path() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(entry);
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        function.block_mut(entry).unwrap().push(
+            If::new(
+                RValue::Global(Global::from("condition")),
+                Block::from(vec![
+                    Assign::new(
+                        vec![LValue::Local(value.clone())],
+                        vec![Literal::Number(1.0).into()],
+                    )
+                    .into(),
+                ]),
+                Block::default(),
+            )
+            .into(),
+        );
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            entry,
+            vec![(exit, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        // The one-edge CFG does not describe the nested If body.  Treating it
+        // as a flat statement would lose the branch and make rewrites of its
+        // locals incomplete, so the source-like pass must fail closed.
+        assert!(lift(function).is_none());
+    }
+
+    #[test]
+    fn continues_after_top_level_diamond_join() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        let then_node = function.new_block();
+        let else_node = function.new_block();
+        let join = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(entry);
+
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        function.block_mut(entry).unwrap().push(
+            If::new(
+                RValue::Global(Global::from("condition")),
+                Block::default(),
+                Block::default(),
+            )
+            .into(),
+        );
+        function.block_mut(then_node).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(result.clone())],
+                vec![Literal::Number(1.0).into()],
+            )
+            .into(),
+        );
+        function.block_mut(else_node).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(result.clone())],
+                vec![Literal::Number(2.0).into()],
+            )
+            .into(),
+        );
+        function.block_mut(join).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(result.clone())],
+                vec![RValue::Local(result.clone())],
+            )
+            .into(),
+        );
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            entry,
+            vec![
+                (else_node, BlockEdge::new(BranchType::Else)),
+                (then_node, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            then_node,
+            vec![(join, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            else_node,
+            vec![(join, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            join,
+            vec![(exit, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        let output = lift(function)
+            .expect("a plain diamond followed by a tail should be source-shaped")
+            .to_string();
+        assert!(output.contains("if condition then"), "{output}");
+        assert!(output.contains("result = result"), "{output}");
+    }
+
+    #[test]
+    fn structures_generic_for_with_explicit_then_else_edges() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let origin = ForOrigin {
+            prep_pc: 10,
+            step_pc: 20,
+            body_pc: 21,
+            follow_pc: 22,
+            prep_kind: ForPrepKind::Generic,
+            base_register: 0,
+            result_count: 1,
+            aux: 1,
+            bytecode_version: 6,
+            vm_profile: VmProfileId::Luau,
+            explicit_nil_args: false,
+        };
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        // The lifter normally replaces these internal iterator registers with
+        // the original iterator expression during SSA cleanup.
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        for_init.1 = Some(origin);
+        function.block_mut(init).unwrap().push(for_init.into());
+        let mut for_next = GenericForNext::new(
+            vec![value.clone()],
+            generator.clone().into(),
+            state.clone(),
+            control.clone(),
+        );
+        for_next.origin = Some(origin);
+        function.block_mut(header).unwrap().push(for_next.into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        // Deliberately insert Else first: graph insertion order is not branch
+        // semantics, so the structurer must honor the edge tags.
+        function.set_edges(header, vec![
+            (exit, BlockEdge::new(BranchType::Else)),
+            (body, BlockEdge::new(BranchType::Then)),
+        ]);
+        function.set_edges(body, vec![(
+            header,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+
+        let output = lift(function.clone()).expect("simple generic-for should be source-shaped");
+        let generic_for = output
+            .iter()
+            .find_map(|statement| statement.as_generic_for())
+            .expect("source-shaped output should retain loop provenance");
+        assert_eq!(generic_for.origin, Some(origin));
+        let output = output.to_string();
+        assert!(output.contains("for value in items do"), "{output}");
+        assert!(!output.contains("continue"), "{output}");
+        assert!(!output.contains("GenericFor"), "{output}");
+        assert!(!output.contains("goto "), "{output}");
+
+        function.block_mut(exit).unwrap().0 =
+            vec![Call::new(Global::from("tail").into(), vec![]).into()];
+        function.set_edges(exit, vec![(
+            init,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+        let output = production_lift(function)
+            .expect("iterator in an infinite outer cycle")
+            .to_string();
+        assert!(output.contains("while true do"), "{output}");
+        assert!(output.contains("for value in items do"), "{output}");
+        assert_eq!(output.matches("tail()").count(), 1, "{output}");
+    }
+
+    #[test]
+    fn rejects_non_generic_for_prep_kind_without_source_proof() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let value2 = RcLocal::new(Local::new(Some("value2".into())));
+        let origin = ForOrigin {
+            prep_pc: 10,
+            step_pc: 20,
+            body_pc: 21,
+            follow_pc: 22,
+            prep_kind: ForPrepKind::Next,
+            base_register: 0,
+            result_count: 2,
+            aux: 2,
+            bytecode_version: 6,
+            vm_profile: VmProfileId::Luau,
+            explicit_nil_args: false,
+        };
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![
+            RValue::Global(Global::from("next")),
+            RValue::Global(Global::from("items")),
+            RValue::Global(Global::from("extra")),
+        ];
+        for_init.1 = Some(origin);
+        function.block_mut(init).unwrap().push(for_init.into());
+        let mut for_next =
+            GenericForNext::new(vec![value, value2], generator.into(), state, control);
+        for_next.origin = Some(origin);
+        function.block_mut(header).unwrap().push(for_next.into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (body, BlockEdge::new(BranchType::Then)),
+                (exit, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        assert!(matches!(
+            lift_attempt_with_ignored_locals(function, &FxHashSet::default()),
+            StructureAttempt::Unsafe(UnsafeStructureReason::ForOriginPrepKindUnsupported)
+        ));
+    }
+
+    #[test]
+    fn accepts_specialized_prep_kinds_with_one_result() {
+        let attempt_for = |prep_kind, right, aux| {
+            let mut function = Function::new(0);
+            let init = function.new_block();
+            let header = function.new_block();
+            let body = function.new_block();
+            let exit = function.new_block();
+            function.set_entry(init);
+
+            let generator = RcLocal::new(Local::new(Some("generator".into())));
+            let state = RcLocal::new(Local::new(Some("state".into())));
+            let control = RcLocal::new(Local::new(Some("control".into())));
+            let value = RcLocal::new(Local::new(Some("value".into())));
+            let origin = ForOrigin {
+                prep_pc: 10,
+                step_pc: 20,
+                body_pc: 21,
+                follow_pc: 22,
+                prep_kind,
+                base_register: 0,
+                result_count: 1,
+                aux,
+                bytecode_version: 6,
+                vm_profile: VmProfileId::Luau,
+                explicit_nil_args: false,
+            };
+            let mut for_init =
+                GenericForInit::new(generator.clone(), state.clone(), control.clone());
+            for_init.0.right = vec![right];
+            for_init.1 = Some(origin);
+            function.block_mut(init).unwrap().push(for_init.into());
+            let mut for_next = GenericForNext::new(vec![value], generator.into(), state, control);
+            for_next.origin = Some(origin);
+            function.block_mut(header).unwrap().push(for_next.into());
+            function
+                .block_mut(exit)
+                .unwrap()
+                .push(Statement::Return(Default::default()).into());
+            function.set_edges(
+                init,
+                vec![(header, BlockEdge::new(BranchType::Unconditional))],
+            );
+            function.set_edges(
+                header,
+                vec![
+                    (body, BlockEdge::new(BranchType::Then)),
+                    (exit, BlockEdge::new(BranchType::Else)),
+                ],
+            );
+            function.set_edges(
+                body,
+                vec![(header, BlockEdge::new(BranchType::Unconditional))],
+            );
+            lift_attempt_with_ignored_locals(function, &FxHashSet::default())
+        };
+
+        assert!(matches!(
+            attempt_for(
+                ForPrepKind::Next,
+                RValue::Call(Call::new(
+                    RValue::Global(Global::from("pairs")),
+                    vec![RValue::Global(Global::from("items"))],
+                )),
+                1,
+            ),
+            StructureAttempt::Structured(_)
+        ));
+        assert!(matches!(
+            attempt_for(
+                ForPrepKind::Inext,
+                RValue::Call(Call::new(
+                    RValue::Global(Global::from("ipairs")),
+                    vec![RValue::Global(Global::from("items"))],
+                )),
+                0x8000_0001,
+            ),
+            StructureAttempt::Structured(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_stable_local_inext_alias_without_builtin_provenance() {
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let callee = RcLocal::new(Local::new(Some("iter".into())));
+        let mut init = GenericForInit::new(generator, state, control);
+        init.0.right = vec![RValue::Call(Call::new(
+            RValue::Local(callee),
+            vec![RValue::Global(Global::from("items"))],
+        ))];
+        let origin = ForOrigin {
+            prep_pc: 1,
+            step_pc: 2,
+            body_pc: 3,
+            follow_pc: 4,
+            prep_kind: ForPrepKind::Inext,
+            base_register: 0,
+            result_count: 1,
+            aux: 0x8000_0001,
+            bytecode_version: 6,
+            vm_profile: VmProfileId::Luau,
+            explicit_nil_args: false,
+        };
+        assert!(!super::source_proves_for_prep_kind(&init, origin));
+    }
+
+    #[test]
+    fn accepts_same_block_ipairs_alias_with_latest_builtin_definition() {
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let callee = RcLocal::new(Local::new(Some("iter".into())));
+        let mut init = GenericForInit::new(generator, state, control);
+        init.0.right = vec![RValue::Call(Call::new(
+            RValue::Local(callee.clone()),
+            vec![RValue::Global(Global::from("items"))],
+        ))];
+        let origin = ForOrigin {
+            prep_pc: 1,
+            step_pc: 2,
+            body_pc: 3,
+            follow_pc: 4,
+            prep_kind: ForPrepKind::Inext,
+            base_register: 0,
+            result_count: 1,
+            aux: 0x8000_0001,
+            bytecode_version: 6,
+            vm_profile: VmProfileId::Luau,
+            explicit_nil_args: false,
+        };
+        let block = Block::from(vec![
+            Assign::new(
+                vec![LValue::Local(callee)],
+                vec![RValue::Global(Global::from("ipairs"))],
+            )
+            .into(),
+            init.clone().into(),
+        ]);
+        assert!(super::source_proves_for_prep_kind_with_alias(
+            &init,
+            origin,
+            Some((&block, 1)),
+        ));
+    }
+
+    #[test]
+    fn accepts_stable_upvalue_ipairs_alias_for_inext() {
+        // `local ipairs = ipairs` at module scope, called through an incoming
+        // upvalue that the function never writes (the BoatTween/Lerps shape).
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let callee = RcLocal::new(Local::new(Some("ipairs2".into())));
+        let mut init = GenericForInit::new(generator, state, control);
+        init.0.right = vec![RValue::Call(Call::new(
+            RValue::Local(callee.clone()),
+            vec![RValue::Global(Global::from("items"))],
+        ))];
+        let origin = ForOrigin {
+            prep_pc: 1,
+            step_pc: 2,
+            body_pc: 3,
+            follow_pc: 4,
+            prep_kind: ForPrepKind::Inext,
+            base_register: 0,
+            result_count: 2,
+            aux: 0x8000_0002,
+            bytecode_version: 9,
+            vm_profile: VmProfileId::Luau,
+            explicit_nil_args: false,
+        };
+        let stable = FxHashSet::from_iter([callee.clone()]);
+        assert!(super::source_proves_for_prep_kind_with_alias_and_upvalues(
+            &init,
+            origin,
+            None,
+            &|local| stable.contains(local),
+            &|_, _| false,
+        ));
+        // The same callee without the upvalue proof stays rejected.
+        assert!(!super::source_proves_for_prep_kind_with_alias(&init, origin, None));
+        assert!(!super::source_proves_for_prep_kind_with_alias_and_upvalues(
+            &init,
+            origin,
+            None,
+            &|_| false,
+            &|_, _| false,
+        ));
+    }
+
+    #[test]
+    fn accepts_single_write_alias_from_a_dominating_block() {
+        // `local pairs = pairs` in the function's first block, called by a
+        // later loop's prep in another block (the RbxCharacterSounds shape).
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let callee = RcLocal::new(Local::new(Some("pairs2".into())));
+        let mut init = GenericForInit::new(generator, state, control);
+        init.0.right = vec![RValue::Call(Call::new(
+            RValue::Local(callee.clone()),
+            vec![RValue::Global(Global::from("items"))],
+        ))];
+        let origin = ForOrigin {
+            prep_pc: 1,
+            step_pc: 2,
+            body_pc: 3,
+            follow_pc: 4,
+            prep_kind: ForPrepKind::Next,
+            base_register: 0,
+            result_count: 1,
+            aux: 1,
+            bytecode_version: 9,
+            vm_profile: VmProfileId::Luau,
+            explicit_nil_args: false,
+        };
+        let marker_block = Block::from(vec![init.clone().into()]);
+        let prove = |alias: &str| {
+            super::source_proves_for_prep_kind_with_alias_and_upvalues(
+                &init,
+                origin,
+                Some((&marker_block, 0)),
+                &|_| false,
+                &|local, name| local == &callee && name == alias,
+            )
+        };
+        assert!(prove("pairs"));
+        assert!(!prove("next"));
+        // Without the dominating single write the alias is not proven.
+        assert!(!super::source_proves_for_prep_kind_with_alias(
+            &init,
+            origin,
+            Some((&marker_block, 0)),
+        ));
+    }
+
+    #[test]
+    fn accepts_next_alias_tuple_forms_for_next_prep() {
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let next_alias = RcLocal::new(Local::new(Some("next2".into())));
+        let origin = ForOrigin {
+            prep_pc: 1,
+            step_pc: 2,
+            body_pc: 3,
+            follow_pc: 4,
+            prep_kind: ForPrepKind::Next,
+            base_register: 0,
+            result_count: 1,
+            aux: 1,
+            bytecode_version: 9,
+            vm_profile: VmProfileId::Luau,
+            explicit_nil_args: false,
+        };
+        let stable = FxHashSet::from_iter([next_alias.clone()]);
+        for right in [
+            vec![
+                RValue::Local(next_alias.clone()),
+                RValue::Global(Global::from("items")),
+            ],
+            vec![
+                RValue::Local(next_alias.clone()),
+                RValue::Global(Global::from("items")),
+                RValue::Literal(Literal::Nil),
+            ],
+        ] {
+            let mut init =
+                GenericForInit::new(generator.clone(), state.clone(), control.clone());
+            init.0.right = right;
+            assert!(super::source_proves_for_prep_kind_with_alias_and_upvalues(
+                &init,
+                origin,
+                None,
+                &|local| stable.contains(local),
+                &|_, _| false,
+            ));
+            assert!(!super::source_proves_for_prep_kind_with_alias(&init, origin, None));
+        }
+        // Same-block latest-write alias of `next` is also accepted in tuple form.
+        let mut init = GenericForInit::new(generator, state, control);
+        init.0.right = vec![
+            RValue::Local(next_alias.clone()),
+            RValue::Global(Global::from("items")),
+        ];
+        let block = Block::from(vec![
+            Assign::new(
+                vec![LValue::Local(next_alias)],
+                vec![RValue::Global(Global::from("next"))],
+            )
+            .into(),
+            init.clone().into(),
+        ]);
+        assert!(super::source_proves_for_prep_kind_with_alias(
+            &init,
+            origin,
+            Some((&block, 1)),
+        ));
+    }
+
+    #[test]
+    fn accepts_loop_owned_ref_captured_result() {
+        // `for _, v in items do v = v * 2; fns[1] = function() return v end end`
+        // The closure keeps the iteration cell; nothing outside the loop
+        // touches the result, so the plain source `for` is exact.
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let join = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let fns = RcLocal::new(Local::new(Some("fns".into())));
+        let closure = Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function {
+                body: Block::from(vec![
+                    ast::Return::new(vec![RValue::Local(result.clone())]).into(),
+                ]),
+                ..Default::default()
+            }))),
+            upvalues: vec![Upvalue::Ref(result.clone())],
+        };
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(
+            Assign::new(vec![LValue::Local(fns.clone())], vec![RValue::Table(Table::new(vec![]))])
+                .into(),
+        );
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(vec![result.clone()], generator.into(), state, control).into(),
+        );
+        function.block_mut(body).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(result.clone())],
+                vec![RValue::Binary(ast::Binary::new(
+                    RValue::Local(result.clone()),
+                    Literal::Number(2.0).into(),
+                    ast::BinaryOperation::Mul,
+                ))],
+            )
+            .into(),
+        );
+        function.block_mut(body).unwrap().push(
+            Assign::new(
+                vec![LValue::Index(ast::Index::new(
+                    RValue::Local(fns.clone()),
+                    Literal::Number(1.0).into(),
+                ))],
+                vec![RValue::Closure(closure)],
+            )
+            .into(),
+        );
+        function
+            .block_mut(join)
+            .unwrap()
+            .push(ast::Return::new(vec![RValue::Local(fns)]).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(header, vec![
+            (body, BlockEdge::new(BranchType::Then)),
+            (join, BlockEdge::new(BranchType::Else)),
+        ]);
+        function.set_edges(body, vec![(
+            header,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+
+        attach_test_origins(&mut function);
+        let protected = [result.clone()].into_iter().collect();
+        assert!(matches!(
+            production_lift_attempt(function.clone(), &protected),
+            StructureAttempt::Unsafe(UnsafeStructureReason::CapturedLoopResultRef)
+        ));
+        // Model the certificate produced by cfg::ssa::close_provenance. Its
+        // original-close and SSA-renaming behavior is tested in the cfg crate.
+        let origin = function
+            .block(header)
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_generic_for_next()
+            .unwrap()
+            .origin()
+            .unwrap();
+        function
+            .iteration_capture_proofs
+            .insert(result.clone(), [origin.id()].into_iter().collect());
+        let attempt = production_lift_attempt(function, &protected);
+        let StructureAttempt::Structured(block) = attempt else {
+            panic!("certified loop-owned ref capture must structure, got {attempt:?}");
+        };
+        let generic_for = block
+            .iter()
+            .find_map(|statement| statement.as_generic_for())
+            .expect("source-level generic for");
+        assert_eq!(generic_for.res_locals, vec![result.clone()]);
+        let body = generic_for.block.lock();
+        assert!(body.iter().any(|statement| {
+            let mut captures = FxHashSet::default();
+            super::collect_statement_captures(statement, &mut captures);
+            captures.contains(&result)
+        }));
+    }
+
+    #[test]
+    fn rejects_generic_for_with_ipairs_aux_flag() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let value2 = RcLocal::new(Local::new(Some("value2".into())));
+        let origin = ForOrigin {
+            prep_pc: 10,
+            step_pc: 20,
+            body_pc: 21,
+            follow_pc: 22,
+            prep_kind: ForPrepKind::Generic,
+            base_register: 0,
+            result_count: 2,
+            aux: 0x8000_0002,
+            bytecode_version: 6,
+            vm_profile: VmProfileId::Luau,
+            explicit_nil_args: false,
+        };
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        for_init.1 = Some(origin);
+        function.block_mut(init).unwrap().push(for_init.into());
+        let mut for_next =
+            GenericForNext::new(vec![value, value2], generator.into(), state, control);
+        for_next.origin = Some(origin);
+        function.block_mut(header).unwrap().push(for_next.into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (body, BlockEdge::new(BranchType::Then)),
+                (exit, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        assert!(matches!(
+            lift_attempt_with_ignored_locals(function, &FxHashSet::default()),
+            StructureAttempt::Unsafe(UnsafeStructureReason::ForOriginPrepKindUnsupported)
+        ));
+    }
+
+    #[test]
+    fn refuses_pre_init_edge_closure_capture_of_result() {
+        let mut function = Function::new(0);
+        let pre = function.new_block();
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let join = function.new_block();
+        function.set_entry(pre);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let callback = RcLocal::new(Local::new(Some("callback".into())));
+        let closure = Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function::default()))),
+            upvalues: vec![Upvalue::Ref(result.clone())],
+        };
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function
+            .block_mut(header)
+            .unwrap()
+            .push(GenericForNext::new(vec![result], generator.into(), state, control).into());
+        function.block_mut(join).unwrap().push(
+            ast::Return::new(vec![RValue::Call(Call::new(
+                RValue::Local(callback.clone()),
+                Vec::new(),
+            ))])
+            .into(),
+        );
+        function.set_edges(
+            pre,
+            vec![(
+                init,
+                BlockEdge {
+                    branch_type: BranchType::Unconditional,
+                    arguments: vec![(callback, RValue::Closure(closure))],
+                },
+            )],
+        );
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (body, BlockEdge::new(BranchType::Then)),
+                (join, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        assert!(
+            lift(function).is_none(),
+            "an edge-created closure must not retain the shadowed pre-loop result cell"
+        );
+    }
+
+    #[test]
+    fn refuses_protocol_capture_on_pre_init_edge() {
+        let mut function = Function::new(0);
+        let pre = function.new_block();
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let join = function.new_block();
+        function.set_entry(pre);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let callback = RcLocal::new(Local::new(Some("callback".into())));
+        let closure = Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function::default()))),
+            upvalues: vec![Upvalue::Ref(generator.clone())],
+        };
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function
+            .block_mut(header)
+            .unwrap()
+            .push(GenericForNext::new(vec![result], generator.into(), state, control).into());
+        function.block_mut(join).unwrap().push(
+            ast::Return::new(vec![RValue::Call(Call::new(
+                RValue::Local(callback.clone()),
+                Vec::new(),
+            ))])
+            .into(),
+        );
+        function.set_edges(
+            pre,
+            vec![(
+                init,
+                BlockEdge {
+                    branch_type: BranchType::Unconditional,
+                    arguments: vec![(callback, RValue::Closure(closure))],
+                },
+            )],
+        );
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (body, BlockEdge::new(BranchType::Then)),
+                (join, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        assert!(
+            lift(function).is_none(),
+            "edge closures must not capture a hidden iterator protocol local"
+        );
+    }
+
+    #[test]
+    fn refuses_post_loop_result_read_on_edge_without_exhaustion_proof() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let join = function.new_block();
+        let tail = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let sink = RcLocal::new(Local::new(Some("sink".into())));
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(vec![result.clone()], generator.into(), state, control).into(),
+        );
+        function
+            .block_mut(tail)
+            .unwrap()
+            .push(ast::Return::new(vec![RValue::Local(sink.clone())]).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (body, BlockEdge::new(BranchType::Then)),
+                (join, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            join,
+            vec![(
+                tail,
+                BlockEdge {
+                    branch_type: BranchType::Unconditional,
+                    arguments: vec![(sink, RValue::Local(result))],
+                },
+            )],
+        );
+
+        // The edge is a post-loop read just like a statement read.  Without
+        // an exhaustion-value proof the result cannot be exported safely.
+        assert!(lift(function).is_none());
+    }
+
+    #[test]
+    fn refuses_captured_result_written_by_post_loop_edge() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let join = function.new_block();
+        let tail = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let callback = RcLocal::new(Local::new(Some("callback".into())));
+        let closure = Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function {
+                body: Block::from(vec![
+                    ast::Return::new(vec![RValue::Local(result.clone())]).into(),
+                ]),
+                ..Default::default()
+            }))),
+            upvalues: vec![Upvalue::Ref(result.clone())],
+        };
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(vec![result.clone()], generator.into(), state, control).into(),
+        );
+        function.block_mut(body).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(callback.clone())],
+                vec![RValue::Closure(closure)],
+            )
+            .into(),
+        );
+        function.block_mut(tail).unwrap().push(
+            ast::Return::new(vec![RValue::Call(Call::new(
+                RValue::Local(callback),
+                Vec::new(),
+            ))])
+            .into(),
+        );
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (body, BlockEdge::new(BranchType::Then)),
+                (join, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            join,
+            vec![(
+                tail,
+                BlockEdge {
+                    branch_type: BranchType::Unconditional,
+                    arguments: vec![(result, Literal::Number(42.0).into())],
+                },
+            )],
+        );
+
+        // The closure retains the loop result cell.  A post-loop edge write
+        // to that SSA identity cannot be represented by a source-level loop
+        // binding without changing which cell the closure observes.
+        assert!(lift(function).is_none());
+    }
+
+    #[test]
+    fn refuses_captured_result_written_by_direct_exhaustion() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let join = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let callback = RcLocal::new(Local::new(Some("callback".into())));
+        let closure = Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function {
+                body: Block::from(vec![
+                    ast::Return::new(vec![RValue::Local(result.clone())]).into(),
+                ]),
+                ..Default::default()
+            }))),
+            upvalues: vec![Upvalue::Ref(result.clone())],
+        };
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(vec![result.clone()], generator.into(), state, control).into(),
+        );
+        function.block_mut(body).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(callback.clone())],
+                vec![RValue::Closure(closure)],
+            )
+            .into(),
+        );
+        function.block_mut(join).unwrap().extend([
+            Assign::new(
+                vec![LValue::Local(result)],
+                vec![RValue::Literal(Literal::Nil)],
+            )
+            .into(),
+            ast::Return::new(vec![RValue::Call(Call::new(
+                RValue::Local(callback),
+                Vec::new(),
+            ))])
+            .into(),
+        ]);
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (body, BlockEdge::new(BranchType::Then)),
+                (join, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        // Even an explicit nil write on direct exhaustion targets the shared
+        // VM result cell. A source-level `for` binding would instead leave the
+        // closure observing its last loop-local value.
+        assert!(lift(function).is_none());
+    }
+
+    #[test]
+    /// A loop result captured by reference inside the loop body, with no use
+    /// of that result outside the loop, is exactly a source `for` whose body
+    /// creates the closure: each iteration binds a fresh cell.  This is the
+    /// GameUpgrade.lua:p2 corpus shape.
+    fn structures_loop_owned_ref_capture_of_loop_result() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let closure = Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function {
+                body: Block::from(vec![
+                    ast::Return::new(vec![RValue::Local(result.clone())]).into(),
+                ]),
+                ..Default::default()
+            }))),
+            upvalues: vec![Upvalue::Ref(result.clone())],
+        };
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function
+            .block_mut(header)
+            .unwrap()
+            .push(
+                GenericForNext::new(vec![result.clone()], generator.into(), state, control).into(),
+            );
+        function
+            .block_mut(body)
+            .unwrap()
+            .push(Statement::Call(Call::new(
+                RValue::Global(Global::from("collect")),
+                vec![RValue::Closure(closure)],
+            )));
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(header, vec![
+            (body, BlockEdge::new(BranchType::Then)),
+            (exit, BlockEdge::new(BranchType::Else)),
+        ]);
+        function.set_edges(body, vec![(
+            header,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+
+        attach_test_origins(&mut function);
+        let protected = [result.clone()].into_iter().collect();
+        assert!(matches!(
+            production_lift_attempt(function.clone(), &protected),
+            StructureAttempt::Unsafe(UnsafeStructureReason::CapturedLoopResultRef)
+        ));
+        // Model the certificate produced by cfg::ssa::close_provenance. Its
+        // original-close and SSA-renaming behavior is tested in the cfg crate.
+        let origin = function
+            .block(header)
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_generic_for_next()
+            .unwrap()
+            .origin()
+            .unwrap();
+        function
+            .iteration_capture_proofs
+            .insert(result.clone(), [origin.id()].into_iter().collect());
+        let attempt = production_lift_attempt(function, &protected);
+        let StructureAttempt::Structured(block) = attempt else {
+            panic!("certified loop-owned ref capture must structure, got {attempt:?}");
+        };
+        let generic_for = block
+            .iter()
+            .find_map(|statement| statement.as_generic_for())
+            .expect("source-level generic for");
+        assert!(generic_for.block.lock().iter().any(|statement| {
+            let mut captures = FxHashSet::default();
+            super::collect_statement_captures(statement, &mut captures);
+            captures.contains(&result)
+        }));
+    }
+
+    #[test]
+    /// A body write to the captured result before the closure is created is
+    /// ordinary source (`v = v; collect(function() return v end)`); the
+    /// closure still observes its own iteration's final value.
+    fn structures_loop_owned_ref_capture_with_body_write() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let closure = Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function {
+                body: Block::from(vec![
+                    ast::Return::new(vec![RValue::Local(result.clone())]).into(),
+                ]),
+                ..Default::default()
+            }))),
+            upvalues: vec![Upvalue::Ref(result.clone())],
+        };
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(vec![result.clone()], generator.into(), state, control).into(),
+        );
+        function.block_mut(body).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(result.clone())],
+                vec![RValue::Local(result.clone())],
+            )
+            .into(),
+        );
+        function
+            .block_mut(body)
+            .unwrap()
+            .push(Statement::Call(Call::new(
+                RValue::Global(Global::from("collect")),
+                vec![RValue::Closure(closure)],
+            )));
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(header, vec![
+            (body, BlockEdge::new(BranchType::Then)),
+            (exit, BlockEdge::new(BranchType::Else)),
+        ]);
+        function.set_edges(body, vec![(
+            header,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+
+        attach_test_origins(&mut function);
+        let protected = [result.clone()].into_iter().collect();
+        assert!(matches!(
+            production_lift_attempt(function.clone(), &protected),
+            StructureAttempt::Unsafe(UnsafeStructureReason::CapturedLoopResultRef)
+        ));
+        // Model the certificate produced by cfg::ssa::close_provenance. Its
+        // original-close and SSA-renaming behavior is tested in the cfg crate.
+        let origin = function
+            .block(header)
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_generic_for_next()
+            .unwrap()
+            .origin()
+            .unwrap();
+        function
+            .iteration_capture_proofs
+            .insert(result.clone(), [origin.id()].into_iter().collect());
+        let attempt = production_lift_attempt(function, &protected);
+        let StructureAttempt::Structured(block) = attempt else {
+            panic!("certified loop-owned ref capture must structure, got {attempt:?}");
+        };
+        let generic_for = block
+            .iter()
+            .find_map(|statement| statement.as_generic_for())
+            .expect("source-level generic for");
+        assert!(generic_for.block.lock().iter().any(|statement| {
+            let mut captures = FxHashSet::default();
+            super::collect_statement_captures(statement, &mut captures);
+            captures.contains(&result)
+        }));
+    }
+
+    fn assert_outer_capture_preserved(mut function: Function, result: &RcLocal) {
+        attach_test_origins(&mut function);
+        let protected = [result.clone()].into_iter().collect();
+        assert!(
+            matches!(
+                production_lift_attempt(function.clone(), &protected),
+                StructureAttempt::Unsupported
+            ),
+            "an unknown external cell must stay protected"
+        );
+        function.local_capture_bindings.insert(result.clone());
+        let StructureAttempt::Structured(output) = production_lift_attempt(function, &protected)
+        else {
+            panic!("a proven local late capture must retain its outer cell");
+        };
+        let generic = output.iter().find_map(|s| s.as_generic_for()).unwrap();
+        assert!(
+            !generic.res_locals.contains(result),
+            "the iteration binding must be private"
+        );
+        let mut captures = FxHashSet::default();
+        for statement in output.iter() {
+            super::collect_statement_captures(statement, &mut captures);
+        }
+        assert!(captures.contains(result));
+        assert!(
+            generic
+                .res_locals
+                .iter()
+                .all(|local| !captures.contains(local))
+        );
+        assert!(output.iter().any(|s| s.values_written().contains(&result)));
+        assert!(
+            output.to_string().contains("return result"),
+            "closure body identity is retained"
+        );
+    }
+
+    #[test]
+    fn preserves_edge_closure_result_cell() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let join = function.new_block();
+        let tail = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let callback = RcLocal::new(Local::new(Some("callback".into())));
+        let closure = Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function {
+                body: Block::from(vec![
+                    ast::Return::new(vec![RValue::Local(result.clone())]).into(),
+                ]),
+                ..Default::default()
+            }))),
+            upvalues: vec![Upvalue::Copy(result.clone())],
+        };
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(vec![result.clone()], generator.into(), state, control).into(),
+        );
+        function.block_mut(join).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(result.clone())],
+                vec![RValue::Literal(Literal::Nil)],
+            )
+            .into(),
+        );
+        function
+            .block_mut(tail)
+            .unwrap()
+            .push(ast::Return::new(vec![RValue::Local(callback.clone())]).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(header, vec![
+            (body, BlockEdge::new(BranchType::Then)),
+            (join, BlockEdge::new(BranchType::Else)),
+        ]);
+        function.set_edges(body, vec![(
+            header,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+        function.set_edges(join, vec![(tail, BlockEdge {
+            branch_type: BranchType::Unconditional,
+            arguments: vec![(callback, RValue::Closure(closure))],
+        })]);
+
+        assert_outer_capture_preserved(function, &result);
+    }
+
+    #[test]
+    fn preserves_statement_closure_result_cell() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let join = function.new_block();
+        let tail = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let callback = RcLocal::new(Local::new(Some("callback".into())));
+        let closure = Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function {
+                body: Block::from(vec![
+                    ast::Return::new(vec![RValue::Local(result.clone())]).into(),
+                ]),
+                ..Default::default()
+            }))),
+            upvalues: vec![Upvalue::Copy(result.clone())],
+        };
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(vec![result.clone()], generator.into(), state, control).into(),
+        );
+        function.block_mut(join).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(result.clone())],
+                vec![RValue::Literal(Literal::Nil)],
+            )
+            .into(),
+        );
+        function.block_mut(tail).unwrap().extend([
+            Assign::new(
+                vec![LValue::Local(callback.clone())],
+                vec![RValue::Closure(closure)],
+            )
+            .into(),
+            ast::Return::new(vec![RValue::Call(Call::new(
+                RValue::Local(callback),
+                Vec::new(),
+            ))])
+            .into(),
+        ]);
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(header, vec![
+            (body, BlockEdge::new(BranchType::Then)),
+            (join, BlockEdge::new(BranchType::Else)),
+        ]);
+        function.set_edges(body, vec![(
+            header,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+        function.set_edges(join, vec![(
+            tail,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+
+        assert_outer_capture_preserved(function, &result);
+    }
+
+    #[test]
+    fn preserves_nested_closure_result_cell() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let join = function.new_block();
+        let tail = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let sink = RcLocal::new(Local::new(Some("sink".into())));
+        let outer = RcLocal::new(Local::new(Some("outer".into())));
+        let inner = RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function {
+                body: Block::from(vec![
+                    ast::Return::new(vec![RValue::Local(result.clone())]).into(),
+                ]),
+                ..Default::default()
+            }))),
+            upvalues: vec![Upvalue::Copy(result.clone())],
+        });
+        let outer_value = RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function {
+                body: Block::from(vec![ast::Return::new(vec![inner]).into()]),
+                ..Default::default()
+            }))),
+            upvalues: Vec::new(),
+        });
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(vec![result.clone()], generator.into(), state, control).into(),
+        );
+        function.block_mut(join).unwrap().push(
+            Assign::new(vec![LValue::Local(result.clone())], vec![RValue::Literal(
+                Literal::Nil,
+            )])
+            .into(),
+        );
+        let call_outer = RValue::Call(Call::new(RValue::Local(outer.clone()), Vec::new()));
+        function.block_mut(tail).unwrap().extend([
+            Assign::new(vec![LValue::Local(sink)], vec![RValue::Local(
+                result.clone(),
+            )])
+            .into(),
+            Assign::new(vec![LValue::Local(outer)], vec![outer_value]).into(),
+            ast::Return::new(vec![RValue::Call(Call::new(call_outer, Vec::new()))]).into(),
+        ]);
+        function.set_edges(init, vec![(
+            header,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+        function.set_edges(header, vec![
+            (body, BlockEdge::new(BranchType::Then)),
+            (join, BlockEdge::new(BranchType::Else)),
+        ]);
+        function.set_edges(body, vec![(
+            header,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+        function.set_edges(join, vec![(
+            tail,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+
+        assert_outer_capture_preserved(function, &result);
+    }
+
+    #[test]
+    fn discovers_result_export_used_only_by_nested_closure() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let join = function.new_block();
+        let tail = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let outer = RcLocal::new(Local::new(Some("outer".into())));
+        let inner = RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function {
+                body: Block::from(vec![
+                    ast::Return::new(vec![RValue::Local(result.clone())]).into(),
+                ]),
+                ..Default::default()
+            }))),
+            upvalues: vec![Upvalue::Copy(result.clone())],
+        });
+        let outer_value = RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function {
+                body: Block::from(vec![ast::Return::new(vec![inner]).into()]),
+                ..Default::default()
+            }))),
+            upvalues: Vec::new(),
+        });
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(vec![result.clone()], generator.into(), state, control).into(),
+        );
+        function.block_mut(join).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(result.clone())],
+                vec![RValue::Literal(Literal::Nil)],
+            )
+            .into(),
+        );
+        let call_outer = RValue::Call(Call::new(RValue::Local(outer.clone()), Vec::new()));
+        function.block_mut(tail).unwrap().extend([
+            Assign::new(vec![LValue::Local(outer)], vec![outer_value]).into(),
+            ast::Return::new(vec![RValue::Call(Call::new(call_outer, Vec::new()))]).into(),
+        ]);
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(header, vec![
+            (body, BlockEdge::new(BranchType::Then)),
+            (join, BlockEdge::new(BranchType::Else)),
+        ]);
+        function.set_edges(body, vec![(
+            header,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+        function.set_edges(join, vec![(
+            tail,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+
+        assert_outer_capture_preserved(function, &result);
+    }
+
+    #[test]
+    fn refuses_nested_closure_capture_of_loop_protocol_local() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let join = function.new_block();
+        let tail = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let outer = RcLocal::new(Local::new(Some("outer".into())));
+        let inner = RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function {
+                body: Block::from(vec![
+                    ast::Return::new(vec![RValue::Local(control.clone())]).into(),
+                ]),
+                ..Default::default()
+            }))),
+            upvalues: vec![Upvalue::Copy(control.clone())],
+        });
+        let outer_value = RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function {
+                body: Block::from(vec![ast::Return::new(vec![inner]).into()]),
+                ..Default::default()
+            }))),
+            upvalues: Vec::new(),
+        });
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function
+            .block_mut(header)
+            .unwrap()
+            .push(GenericForNext::new(vec![result], generator.into(), state, control).into());
+        function
+            .block_mut(body)
+            .unwrap()
+            .push(Assign::new(vec![LValue::Local(outer.clone())], vec![outer_value]).into());
+        let call_outer = RValue::Call(Call::new(RValue::Local(outer), Vec::new()));
+        function
+            .block_mut(tail)
+            .unwrap()
+            .push(ast::Return::new(vec![RValue::Call(Call::new(call_outer, Vec::new()))]).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (body, BlockEdge::new(BranchType::Then)),
+                (join, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            join,
+            vec![(tail, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        // The inner closure captures the hidden control register through an
+        // outer closure, so a source-level loop would expose a stale cell.
+        assert!(lift(function).is_none());
+    }
+
+    #[test]
+    fn preserves_closure_result_cell_nested_under_if() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let join = function.new_block();
+        let tail = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let sink = RcLocal::new(Local::new(Some("sink".into())));
+        let outer = RcLocal::new(Local::new(Some("outer".into())));
+        let inner = RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function {
+                body: Block::from(vec![
+                    ast::Return::new(vec![RValue::Local(result.clone())]).into(),
+                ]),
+                ..Default::default()
+            }))),
+            upvalues: vec![Upvalue::Copy(result.clone())],
+        });
+        let conditional = If::new(
+            Global::from("condition").into(),
+            Block::from(vec![ast::Return::new(vec![inner]).into()]),
+            Block::default(),
+        );
+        let outer_value = RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function {
+                body: Block::from(vec![conditional.into()]),
+                ..Default::default()
+            }))),
+            upvalues: Vec::new(),
+        });
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(vec![result.clone()], generator.into(), state, control).into(),
+        );
+        function.block_mut(join).unwrap().push(
+            Assign::new(vec![LValue::Local(result.clone())], vec![RValue::Literal(
+                Literal::Nil,
+            )])
+            .into(),
+        );
+        function.block_mut(tail).unwrap().extend([
+            Assign::new(vec![LValue::Local(sink)], vec![RValue::Local(
+                result.clone(),
+            )])
+            .into(),
+            Assign::new(vec![LValue::Local(outer.clone())], vec![outer_value]).into(),
+            ast::Return::new(vec![RValue::Call(Call::new(
+                RValue::Local(outer),
+                Vec::new(),
+            ))])
+            .into(),
+        ]);
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(header, vec![
+            (body, BlockEdge::new(BranchType::Then)),
+            (join, BlockEdge::new(BranchType::Else)),
+        ]);
+        function.set_edges(body, vec![(
+            header,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+        function.set_edges(join, vec![(
+            tail,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+
+        assert_outer_capture_preserved(function, &result);
+    }
+
+    #[test]
+    fn rejects_protocol_edge_arguments_on_loop_backedge() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(
+                vec![value],
+                generator.clone().into(),
+                state,
+                control.clone(),
+            )
+            .into(),
+        );
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (exit, BlockEdge::new(BranchType::Else)),
+                (body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        // This is a phi copy on the backedge into the hidden FORGLOOP control
+        // register.  Emitting it as a visible assignment in a source `for`
+        // body would not affect the VM's hidden iterator state.
+        function.set_edges(
+            body,
+            vec![(
+                header,
+                BlockEdge {
+                    branch_type: BranchType::Unconditional,
+                    arguments: vec![(control, Literal::Number(42.0).into())],
+                },
+            )],
+        );
+
+        assert!(matches!(
+            lift_attempt_with_ignored_locals(function, &FxHashSet::default()),
+            StructureAttempt::Unsafe(UnsafeStructureReason::ForProtocolEdgeTransfer)
+        ));
+    }
+
+    #[test]
+    fn rejects_init_edge_arguments_that_cross_iterator_evaluation() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let incoming = RcLocal::new(Local::new(Some("incoming".into())));
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function
+            .block_mut(header)
+            .unwrap()
+            .push(GenericForNext::new(vec![value], generator.into(), state, control).into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+
+        function.set_edges(
+            init,
+            vec![(
+                header,
+                BlockEdge {
+                    branch_type: BranchType::Unconditional,
+                    arguments: vec![(incoming, Literal::Number(1.0).into())],
+                },
+            )],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (exit, BlockEdge::new(BranchType::Else)),
+                (body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        assert!(matches!(
+            lift_attempt_with_ignored_locals(function, &FxHashSet::default()),
+            StructureAttempt::Unsafe(UnsafeStructureReason::ForInitEdgeTransferOrder)
+        ));
+    }
+
+    #[test]
+    fn rejects_partially_annotated_generic_for_with_typed_reason() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let origin = ForOrigin {
+            prep_pc: 1,
+            step_pc: 2,
+            body_pc: 3,
+            follow_pc: 4,
+            prep_kind: ForPrepKind::Generic,
+            base_register: 0,
+            result_count: 1,
+            aux: 1,
+            bytecode_version: 6,
+            vm_profile: VmProfileId::Luau,
+            explicit_nil_args: false,
+        };
+        let mut init_marker =
+            GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        init_marker.1 = Some(origin);
+        init_marker.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(init_marker.into());
+        function
+            .block_mut(header)
+            .unwrap()
+            .push(GenericForNext::new(vec![result], generator.into(), state, control).into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (exit, BlockEdge::new(BranchType::Else)),
+                (body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        assert!(matches!(
+            lift_attempt_with_ignored_locals(function, &FxHashSet::default()),
+            StructureAttempt::Unsafe(UnsafeStructureReason::ForOriginMissing)
+        ));
+    }
+
+    #[test]
+    fn rejects_effectful_for_init_suffix_without_tuple_staging_proof() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        // An effectful suffix cannot be moved across iterator evaluation.  A
+        // pure, read-free local assignment is accepted only after the explicit
+        // tuple-staging proof in `build_loop`; this call remains fail-closed.
+        function
+            .block_mut(init)
+            .unwrap()
+            .push(Call::new(RValue::Global(Global::from("prepare")), Vec::new()).into());
+        function
+            .block_mut(header)
+            .unwrap()
+            .push(GenericForNext::new(vec![value], generator.into(), state, control).into());
+        function
+            .block_mut(body)
+            .unwrap()
+            .push(Statement::Comment(ast::Comment::new("body".into())).into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (exit, BlockEdge::new(BranchType::Else)),
+                (body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        assert!(matches!(
+            lift_attempt_with_ignored_locals(function, &FxHashSet::default()),
+            StructureAttempt::Unsafe(UnsafeStructureReason::ForInitSuffixOrder)
+        ));
+    }
+
+    #[test]
+    fn refuses_for_init_suffix_write_to_captured_local() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let captured = RcLocal::new(Local::new(Some("captured".into())));
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let closure = Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function::default()))),
+            upvalues: vec![Upvalue::Ref(captured.clone())],
+        };
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        // The iterator call can observe `captured` through the closure.  The
+        // suffix write must therefore stay after this call, not move before
+        // the emitted source-level `for`.
+        for_init.0.right = vec![RValue::Call(Call::new(
+            RValue::Closure(closure),
+            Vec::new(),
+        ))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(init).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(captured)],
+                vec![RValue::Table(Table::default())],
+            )
+            .into(),
+        );
+        function
+            .block_mut(header)
+            .unwrap()
+            .push(GenericForNext::new(vec![value], generator.into(), state, control).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (exit, BlockEdge::new(BranchType::Else)),
+                (body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+
+        let attempt = lift_attempt_with_ignored_locals(function.clone(), &FxHashSet::default());
+        assert!(matches!(
+            attempt,
+            StructureAttempt::Unsafe(UnsafeStructureReason::CapturedCellReorder)
+        ));
+        assert!(lift(function).is_none());
+    }
+
+    #[test]
+    fn does_not_classify_for_init_suffix_write_to_copy_capture_as_cell_reorder() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let captured = RcLocal::new(Local::new(Some("captured".into())));
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let closure = Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function::default()))),
+            // A value capture is a snapshot at closure construction. Rebinding
+            // the local after iterator preparation cannot affect that snapshot.
+            upvalues: vec![Upvalue::Copy(captured.clone())],
+        };
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Call(Call::new(
+            RValue::Closure(closure),
+            Vec::new(),
+        ))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(init).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(captured)],
+                vec![RValue::Table(Table::default())],
+            )
+            .into(),
+        );
+        function
+            .block_mut(header)
+            .unwrap()
+            .push(GenericForNext::new(vec![value], generator.into(), state, control).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (exit, BlockEdge::new(BranchType::Else)),
+                (body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+
+        let attempt = lift_attempt_with_ignored_locals(function, &FxHashSet::default());
+        // This minimal fixture may remain unsupported for another structural
+        // reason, but a value capture must never be reported as a mutable-cell
+        // reorder.
+        assert!(!matches!(
+            attempt,
+            StructureAttempt::Unsafe(UnsafeStructureReason::CapturedCellReorder)
+        ));
+    }
+
+    #[test]
+    fn refuses_indirect_callable_for_init_suffix_write_to_captured_local() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let captured = RcLocal::new(Local::new(Some("captured".into())));
+        let iterator_factory = RcLocal::new(Local::new(Some("iterator_factory".into())));
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let closure = Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function {
+                body: Block::from(vec![
+                    ast::Return::new(vec![RValue::Local(captured.clone())]).into(),
+                ]),
+                ..Default::default()
+            }))),
+            upvalues: vec![Upvalue::Ref(captured.clone())],
+        };
+        // The RHS invokes a pre-existing local closure.  Its capture is not
+        // represented inline in the call expression, so direct RHS capture
+        // collection alone would miss this reorder hazard.
+        function.block_mut(init).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(iterator_factory.clone())],
+                vec![RValue::Closure(closure)],
+            )
+            .into(),
+        );
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Call(Call::new(
+            RValue::Local(iterator_factory),
+            Vec::new(),
+        ))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(init).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(captured)],
+                vec![RValue::Table(Table::default())],
+            )
+            .into(),
+        );
+        function
+            .block_mut(header)
+            .unwrap()
+            .push(GenericForNext::new(vec![value], generator.into(), state, control).into());
+        function
+            .block_mut(body)
+            .unwrap()
+            .push(Statement::Comment(ast::Comment::new("body".into())).into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (exit, BlockEdge::new(BranchType::Else)),
+                (body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        assert!(matches!(
+            lift_attempt_with_ignored_locals(function, &FxHashSet::default()),
+            StructureAttempt::Unsafe(UnsafeStructureReason::CapturedCellReorder)
+        ));
+    }
+
+    #[test]
+    fn classifies_close_in_for_init_suffix_as_unsafe() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let captured = RcLocal::new(Local::new(Some("captured".into())));
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        // `Close` has an intentionally empty LocalRw summary, so a generic
+        // `is_linear_statement` gate would incorrectly commute it before the
+        // iterator preparation.  The suffix allow-list must reject it.
+        function.block_mut(init).unwrap().push(
+            Close {
+                locals: vec![captured],
+            }
+            .into(),
+        );
+        function
+            .block_mut(header)
+            .unwrap()
+            .push(GenericForNext::new(vec![value], generator.into(), state, control).into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (exit, BlockEdge::new(BranchType::Else)),
+                (body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        assert!(matches!(
+            lift_attempt_with_ignored_locals(function.clone(), &FxHashSet::default()),
+            StructureAttempt::Unsafe(UnsafeStructureReason::ForInitSuffixOrder)
+        ));
+        assert!(lift(function).is_none());
+    }
+
+    #[test]
+    fn classifies_close_in_for_body_as_unmodeled() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(vec![value.clone()], generator.into(), state, control).into(),
+        );
+        function.block_mut(body).unwrap().push(
+            Close {
+                locals: vec![value],
+            }
+            .into(),
+        );
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (body, BlockEdge::new(BranchType::Then)),
+                (exit, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        assert!(matches!(
+            lift_attempt_with_ignored_locals(function, &FxHashSet::default()),
+            StructureAttempt::Unsafe(UnsafeStructureReason::UnmodeledClose)
+        ));
+    }
+
+    #[test]
+    fn classifies_close_in_closure_body_as_unmodeled() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let callback = RcLocal::new(Local::new(Some("callback".into())));
+        let closure = Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function {
+                body: Block::from(vec![
+                    Close {
+                        locals: vec![result.clone()],
+                    }
+                    .into(),
+                    ast::Return::new(vec![RValue::Local(result.clone())]).into(),
+                ]),
+                ..Default::default()
+            }))),
+            upvalues: vec![Upvalue::Ref(result.clone())],
+        };
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(vec![result.clone()], generator.into(), state, control).into(),
+        );
+        function.block_mut(body).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(callback)],
+                vec![RValue::Closure(closure)],
+            )
+            .into(),
+        );
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (body, BlockEdge::new(BranchType::Then)),
+                (exit, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        assert!(matches!(
+            lift_attempt_with_ignored_locals(function, &FxHashSet::default()),
+            StructureAttempt::Unsafe(UnsafeStructureReason::UnmodeledClose)
+        ));
+    }
+
+    #[test]
+    fn classifies_close_in_edge_closure_as_unmodeled() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exhausted = function.new_block();
+        let tail = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let callback = RcLocal::new(Local::new(Some("callback".into())));
+        let child_local = RcLocal::new(Local::new(Some("child_local".into())));
+        let closure = RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function {
+                body: Block::from(vec![
+                    Close {
+                        locals: vec![child_local],
+                    }
+                    .into(),
+                    ast::Return::new(Vec::new()).into(),
+                ]),
+                ..Default::default()
+            }))),
+            upvalues: Vec::new(),
+        });
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function
+            .block_mut(header)
+            .unwrap()
+            .push(GenericForNext::new(vec![result], generator.into(), state, control).into());
+        function.block_mut(exhausted).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(callback.clone())],
+                vec![RValue::Literal(Literal::Nil)],
+            )
+            .into(),
+        );
+        function
+            .block_mut(tail)
+            .unwrap()
+            .push(ast::Return::new(vec![RValue::Local(callback.clone())]).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (body, BlockEdge::new(BranchType::Then)),
+                (exhausted, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            exhausted,
+            vec![(
+                tail,
+                BlockEdge {
+                    branch_type: BranchType::Unconditional,
+                    arguments: vec![(callback, closure)],
+                },
+            )],
+        );
+
+        assert!(matches!(
+            lift_attempt_with_ignored_locals(function, &FxHashSet::default()),
+            StructureAttempt::Unsafe(UnsafeStructureReason::UnmodeledClose)
+        ));
+    }
+
+    #[test]
+    fn classifies_markers_in_closure_body_as_unmodeled() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        function.set_entry(entry);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let callback = RcLocal::new(Local::new(Some("callback".into())));
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        let closure = RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function {
+                body: Block::from(vec![
+                    for_init.into(),
+                    GenericForNext::new(vec![value], generator.into(), state, control).into(),
+                ]),
+                ..Default::default()
+            }))),
+            upvalues: Vec::new(),
+        });
+        function.block_mut(entry).unwrap().extend([
+            Assign::new(vec![LValue::Local(callback.clone())], vec![closure]).into(),
+            ast::Return::new(vec![RValue::Local(callback)]).into(),
+        ]);
+
+        // The outer CFG has no protocol marker of its own, but formatting the
+        // returned closure would still expose its hidden child markers.
+        assert!(matches!(
+            lift_attempt_with_ignored_locals(function, &FxHashSet::default()),
+            StructureAttempt::Unsafe(UnsafeStructureReason::UnmodeledControl)
+        ));
+    }
+
+    #[test]
+    fn classifies_markers_hidden_in_root_protocol_rhs_closure_as_unmodeled() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let child_generator = RcLocal::new(Local::new(Some("child_generator".into())));
+        let child_state = RcLocal::new(Local::new(Some("child_state".into())));
+        let child_control = RcLocal::new(Local::new(Some("child_control".into())));
+        let child_value = RcLocal::new(Local::new(Some("child_value".into())));
+
+        let mut child_init = GenericForInit::new(
+            child_generator.clone(),
+            child_state.clone(),
+            child_control.clone(),
+        );
+        child_init.0.right = vec![RValue::Global(Global::from("child_items"))];
+        let child_body = Block::from(vec![
+            child_init.into(),
+            GenericForNext::new(
+                vec![child_value],
+                child_generator.into(),
+                child_state,
+                child_control,
+            )
+            .into(),
+        ]);
+        let hidden_protocol = RValue::Closure(Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(ast::Function {
+                body: child_body,
+                ..Default::default()
+            }))),
+            upvalues: Vec::new(),
+        });
+
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        // The outer protocol marker is consumed by this pass, but its RHS
+        // closure must still be scanned for hidden child markers.
+        for_init.0.right = vec![hidden_protocol];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function
+            .block_mut(header)
+            .unwrap()
+            .push(GenericForNext::new(vec![value], generator.into(), state, control).into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (body, BlockEdge::new(BranchType::Then)),
+                (exit, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        assert!(matches!(
+            lift_attempt_with_ignored_locals(function, &FxHashSet::default()),
+            StructureAttempt::Unsafe(UnsafeStructureReason::UnmodeledControl)
+        ));
+    }
+
+    #[test]
+    fn branch_rewrite_liveness_includes_loop_backedges() {
+        let mut function = Function::new(0);
+        let join = function.new_block();
+        let read = function.new_block();
+        function.set_entry(join);
+        let last = RcLocal::new(Local::new(Some("last".into())));
+        let sink = RcLocal::new(Local::new(Some("sink".into())));
+        function
+            .block_mut(read)
+            .unwrap()
+            .push(Assign::new(vec![LValue::Local(sink)], vec![RValue::Local(last.clone())]).into());
+        function.set_edges(
+            join,
+            vec![(read, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            read,
+            vec![(join, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        let analysis = Analysis::new(&function).expect("cyclic CFG is analyzable");
+        assert!(analysis.liveness(&function).live_in(join, &last));
+        assert!(analysis.liveness(&function).live_out(read, &last));
+        let protected = FxHashSet::default();
+        let mut builder = Builder::new(&function, &analysis, &protected);
+        builder.visited.insert(read);
+        let exported = RcLocal::new(Local::new(Some("exported".into())));
+        let then_map = [(last.clone(), exported)].into_iter().collect();
+        let else_map = FxHashMap::default();
+        assert!(
+            builder
+                .reconcile_rewrite(&FxHashMap::default(), &then_map, &else_map, Some(join))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn optional_export_copy_is_inserted_before_terminal_transfer() {
+        let mut function = Function::new(0);
+        let join = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(join);
+
+        let raw = RcLocal::new(Local::new(Some("raw_result".into())));
+        let export = RcLocal::new(Local::new(Some("exported_result".into())));
+        let sink = RcLocal::new(Local::new(Some("sink".into())));
+        function
+            .block_mut(join)
+            .unwrap()
+            .push(Assign::new(vec![LValue::Local(sink)], vec![RValue::Local(raw.clone())]).into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            join,
+            vec![(exit, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        let analysis = Analysis::new(&function).expect("linear CFG is analyzable");
+        assert!(analysis.liveness(&function).live_in(join, &raw));
+        let protected = FxHashSet::default();
+        let builder = Builder::new(&function, &analysis, &protected);
+        let base = FxHashMap::default();
+        let mut then_map = [(raw.clone(), export.clone())].into_iter().collect();
+        let mut else_map = FxHashMap::default();
+        let mut then_block = Block::from(vec![
+            Assign::new(
+                vec![LValue::Local(export.clone())],
+                vec![RValue::Literal(Literal::Nil)],
+            )
+            .into(),
+        ]);
+        let mut else_block = Block::from(vec![Statement::Continue(ast::Continue {}).into()]);
+
+        builder
+            .materialize_optional_export_gaps(
+                &base,
+                &mut then_map,
+                &mut else_map,
+                Some(join),
+                true,
+                &mut then_block,
+                &mut else_block,
+            )
+            .expect("both arms reach the continuation");
+
+        assert!(matches!(else_block.last(), Some(Statement::Continue(_))));
+        assert!(matches!(
+            else_block.get(else_block.len() - 2),
+            Some(Statement::Assign(_))
+        ));
+        assert_eq!(else_map.get(&raw), Some(&export));
+    }
+
+    #[test]
+    fn mixed_exit_optional_export_fails_closed_without_mutating_terminal_arm() {
+        let mut function = Function::new(0);
+        let join = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(join);
+
+        let raw = RcLocal::new(Local::new(Some("raw_result".into())));
+        let export = RcLocal::new(Local::new(Some("exported_result".into())));
+        let sink = RcLocal::new(Local::new(Some("sink".into())));
+        function
+            .block_mut(join)
+            .unwrap()
+            .push(Assign::new(vec![LValue::Local(sink)], vec![RValue::Local(raw.clone())]).into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            join,
+            vec![(exit, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        let analysis = Analysis::new(&function).expect("linear CFG is analyzable");
+        let protected = FxHashSet::default();
+        let builder = Builder::new(&function, &analysis, &protected);
+        let base = FxHashMap::default();
+        let mut then_map = [(raw.clone(), export.clone())].into_iter().collect();
+        let mut else_map = FxHashMap::default();
+        let mut then_block = Block::from(vec![
+            Assign::new(
+                vec![LValue::Local(export)],
+                vec![RValue::Literal(Literal::Nil)],
+            )
+            .into(),
+        ]);
+        let mut else_block = Block::from(vec![Statement::Break(ast::Break {}).into()]);
+
+        assert!(
+            builder
+                .materialize_optional_export_gaps(
+                    &base,
+                    &mut then_map,
+                    &mut else_map,
+                    Some(join),
+                    false,
+                    &mut then_block,
+                    &mut else_block,
+                )
+                .is_none()
+        );
+        assert_eq!(else_block.len(), 1);
+        assert!(matches!(else_block.last(), Some(Statement::Break(_))));
+        assert!(else_map.is_empty());
+    }
+
+    #[test]
+    fn liveness_accounts_for_edge_argument_sources_and_destinations() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(entry);
+        let source = RcLocal::new(Local::new(Some("source".into())));
+        let destination = RcLocal::new(Local::new(Some("destination".into())));
+        function.block_mut(exit).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(RcLocal::new(Local::new(Some("sink".into()))))],
+                vec![RValue::Local(destination.clone())],
+            )
+            .into(),
+        );
+        function.set_edges(
+            entry,
+            vec![(
+                exit,
+                BlockEdge {
+                    branch_type: BranchType::Unconditional,
+                    arguments: vec![(destination, RValue::Local(source.clone()))],
+                },
+            )],
+        );
+        let nodes = vec![entry, exit];
+        let reachable = nodes.iter().copied().collect();
+        let liveness = Analysis::compute_liveness(&function, &nodes, &reachable);
+        assert!(liveness.live_in(entry, &source));
+        assert!(liveness.live_out(entry, &source));
+    }
+
+    #[test]
+    fn repro_parallel_edge_swap_liveness() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(entry);
+        let a = RcLocal::new(Local::new(Some("a".into())));
+        let b = RcLocal::new(Local::new(Some("b".into())));
+        let sink_a = RcLocal::new(Local::new(Some("sink_a".into())));
+        let sink_b = RcLocal::new(Local::new(Some("sink_b".into())));
+        function.block_mut(exit).unwrap().extend([
+            Assign::new(vec![LValue::Local(sink_a)], vec![RValue::Local(a.clone())]).into(),
+            Assign::new(vec![LValue::Local(sink_b)], vec![RValue::Local(b.clone())]).into(),
+        ]);
+        function.set_edges(
+            entry,
+            vec![(
+                exit,
+                BlockEdge {
+                    branch_type: BranchType::Unconditional,
+                    arguments: vec![
+                        (a.clone(), RValue::Local(b.clone())),
+                        (b.clone(), RValue::Local(a.clone())),
+                    ],
+                },
+            )],
+        );
+        let nodes = vec![entry, exit];
+        let reachable = nodes.iter().copied().collect();
+        let liveness = Analysis::compute_liveness(&function, &nodes, &reachable);
+        assert!(liveness.live_out(entry, &a));
+        assert!(liveness.live_out(entry, &b), "parallel swap loses b");
+    }
+
+    #[test]
+    fn refuses_generic_for_result_aliasing_parameter() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        function.parameters.push(value.clone());
+
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function
+            .block_mut(header)
+            .unwrap()
+            .push(GenericForNext::new(vec![value], generator.into(), state, control).into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (exit, BlockEdge::new(BranchType::Else)),
+                (body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        // Reusing a function parameter as a source `for` result would create
+        // a fresh loop-local binding and lose the parameter cell's identity.
+        assert!(lift(function).is_none());
+    }
+
+    #[test]
+    fn refuses_sequential_loop_result_reuse_after_export_rewrite() {
+        let mut function = Function::new(0);
+        let first_init = function.new_block();
+        let first_header = function.new_block();
+        let first_body = function.new_block();
+        let between = function.new_block();
+        let second_init = function.new_block();
+        let second_header = function.new_block();
+        let second_body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(first_init);
+
+        let first_generator = RcLocal::new(Local::new(Some("first_generator".into())));
+        let first_state = RcLocal::new(Local::new(Some("first_state".into())));
+        let first_control = RcLocal::new(Local::new(Some("first_control".into())));
+        let second_generator = RcLocal::new(Local::new(Some("second_generator".into())));
+        let second_state = RcLocal::new(Local::new(Some("second_state".into())));
+        let second_control = RcLocal::new(Local::new(Some("second_control".into())));
+        // Deliberately reuse the same SSA identity for both loop results.  The
+        // first loop exports it because the second loop body reads it; the
+        // second loop must then be rejected rather than rewritten to that
+        // earlier export cell.
+        let reused_result = RcLocal::new(Local::new(Some("reused_result".into())));
+        let sink = RcLocal::new(Local::new(Some("sink".into())));
+
+        let mut first_for_init = GenericForInit::new(
+            first_generator.clone(),
+            first_state.clone(),
+            first_control.clone(),
+        );
+        first_for_init.0.right = vec![RValue::Global(Global::from("first_items"))];
+        function
+            .block_mut(first_init)
+            .unwrap()
+            .push(first_for_init.into());
+        function.block_mut(first_header).unwrap().push(
+            GenericForNext::new(
+                vec![reused_result.clone()],
+                first_generator.into(),
+                first_state,
+                first_control,
+            )
+            .into(),
+        );
+        let mut second_for_init = GenericForInit::new(
+            second_generator.clone(),
+            second_state.clone(),
+            second_control.clone(),
+        );
+        second_for_init.0.right = vec![RValue::Global(Global::from("second_items"))];
+        function
+            .block_mut(second_init)
+            .unwrap()
+            .push(second_for_init.into());
+        function.block_mut(second_header).unwrap().push(
+            GenericForNext::new(
+                vec![reused_result.clone()],
+                second_generator.into(),
+                second_state,
+                second_control,
+            )
+            .into(),
+        );
+        function.block_mut(second_body).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(sink)],
+                vec![RValue::Local(reused_result)],
+            )
+            .into(),
+        );
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+
+        function.set_edges(
+            first_init,
+            vec![(first_header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            first_header,
+            vec![
+                (between, BlockEdge::new(BranchType::Else)),
+                (first_body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            first_body,
+            vec![(first_header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            between,
+            vec![(second_init, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            second_init,
+            vec![(second_header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            second_header,
+            vec![
+                (exit, BlockEdge::new(BranchType::Else)),
+                (second_body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            second_body,
+            vec![(second_header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        assert!(lift(function).is_none());
+    }
+
+    #[test]
+    fn structures_empty_generic_for_self_loop() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(vec![value.clone()], generator.into(), state, control).into(),
+        );
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        // An empty loop body is a legal compiler shape: FORGLOOP's Then edge
+        // points back to its own header and Else leaves the loop.
+        function.set_edges(
+            header,
+            vec![
+                (exit, BlockEdge::new(BranchType::Else)),
+                (header, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+
+        let output = lift(function)
+            .expect("an empty generic-for self-loop should be source-shaped")
+            .to_string();
+        assert!(output.contains("for value in items do"), "{output}");
+        assert!(!output.contains("GenericFor"), "{output}");
+        assert!(!output.contains("goto "), "{output}");
+    }
+
+    #[test]
+    fn structures_compiler_empty_generic_for_with_pc_alias_body() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let empty_body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let origin = ForOrigin {
+            prep_pc: 10,
+            step_pc: 11,
+            // Luau emits an empty body target that aliases the FORGLOOP PC;
+            // the CFG still keeps a distinct empty block for the body edge.
+            body_pc: 11,
+            follow_pc: 12,
+            prep_kind: ForPrepKind::Generic,
+            base_register: 0,
+            result_count: 1,
+            aux: 1,
+            bytecode_version: 13,
+            vm_profile: VmProfileId::Luau,
+            explicit_nil_args: false,
+        };
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        for_init.1 = Some(origin);
+        function.block_mut(init).unwrap().push(for_init.into());
+        let mut for_next = GenericForNext::new(vec![value], generator.into(), state, control);
+        for_next.origin = Some(origin);
+        function.block_mut(header).unwrap().push(for_next.into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (exit, BlockEdge::new(BranchType::Else)),
+                (empty_body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            empty_body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_block_pc_range(header, 11, 11);
+        function.set_block_pc_range(exit, 12, 13);
+
+        let output = lift(function)
+            .expect("the compiler's empty-body PC alias should remain source-shaped")
+            .to_string();
+        assert!(output.contains("for value in items do"), "{output}");
+        assert!(!output.contains("goto "), "{output}");
+    }
+
+    #[test]
+    fn structures_generic_for_whose_body_always_breaks_without_backedge() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function
+            .block_mut(header)
+            .unwrap()
+            .push(GenericForNext::new(vec![value], generator.into(), state, control).into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (exit, BlockEdge::new(BranchType::Else)),
+                (body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        // Source `break` is patched directly to the follow block; there is no
+        // body-to-header dominance backedge to seed a natural loop.
+        function.set_edges(
+            body,
+            vec![(exit, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        let output = lift(function)
+            .expect("an always-break generic-for should be source-shaped")
+            .to_string();
+        assert!(output.contains("for value in items do"), "{output}");
+        assert!(output.contains("break"), "{output}");
+        assert!(!output.contains("goto "), "{output}");
+    }
+
+    #[test]
+    fn structures_compiler_direct_break_with_body_follow_alias() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let follow = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let origin = ForOrigin {
+            prep_pc: 1,
+            step_pc: 2,
+            // An unconditional compiler `break` can make FORGLOOP's body
+            // target equal the follow target (no separate body block).
+            body_pc: 3,
+            follow_pc: 3,
+            prep_kind: ForPrepKind::Generic,
+            base_register: 0,
+            result_count: 1,
+            aux: 1,
+            bytecode_version: 13,
+            vm_profile: VmProfileId::Luau,
+            explicit_nil_args: false,
+        };
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        for_init.1 = Some(origin);
+        function.block_mut(init).unwrap().push(for_init.into());
+        let mut for_next = GenericForNext::new(vec![value], generator.into(), state, control);
+        for_next.origin = Some(origin);
+        function.block_mut(header).unwrap().push(for_next.into());
+        function
+            .block_mut(follow)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        // Both FORGLOOP arms target the follow block.  The Then arm is the
+        // source-level unconditional break; the Else arm is exhaustion.
+        function.set_edges(
+            header,
+            vec![
+                (follow, BlockEdge::new(BranchType::Else)),
+                (follow, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+
+        let output = production_lift(function)
+            .expect("a compiler direct-break alias should be source-shaped")
+            .to_string();
+        assert!(output.contains("for value in items do"), "{output}");
+        assert!(output.contains("break"), "{output}");
+        assert!(!output.contains("goto "), "{output}");
+    }
+
+    #[test]
+    fn structures_generic_for_whose_body_always_returns_without_backedge() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(vec![value.clone()], generator.into(), state, control).into(),
+        );
+        function.block_mut(body).unwrap().push(
+            Statement::Return(ast::Return::new(vec![value.into()]))
+            .into(),
+        );
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (exit, BlockEdge::new(BranchType::Else)),
+                (body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        // A return terminates the body and likewise leaves no natural latch.
+        function.set_edges(body, Vec::new());
+
+        let output = lift(function)
+            .expect("an always-return generic-for should be source-shaped")
+            .to_string();
+        assert!(output.contains("for value in items do"), "{output}");
+        assert!(output.contains("return value"), "{output}");
+    }
+
+    #[test]
+    fn structures_generic_for_with_conditional_terminal_return() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body_if = function.new_block();
+        let return_block = function.new_block();
+        let continue_block = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(vec![value.clone()], generator.into(), state, control).into(),
+        );
+        function.block_mut(body_if).unwrap().push(
+            If::new(
+                RValue::Global(Global::from("should_return")),
+                Block::default(),
+                Block::default(),
+            )
+            .into(),
+        );
+        function.block_mut(return_block).unwrap().push(
+            Statement::Return(ast::Return::new(vec![value.into()]))
+            .into(),
+        );
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (exit, BlockEdge::new(BranchType::Else)),
+                (body_if, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            body_if,
+            vec![
+                (return_block, BlockEdge::new(BranchType::Then)),
+                (continue_block, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            continue_block,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(return_block, Vec::new());
+
+        let output = lift(function)
+            .expect("a conditional terminal return inside a generic-for should be source-shaped")
+            .to_string();
+        assert!(output.contains("for value in items do"), "{output}");
+        assert!(output.contains("if should_return then"), "{output}");
+        assert!(output.contains("return value"), "{output}");
+        assert!(!output.contains("goto "), "{output}");
+    }
+
+    #[test]
+    fn structures_loop_return_shared_with_an_outer_branch() {
+        for kind in ["generic", "numeric", "while"] {
+            for linear_arm in [false, true] {
+                let mut function = Function::new(0);
+                let entry = function.new_block();
+                let init = function.new_block();
+                let header = function.new_block();
+                let body = function.new_block();
+                let early = function.new_block();
+                let shared = function.new_block();
+                let exit = function.new_block();
+                function.set_entry(entry);
+                let condition = || If::new(Global::from("condition").into(), Block::default(), Block::default());
+                function.block_mut(entry).unwrap().push(condition().into());
+                function.set_edges(entry, vec![
+                    (init, BlockEdge::new(BranchType::Then)),
+                    (shared, BlockEdge::new(BranchType::Else)),
+                ]);
+                let value = RcLocal::new(Local::new(Some("value".into())));
+                let state = RcLocal::default();
+                let control = RcLocal::default();
+                match kind {
+                    "generic" => {
+                        let generator = RcLocal::default();
+                        let mut marker = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+                        marker.0.right = vec![Global::from("items").into()];
+                        function.block_mut(init).unwrap().push(marker.into());
+                        function.block_mut(header).unwrap().push(
+                            GenericForNext::new(vec![value], generator.into(), state, control).into());
+                    }
+                    "numeric" => {
+                        let mut marker = NumForInit::new(value.clone(), state.clone(), control.clone());
+                        marker.counter.1 = Literal::Number(1.0).into();
+                        marker.limit.1 = Literal::Number(3.0).into();
+                        marker.step.1 = Literal::Number(1.0).into();
+                        function.block_mut(init).unwrap().push(marker.into());
+                        function.block_mut(header).unwrap().push(NumForNext::new(value, state.into(), control.into()).into());
+                    }
+                    _ => function.block_mut(header).unwrap().push(condition().into()),
+                }
+                function.set_edges(init, vec![(header, BlockEdge::default())]);
+                function.set_edges(header, vec![
+                    (body, BlockEdge::new(BranchType::Then)),
+                    (exit, BlockEdge::new(BranchType::Else)),
+                ]);
+                function.block_mut(body).unwrap().push(condition().into());
+                function.set_edges(body, vec![
+                    (if linear_arm { early } else { shared }, BlockEdge::new(BranchType::Then)),
+                    (header, BlockEdge::new(BranchType::Else)),
+                ]);
+                if linear_arm {
+                    function.block_mut(early).unwrap().push(
+                        Call::new(Global::from("effect").into(), vec![]).into());
+                    function.set_edges(early, vec![(shared, BlockEdge::default())]);
+                }
+                function.block_mut(shared).unwrap().push(
+                    ast::Return::new(vec![Call::new(Global::from("finish").into(), vec![]).into()]).into());
+                function.block_mut(exit).unwrap().push(ast::Return::new(vec![Literal::Number(0.0).into()]).into());
+                let output = lift(function).unwrap_or_else(|| panic!("{kind}, linear_arm={linear_arm}")).to_string();
+                assert!((1..=2).contains(&output.matches("return finish()").count()), "{output}");
+                assert!(output.contains("return 0"), "{output}");
+                assert_eq!(output.matches("effect()").count(), usize::from(linear_arm), "{output}");
+                assert!(!output.contains("goto ") && !output.contains("controlFlowState"), "{output}");
+            }
+        }
+    }
+
+    #[test]
+    fn sequential_loops_can_revisit_one_shared_return_node() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        let first_init = function.new_block();
+        let second_init = function.new_block();
+        let shared = function.new_block();
+        let exhausted = function.new_block();
+        function.set_entry(entry);
+        function.block_mut(entry).unwrap().push(
+            If::new(Global::from("run").into(), Block::default(), Block::default()).into());
+        function.set_edges(entry, vec![
+            (first_init, BlockEdge::new(BranchType::Then)),
+            (shared, BlockEdge::new(BranchType::Else)),
+        ]);
+        for (init, follow) in [(first_init, second_init), (second_init, exhausted)] {
+            let header = function.new_block();
+            let body = function.new_block();
+            let generator = RcLocal::default();
+            let state = RcLocal::default();
+            let control = RcLocal::default();
+            let value = RcLocal::default();
+            let mut marker = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+            marker.0.right = vec![Global::from("items").into()];
+            function.block_mut(init).unwrap().push(marker.into());
+            function.block_mut(header).unwrap().push(
+                GenericForNext::new(vec![value], generator.into(), state, control).into());
+            function.block_mut(body).unwrap().push(
+                If::new(Global::from("stop").into(), Block::default(), Block::default()).into());
+            function.set_edges(init, vec![(header, BlockEdge::default())]);
+            function.set_edges(header, vec![
+                (body, BlockEdge::new(BranchType::Then)),
+                (follow, BlockEdge::new(BranchType::Else)),
+            ]);
+            function.set_edges(body, vec![
+                (shared, BlockEdge::new(BranchType::Then)),
+                (header, BlockEdge::new(BranchType::Else)),
+            ]);
+        }
+        function.block_mut(shared).unwrap().push(ast::Return::new(vec![Literal::Number(7.0).into()]).into());
+        function.block_mut(exhausted).unwrap().push(ast::Return::new(vec![Literal::Number(0.0).into()]).into());
+        let output = lift(function).expect("both loops may emit the same terminal node").to_string();
+        assert_eq!(output.matches(" in items do").count(), 2, "{output}");
+        assert_eq!(output.matches("return 7").count(), 3, "{output}");
+        assert_eq!(output.matches("return 0").count(), 1, "{output}");
+    }
+
+    #[test]
+    fn complete_generic_for_origin_loss_is_unsafe() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function
+            .block_mut(header)
+            .unwrap()
+            .push(GenericForNext::new(vec![value], generator.into(), state, control).into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (exit, BlockEdge::new(BranchType::Else)),
+                (body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        assert!(matches!(
+            production_lift_attempt(function, &FxHashSet::default()),
+            StructureAttempt::Unsafe(UnsafeStructureReason::ForOriginMissing)
+        ));
+    }
+
+    #[test]
+    fn accepts_explicit_next_tuple_with_compiler_nil_control() {
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let mut init = GenericForInit::new(generator, state, control);
+        init.0.right = vec![
+            RValue::Global(Global::from("next")),
+            RValue::Global(Global::from("items")),
+            RValue::Literal(Literal::Nil),
+        ];
+        let origin = ForOrigin {
+            prep_pc: 1,
+            step_pc: 2,
+            body_pc: 3,
+            follow_pc: 4,
+            prep_kind: ForPrepKind::Next,
+            base_register: 0,
+            result_count: 2,
+            aux: 2,
+            bytecode_version: 6,
+            vm_profile: VmProfileId::Luau,
+            explicit_nil_args: false,
+        };
+        assert!(super::source_proves_for_prep_kind(&init, origin));
+        init.0.right[2] = RValue::Global(Global::from("extra"));
+        assert!(!super::source_proves_for_prep_kind(&init, origin));
+    }
+
+    #[test]
+    fn refuses_tagged_edge_on_straight_line_path() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(entry);
+        function
+            .block_mut(entry)
+            .unwrap()
+            .push(Statement::Comment(ast::Comment::new("entry".into())).into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        // A single Then edge is malformed CFG metadata, not a straight-line
+        // transfer.  The region pass must reject it instead of discarding the
+        // tag and silently changing control flow.
+        function.set_edges(entry, vec![(exit, BlockEdge::new(BranchType::Then))]);
+        assert!(lift(function).is_none());
+    }
+
+    #[test]
+    fn non_terminating_scc_has_no_usable_postdominator() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        let terminal = function.new_block();
+        let infinite = function.new_block();
+        function.set_entry(entry);
+        function.block_mut(entry).unwrap().push(
+            If::new(
+                RValue::Global(Global::from("condition")),
+                Block::default(),
+                Block::default(),
+            )
+            .into(),
+        );
+        function
+            .block_mut(terminal)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            entry,
+            vec![
+                (terminal, BlockEdge::new(BranchType::Then)),
+                (infinite, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(infinite, vec![(
+            infinite,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+
+        let analysis = Analysis::new(&function).expect("analysis itself should be total");
+        assert_eq!(analysis.post_dominators.0[infinite.index()].depth, 0);
+        assert_eq!(analysis.post_dominators.0[entry.index()].depth, 0);
+        // A terminal natural cycle has a direct source representation even
+        // though it cannot supply a post-dominator for the returning arm.
+        let output = lift(function)
+            .expect("terminal cycle in an if arm")
+            .to_string();
+        assert!(output.contains("while true do"), "{output}");
+        assert!(output.contains("if condition then"), "{output}");
+    }
+
+    #[test]
+    fn shared_tail_merges_past_infinite_loop_guard() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        let inner = function.new_block();
+        let trap = function.new_block();
+        let cont = function.new_block();
+        let join = function.new_block();
+        function.set_entry(entry);
+        let call_stmt = |name: &str| {
+            Statement::Call(Call::new(RValue::Global(Global::from(name)), Vec::new()))
+        };
+        function.block_mut(entry).unwrap().push(
+            If::new(RValue::Global(Global::from("outer")), Block::default(), Block::default()).into(),
+        );
+        function.block_mut(inner).unwrap().push(call_stmt("setup"));
+        function.block_mut(inner).unwrap().push(
+            If::new(RValue::Global(Global::from("guard")), Block::default(), Block::default()).into(),
+        );
+        function.block_mut(cont).unwrap().push(call_stmt("after_guard"));
+        function.block_mut(join).unwrap().push(call_stmt("tail_work"));
+        function.block_mut(join).unwrap().push(Statement::Return(Default::default()).into());
+        function.set_edges(entry, vec![
+            (join, BlockEdge::new(BranchType::Then)),
+            (inner, BlockEdge::new(BranchType::Else)),
+        ]);
+        function.set_edges(inner, vec![
+            (trap, BlockEdge::new(BranchType::Then)),
+            (cont, BlockEdge::new(BranchType::Else)),
+        ]);
+        function.set_edges(trap, vec![(trap, BlockEdge::new(BranchType::Unconditional))]);
+        function.set_edges(cont, vec![(join, BlockEdge::new(BranchType::Unconditional))]);
+
+        let output = lift(function)
+            .expect("infinite-loop guard should not block shared-tail join")
+            .to_string();
+        assert!(output.contains("while true do"), "{output}");
+        assert_eq!(output.matches("tail_work").count(), 1, "tail duplicated:\n{output}");
+
+        let loop_with_break = Block(vec![
+            ast::While::new(Literal::Boolean(true).into(), Block(vec![Statement::Break(ast::Break {})])).into(),
+        ]);
+        assert!(!super::block_ends_terminal(&loop_with_break));
+        let loop_with_inner_break = Block(vec![
+            ast::While::new(
+                Literal::Boolean(true).into(),
+                Block(vec![ast::While::new(
+                    RValue::Global(Global::from("c")),
+                    Block(vec![Statement::Break(ast::Break {})]),
+                ).into()]),
+            ).into(),
+        ]);
+        assert!(super::block_ends_terminal(&loop_with_inner_break));
+    }
+
+    #[test]
+    fn refuses_tagged_normal_exhaustion_adapter_edge() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let normal_exit = function.new_block();
+        let join = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(vec![result.clone()], generator.into(), state, control).into(),
+        );
+        function
+            .block_mut(body)
+            .unwrap()
+            .push(Statement::Comment(ast::Comment::new("body".into())).into());
+        function.block_mut(normal_exit).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(result)],
+                vec![RValue::Literal(Literal::Nil)],
+            )
+            .into(),
+        );
+        function
+            .block_mut(join)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (normal_exit, BlockEdge::new(BranchType::Else)),
+                (body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        // The adapter has one outgoing edge, but it is malformed metadata.
+        function.set_edges(normal_exit, vec![(join, BlockEdge::new(BranchType::Then))]);
+
+        assert!(lift(function).is_none());
+    }
+
+    #[test]
+    fn normal_exhaustion_edge_transfer_runs_only_on_exhaustion() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let normal_exit = function.new_block();
+        let break_adapter = function.new_block();
+        let join = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let sink = RcLocal::new(Local::new(Some("sink".into())));
+        let keep = RcLocal::new(Local::new(Some("keep".into())));
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function
+            .block_mut(header)
+            .unwrap()
+            .push(GenericForNext::new(vec![result], generator.into(), state, control).into());
+        function
+            .block_mut(body)
+            .unwrap()
+            .push(If::new(RValue::Local(keep), Block::default(), Block::default()).into());
+        function.block_mut(normal_exit).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(sink.clone())],
+                vec![RValue::Literal(Literal::Nil)],
+            )
+            .into(),
+        );
+        function
+            .block_mut(join)
+            .unwrap()
+            .push(ast::Return::new(vec![RValue::Local(sink.clone())]).into());
+
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (normal_exit, BlockEdge::new(BranchType::Else)),
+                (body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![
+                (break_adapter, BlockEdge::new(BranchType::Else)),
+                (header, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            break_adapter,
+            vec![(join, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            normal_exit,
+            vec![(
+                join,
+                BlockEdge {
+                    branch_type: BranchType::Unconditional,
+                    arguments: vec![(sink, Literal::Number(42.0).into())],
+                },
+            )],
+        );
+
+        let output = lift(function).expect("structured").to_string();
+        let (looped, guarded) = output.split_once("\nif ").expect("the transfer is guarded");
+        assert!(looped.contains(" = false\n") && looped.contains("break"), "{output}");
+        assert!(!looped.contains("sink = 42") && guarded.contains("\tsink = 42"), "{output}");
+    }
+
+    #[test]
+    fn refuses_live_result_export_without_exhaustion_value() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let join = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(vec![result.clone()], generator.into(), state, control).into(),
+        );
+        function
+            .block_mut(join)
+            .unwrap()
+            .push(ast::Return::new(vec![RValue::Local(result)]).into());
+
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (join, BlockEdge::new(BranchType::Else)),
+                (body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        // FORGLOOP does not necessarily clear its first result on exhaustion;
+        // exporting that live register as an outer source variable would
+        // incorrectly force it to the pre-loop nil initialization.
+        assert!(lift(function).is_none());
+    }
+
+    #[test]
+    fn refuses_direct_exhaustion_nil_written_after_result_read() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let join = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let sink = RcLocal::new(Local::new(Some("sink".into())));
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(vec![result.clone()], generator.into(), state, control).into(),
+        );
+        // The result is observed before the later nil write.  On exhaustion,
+        // FORGLOOP may retain its last value, so that later write cannot prove
+        // that the earlier read saw nil.
+        function.block_mut(join).unwrap().extend([
+            Assign::new(
+                vec![LValue::Local(sink)],
+                vec![RValue::Local(result.clone())],
+            )
+            .into(),
+            Assign::new(
+                vec![LValue::Local(result)],
+                vec![RValue::Literal(Literal::Nil)],
+            )
+            .into(),
+            Statement::Return(Default::default()).into(),
+        ]);
+
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (join, BlockEdge::new(BranchType::Else)),
+                (body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        assert!(lift(function).is_none());
+    }
+
+    #[test]
+    fn preserves_post_loop_write_to_exported_result() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let normal_exit = function.new_block();
+        let join = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let sink = RcLocal::new(Local::new(Some("sink".into())));
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(vec![result.clone()], generator.into(), state, control).into(),
+        );
+        function
+            .block_mut(body)
+            .unwrap()
+            .push(Statement::Comment(ast::Comment::new("body".into())).into());
+        function.block_mut(normal_exit).unwrap().push(
+            Assign::new(vec![LValue::Local(result.clone())], vec![RValue::Literal(
+                Literal::Nil,
+            )])
+            .into(),
+        );
+        // A later write targets the original outer binding, while only the
+        // generic-for body uses a new iteration binding.
+        function.block_mut(join).unwrap().extend(
+            vec![
+                Assign::new(vec![LValue::Local(result.clone())], vec![RValue::Literal(
+                    Literal::Nil,
+                )])
+                .into(),
+                Assign::new(vec![LValue::Local(sink)], vec![RValue::Local(
+                    result.clone(),
+                )])
+                .into(),
+                Statement::Return(Default::default()).into(),
+            ]
+            .into_iter(),
+        );
+        function.set_edges(init, vec![(
+            header,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+        function.set_edges(header, vec![
+            (normal_exit, BlockEdge::new(BranchType::Else)),
+            (body, BlockEdge::new(BranchType::Then)),
+        ]);
+        function.set_edges(body, vec![(
+            header,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+        function.set_edges(normal_exit, vec![(
+            join,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+
+        let output = lift(function).expect("ordinary continuation write");
+        let generic = output.iter().find_map(|s| s.as_generic_for()).unwrap();
+        assert!(!generic.res_locals.contains(&result));
+        assert!(output.iter().any(|s| s.values_written().contains(&&result)));
+        assert!(output.iter().any(|s| s.values_read().contains(&&result)));
+    }
+
+    #[test]
+    fn rejected_candidate_restores_local_id_allocator() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(entry);
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        // This malformed edge forces a fail-closed result.  The public region
+        // API must be transactional even when called outside luau-lifter.
+        function.set_edges(entry, vec![(exit, BlockEdge::new(BranchType::Then))]);
+        let before = ast::current_local_id();
+        assert!(lift(function).is_none());
+        assert_eq!(ast::current_local_id(), before);
+    }
+
+    #[test]
+    fn refuses_generic_for_protocol_reads_outside_markers() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        let after = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let value = RcLocal::new(Local::new(Some("value".into())));
+        let sink = RcLocal::new(Local::new(Some("sink".into())));
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(
+                vec![value],
+                generator.clone().into(),
+                state.clone(),
+                control.clone(),
+            )
+            .into(),
+        );
+        // The hidden control register is read in the loop body and after the
+        // loop.  A source `for` cannot expose the updated VM value, so this
+        // must use the semantics-preserving fallback.
+        function.block_mut(body).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(sink.clone())],
+                vec![RValue::Local(control.clone())],
+            )
+            .into(),
+        );
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function
+            .block_mut(after)
+            .unwrap()
+            .push(Assign::new(vec![LValue::Local(sink)], vec![RValue::Local(control)]).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (exit, BlockEdge::new(BranchType::Else)),
+                (body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            exit,
+            vec![(after, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        assert!(lift(function).is_none());
+    }
+
+    #[test]
+    fn exports_nested_loop_result_before_outer_body_use() {
+        let mut function = Function::new(0);
+        let outer_init = function.new_block();
+        let outer_header = function.new_block();
+        let outer_body = function.new_block();
+        let inner_init = function.new_block();
+        let inner_header = function.new_block();
+        let inner_body = function.new_block();
+        let inner_exit = function.new_block();
+        let after_inner = function.new_block();
+        let outer_exit = function.new_block();
+        function.set_entry(outer_init);
+
+        let outer_generator = RcLocal::new(Local::new(Some("outer_generator".into())));
+        let outer_state = RcLocal::new(Local::new(Some("outer_state".into())));
+        let outer_control = RcLocal::new(Local::new(Some("outer_control".into())));
+        let outer_value = RcLocal::new(Local::new(Some("outer_value".into())));
+        let inner_generator = RcLocal::new(Local::new(Some("inner_generator".into())));
+        let inner_state = RcLocal::new(Local::new(Some("inner_state".into())));
+        let inner_control = RcLocal::new(Local::new(Some("inner_control".into())));
+        let inner_value = RcLocal::new(Local::new(Some("inner_value".into())));
+        let sink = RcLocal::new(Local::new(Some("sink".into())));
+
+        let mut outer_for_init = GenericForInit::new(
+            outer_generator.clone(),
+            outer_state.clone(),
+            outer_control.clone(),
+        );
+        // Deliberately alias the outer iterator RHS with the inner result.  A
+        // body-created export must not rewrite this pre-body expression.
+        outer_for_init.0.right = vec![RValue::Local(inner_value.clone())];
+        function
+            .block_mut(outer_init)
+            .unwrap()
+            .push(outer_for_init.into());
+        function.block_mut(outer_header).unwrap().push(
+            GenericForNext::new(
+                vec![outer_value],
+                outer_generator.clone().into(),
+                outer_state.clone(),
+                outer_control.clone(),
+            )
+            .into(),
+        );
+        function.block_mut(inner_init).unwrap().push({
+            let mut init = GenericForInit::new(
+                inner_generator.clone(),
+                inner_state.clone(),
+                inner_control.clone(),
+            );
+            init.0.right = vec![RValue::Global(Global::from("inner_items"))];
+            init.into()
+        });
+        function.block_mut(inner_header).unwrap().push(
+            GenericForNext::new(
+                vec![inner_value.clone()],
+                inner_generator.clone().into(),
+                inner_state.clone(),
+                inner_control.clone(),
+            )
+            .into(),
+        );
+        function
+            .block_mut(outer_body)
+            .unwrap()
+            .push(Statement::Comment(ast::Comment::new("outer body".into())).into());
+        function
+            .block_mut(inner_body)
+            .unwrap()
+            .push(Statement::Comment(ast::Comment::new("inner body".into())).into());
+        function.block_mut(inner_exit).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(inner_value.clone())],
+                vec![RValue::Literal(Literal::Nil)],
+            )
+            .into(),
+        );
+        function.block_mut(after_inner).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(sink)],
+                vec![RValue::Local(inner_value.clone())],
+            )
+            .into(),
+        );
+        function
+            .block_mut(outer_exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+
+        function.set_edges(
+            outer_init,
+            vec![(outer_header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            outer_header,
+            vec![
+                (outer_exit, BlockEdge::new(BranchType::Else)),
+                (outer_body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            outer_body,
+            vec![(inner_init, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            inner_init,
+            vec![(inner_header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            inner_header,
+            vec![
+                (inner_exit, BlockEdge::new(BranchType::Else)),
+                (inner_body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            inner_body,
+            vec![(inner_header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            inner_exit,
+            vec![(after_inner, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            after_inner,
+            vec![(outer_header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        // The assignment is after the nested loop and must be rewritten to its
+        // explicit live-out export rather than referencing a loop-local value.
+        let output = lift(function).expect("nested generic-for should be source-shaped");
+        let output = output.to_string();
+        assert!(output.matches("for ").count() >= 2, "{output}");
+        assert!(
+            output.contains("for outer_value in inner_value do"),
+            "{output}"
+        );
+        assert!(!output.contains("sink = inner_value"), "{output}");
+        assert!(!output.contains("goto "), "{output}");
+    }
+
+    #[test]
+    fn structures_pet_shaped_nested_loop_break_through_outer_region() {
+        let mut function = Function::new(0);
+        let outer_init = function.new_block();
+        let outer_header = function.new_block();
+        let inner_init = function.new_block();
+        let inner_header = function.new_block();
+        let inner_if = function.new_block();
+        let inner_continue = function.new_block();
+        let inner_break_adapter = function.new_block();
+        let inner_exhaustion = function.new_block();
+        let after_inner = function.new_block();
+        let keep = function.new_block();
+        let remove = function.new_block();
+        let outer_exit = function.new_block();
+        function.set_entry(outer_init);
+
+        let outer_generator = RcLocal::new(Local::new(Some("outer_generator".into())));
+        let outer_state = RcLocal::new(Local::new(Some("outer_state".into())));
+        let outer_control = RcLocal::new(Local::new(Some("outer_control".into())));
+        let key = RcLocal::new(Local::new(Some("key".into())));
+        let inner_generator = RcLocal::new(Local::new(Some("inner_generator".into())));
+        let inner_state = RcLocal::new(Local::new(Some("inner_state".into())));
+        let inner_control = RcLocal::new(Local::new(Some("inner_control".into())));
+        let pet = RcLocal::new(Local::new(Some("pet".into())));
+        let sink = RcLocal::new(Local::new(Some("sink".into())));
+
+        let mut outer_for_init = GenericForInit::new(
+            outer_generator.clone(),
+            outer_state.clone(),
+            outer_control.clone(),
+        );
+        outer_for_init.0.right = vec![RValue::Global(Global::from("pets"))];
+        function
+            .block_mut(outer_init)
+            .unwrap()
+            .push(outer_for_init.into());
+        function.block_mut(outer_header).unwrap().push(
+            GenericForNext::new(
+                vec![key],
+                outer_generator.clone().into(),
+                outer_state,
+                outer_control,
+            )
+            .into(),
+        );
+
+        let mut inner_for_init = GenericForInit::new(
+            inner_generator.clone(),
+            inner_state.clone(),
+            inner_control.clone(),
+        );
+        inner_for_init.0.right = vec![RValue::Global(Global::from("all_pets"))];
+        function
+            .block_mut(inner_init)
+            .unwrap()
+            .push(inner_for_init.into());
+        function.block_mut(inner_header).unwrap().push(
+            GenericForNext::new(
+                vec![pet.clone()],
+                inner_generator.clone().into(),
+                inner_state,
+                inner_control,
+            )
+            .into(),
+        );
+        function.block_mut(inner_if).unwrap().push(
+            If::new(
+                RValue::Global(Global::from("matches")),
+                Block::default(),
+                Block::default(),
+            )
+            .into(),
+        );
+        function.block_mut(inner_exhaustion).unwrap().push({
+            let mut exhaustion_nil = Assign::new(
+                vec![LValue::Local(pet.clone())],
+                vec![RValue::Literal(Literal::Nil)],
+            );
+            // SSA destruction may leave a one-value parallel copy here.  It
+            // is semantically the same nil write and must not prevent the
+            // source-shaped loop from recognizing the exhaustion adapter.
+            exhaustion_nil.parallel = true;
+            exhaustion_nil.into()
+        });
+        function
+            .block_mut(after_inner)
+            .unwrap()
+            .push(If::new(RValue::Local(pet), Block::default(), Block::default()).into());
+        function.block_mut(remove).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(sink)],
+                vec![RValue::Literal(Literal::Nil)],
+            )
+            .into(),
+        );
+        function
+            .block_mut(outer_exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+
+        function.set_edges(
+            outer_init,
+            vec![(outer_header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            outer_header,
+            vec![
+                (outer_exit, BlockEdge::new(BranchType::Else)),
+                (inner_init, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            inner_init,
+            vec![(inner_header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            inner_header,
+            vec![
+                (inner_exhaustion, BlockEdge::new(BranchType::Else)),
+                (inner_if, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            inner_if,
+            vec![
+                (inner_continue, BlockEdge::new(BranchType::Else)),
+                (inner_break_adapter, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            inner_continue,
+            vec![(inner_header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            inner_break_adapter,
+            vec![(after_inner, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            inner_exhaustion,
+            vec![(after_inner, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            after_inner,
+            vec![
+                (keep, BlockEdge::new(BranchType::Then)),
+                (remove, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            keep,
+            vec![(outer_header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            remove,
+            vec![(outer_header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        let output = lift(function)
+            .expect("a Pet-shaped nested generic-for with an inner break should be source-shaped")
+            .to_string();
+        assert_eq!(output.matches("for ").count(), 2, "{output}");
+        assert!(output.contains("break"), "{output}");
+        assert!(output.contains("if matches then"), "{output}");
+        assert!(!output.contains("GenericFor"), "{output}");
+        assert!(!output.contains("goto "), "{output}");
+    }
+
+    #[test]
+    fn nested_loop_escape_to_enclosing_join_continues_on_exhaustion() {
+        let mut function = Function::new(0);
+        let outer_init = function.new_block();
+        let outer_header = function.new_block();
+        let inner_init = function.new_block();
+        let inner_header = function.new_block();
+        let inner_if = function.new_block();
+        let inner_continue = function.new_block();
+        let after_inner = function.new_block();
+        let outer_exit = function.new_block();
+        function.set_entry(outer_init);
+
+        let outer_generator = RcLocal::new(Local::new(Some("outer_generator".into())));
+        let outer_state = RcLocal::new(Local::new(Some("outer_state".into())));
+        let outer_control = RcLocal::new(Local::new(Some("outer_control".into())));
+        let outer_value = RcLocal::new(Local::new(Some("outer_value".into())));
+        let inner_generator = RcLocal::new(Local::new(Some("inner_generator".into())));
+        let inner_state = RcLocal::new(Local::new(Some("inner_state".into())));
+        let inner_control = RcLocal::new(Local::new(Some("inner_control".into())));
+        let inner_value = RcLocal::new(Local::new(Some("inner_value".into())));
+
+        let mut outer_for_init = GenericForInit::new(
+            outer_generator.clone(),
+            outer_state.clone(),
+            outer_control.clone(),
+        );
+        outer_for_init.0.right = vec![RValue::Global(Global::from("outer_items"))];
+        function
+            .block_mut(outer_init)
+            .unwrap()
+            .push(outer_for_init.into());
+        function.block_mut(outer_header).unwrap().push(
+            GenericForNext::new(
+                vec![outer_value],
+                outer_generator.clone().into(),
+                outer_state,
+                outer_control,
+            )
+            .into(),
+        );
+
+        let mut inner_for_init = GenericForInit::new(
+            inner_generator.clone(),
+            inner_state.clone(),
+            inner_control.clone(),
+        );
+        inner_for_init.0.right = vec![RValue::Global(Global::from("inner_items"))];
+        function
+            .block_mut(inner_init)
+            .unwrap()
+            .push(inner_for_init.into());
+        function.block_mut(inner_header).unwrap().push(
+            GenericForNext::new(
+                vec![inner_value],
+                inner_generator.clone().into(),
+                inner_state,
+                inner_control,
+            )
+            .into(),
+        );
+        function.block_mut(inner_if).unwrap().push(
+            If::new(
+                RValue::Global(Global::from("leave_outer")),
+                Block::default(),
+                Block::default(),
+            )
+            .into(),
+        );
+        function
+            .block_mut(outer_exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+
+        function.set_edges(
+            outer_init,
+            vec![(outer_header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            outer_header,
+            vec![
+                (outer_exit, BlockEdge::new(BranchType::Else)),
+                (inner_init, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            inner_init,
+            vec![(inner_header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            inner_header,
+            vec![
+                (after_inner, BlockEdge::new(BranchType::Else)),
+                (inner_if, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        // This branch skips the enclosing loop's body tail and exits the
+        // parent directly: a `break` of each loop, unless the inner one ran out.
+        function.set_edges(
+            inner_if,
+            vec![
+                (outer_exit, BlockEdge::new(BranchType::Then)),
+                (inner_continue, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            inner_continue,
+            vec![(inner_header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            after_inner,
+            vec![(outer_header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        let output = lift(function).expect("exhaustion runs under a flag").to_string();
+        let (inner, rest) = output.split_once("in inner_items do").expect("inner loop");
+        assert!(inner.contains("= true") && rest.contains("if leave_outer then"), "{output}");
+        assert!(rest.contains("= false") && rest.contains("continue") && rest.matches("break").count() == 2, "{output}");
+    }
+
+    #[test]
+    fn preserves_shared_normal_exit_adapter_on_body_break() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let first_if = function.new_block();
+        let second_if = function.new_block();
+        let continue_node = function.new_block();
+        let normal_exit = function.new_block();
+        let other_exit = function.new_block();
+        let join = function.new_block();
+        let function_exit = function.new_block();
+        function.set_entry(init);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let sink = RcLocal::new(Local::new(Some("sink".into())));
+
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        function.block_mut(init).unwrap().push(for_init.into());
+        function.block_mut(header).unwrap().push(
+            GenericForNext::new(vec![result.clone()], generator.into(), state, control).into(),
+        );
+        function
+            .block_mut(body)
+            .unwrap()
+            .push(Statement::Comment(ast::Comment::new("body".into())).into());
+        function.block_mut(first_if).unwrap().push(
+            If::new(
+                RValue::Global(Global::from("first")),
+                Block::default(),
+                Block::default(),
+            )
+            .into(),
+        );
+        function.block_mut(second_if).unwrap().push(
+            If::new(
+                RValue::Global(Global::from("second")),
+                Block::default(),
+                Block::default(),
+            )
+            .into(),
+        );
+        function
+            .block_mut(continue_node)
+            .unwrap()
+            .push(Statement::Comment(ast::Comment::new("continue".into())).into());
+        function.block_mut(normal_exit).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(result.clone())],
+                vec![RValue::Literal(Literal::Nil)],
+            )
+            .into(),
+        );
+        function
+            .block_mut(other_exit)
+            .unwrap()
+            .push(Statement::Comment(ast::Comment::new("other exit".into())).into());
+        function.block_mut(join).unwrap().push(
+            Assign::new(
+                vec![LValue::Local(sink)],
+                vec![RValue::Local(result.clone())],
+            )
+            .into(),
+        );
+        function
+            .block_mut(function_exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (normal_exit, BlockEdge::new(BranchType::Else)),
+                (body, BlockEdge::new(BranchType::Then)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(first_if, BlockEdge::new(BranchType::Unconditional))],
+        );
+        // The first Then arm breaks through the same adapter used by normal
+        // exhaustion.  Skipping this adapter would leak the previous result.
+        function.set_edges(
+            first_if,
+            vec![
+                (normal_exit, BlockEdge::new(BranchType::Then)),
+                (second_if, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            second_if,
+            vec![
+                (other_exit, BlockEdge::new(BranchType::Then)),
+                (continue_node, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            continue_node,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            normal_exit,
+            vec![(join, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            other_exit,
+            vec![(join, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            join,
+            vec![(function_exit, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        let output = lift(function)
+            .expect("a body break through normal exit must remain source-shaped")
+            .to_string();
+        assert!(output.contains("if first then"), "{output}");
+        // The break stores the adapter's `nil` into the export directly.
+        let stored = output.split("if first then").nth(1).and_then(|arm| arm.lines().nth(1));
+        assert!(stored.is_some_and(|line| line.trim_end().ends_with("= nil")), "{output}");
+        assert!(output.contains("break"), "{output}");
+        assert!(!output.contains("goto "), "{output}");
+    }
+
+    #[test]
+    fn structures_reducible_numeric_for_markers() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let counter = RcLocal::new(Local::new(Some("i".into())));
+        let limit = RcLocal::new(Local::new(Some("limit".into())));
+        let step = RcLocal::new(Local::new(Some("step".into())));
+        let mut marker = NumForInit::new(counter.clone(), limit.clone(), step.clone());
+        marker.counter.1 = Literal::Number(1.0).into();
+        marker.limit.1 = Literal::Number(3.0).into();
+        marker.step.1 = Literal::Number(1.0).into();
+        function.block_mut(init).unwrap().push(marker.into());
+        function.block_mut(header).unwrap().push(
+            NumForNext::new(
+                counter.clone(),
+                RValue::Local(limit.clone()),
+                RValue::Local(step.clone()),
+            )
+            .into(),
+        );
+        function
+            .block_mut(body)
+            .unwrap()
+            .push(Statement::Comment(ast::Comment::new("body".into())).into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(header, vec![
+            (body, BlockEdge::new(BranchType::Then)),
+            (exit, BlockEdge::new(BranchType::Else)),
+        ]);
+        function.set_edges(body, vec![(
+            header,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+
+        let output = lift(function.clone())
+            .expect("a reducible numeric marker pair must become a source for")
+            .to_string();
+        assert!(output.contains("for i = 1, 3 do"), "{output}");
+        assert!(!output.contains("NumForInit"), "{output}");
+        assert!(!output.contains("goto "), "{output}");
+
+        // The setup can move once outside a loop. Its source CFG must
+        // remain intact until the complete structure has been accepted.
+        let mut with_setup = function.clone();
+        let mut call = Call::new(Global::from("prepare").into(), vec![]);
+        call.node_origin = ast::node_origins::Origin::synthesized("test_setup");
+        with_setup.block_mut(init).unwrap().insert(0, call.into());
+        let borrowed = production_lift(with_setup.clone()).unwrap();
+        let mut plain = with_setup.clone();
+        plain.block_mut(init).unwrap()[0].as_call_mut().unwrap().node_origin =
+            ast::node_origins::Origin::synthesized("test_setup");
+        let StructureAttempt::Structured(moved) =
+            super::lift_attempt_moving_with_ignored_locals(&mut plain, &FxHashSet::default()) else { panic!() };
+        assert_eq!(moved.to_string(), borrowed.to_string());
+        assert_eq!(moved.to_string().matches("prepare()").count(), 1);
+        assert!(!moved[0].as_call().unwrap().node_origin.0.as_ref().unwrap().cloned);
+        assert!(plain.block(init).unwrap().is_empty());
+
+        // A backedge to preparation runs that call inside the wrapper.
+        with_setup.block_mut(exit).unwrap().clear();
+        with_setup.set_edges(exit, vec![(init, BlockEdge::new(BranchType::Unconditional))]);
+        let repeated = production_lift(with_setup).unwrap().to_string();
+        assert!(repeated.starts_with("while true do\n\tprepare()"), "{repeated}");
+        assert_eq!(repeated.matches("prepare()").count(), 1);
+        assert!(!repeated.contains("goto "));
+
+        function.block_mut(exit).unwrap().0.clear();
+        function.set_edges(exit, vec![(
+            init,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+        let output = production_lift(function)
+            .expect("numeric iterator in an infinite outer cycle")
+            .to_string();
+        assert!(output.contains("while true do"), "{output}");
+        assert!(output.contains("for i = 1, 3 do"), "{output}");
+    }
+
+    #[test]
+    fn numeric_header_copy_runs_on_steps_and_exhaustion_but_not_break() {
+        for protocol_read in 0..4 {
+            let mut function = Function::new(0);
+            let init = function.new_block();
+            let header = function.new_block();
+            let body = function.new_block();
+            let exit = function.new_block();
+            function.set_entry(init);
+            let counter = RcLocal::new(Local::new(Some("i".into())));
+            let limit = RcLocal::default();
+            let step = RcLocal::default();
+            let source = RcLocal::new(Local::new(Some("source".into())));
+            let snapshot = RcLocal::new(Local::new(Some("snapshot".into())));
+            let mut prep = NumForInit::new(counter.clone(), limit.clone(), step.clone());
+            prep.counter.1 = Literal::Number(1.0).into();
+            prep.limit.1 = Global::from("count").into();
+            prep.step.1 = Literal::Number(1.0).into();
+            function.block_mut(init).unwrap().push(prep.into());
+            let copy = Assign::new(vec![snapshot.clone().into()], vec![
+                [source.clone(), counter.clone(), limit.clone(), step.clone()][protocol_read]
+                    .clone()
+                    .into(),
+            ]);
+            function.block_mut(header).unwrap().extend([
+                copy.clone().into(),
+                NumForNext::new(counter, limit.into(), step.into()).into(),
+            ]);
+            function.block_mut(body).unwrap().extend([
+                Assign::new(vec![source.into()], vec![
+                    Call::new(Global::from("bump").into(), vec![]).into(),
+                ])
+                .into(),
+                If::new(
+                    Global::from("stop").into(),
+                    Block::default(),
+                    Block::default(),
+                )
+                .into(),
+            ]);
+            function
+                .block_mut(exit)
+                .unwrap()
+                .push(ast::Return::new(vec![snapshot.into()]).into());
+            function.set_edges(init, vec![(
+                header,
+                BlockEdge::new(BranchType::Unconditional),
+            )]);
+            function.set_edges(header, vec![
+                (body, BlockEdge::new(BranchType::Then)),
+                (exit, BlockEdge::new(BranchType::Else)),
+            ]);
+            function.set_edges(body, vec![
+                (exit, BlockEdge::new(BranchType::Then)),
+                (header, BlockEdge::new(BranchType::Else)),
+            ]);
+            let result = production_lift(function);
+            if protocol_read != 0 {
+                assert!(
+                    result.is_none(),
+                    "a protocol read cannot cross the numeric test"
+                );
+                continue;
+            }
+            let result = result.expect("local copy independent of numeric protocol");
+            let init = result[0].as_assign().unwrap();
+            assert_eq!(init.right, vec![Literal::Boolean(true).into()]);
+            let flag = init.left[0].as_local().unwrap();
+            let body = result[1].as_numeric_for().unwrap().block.lock();
+            assert_eq!(body[0], Statement::Assign(copy.clone()));
+            let branch = body[2].as_if().unwrap();
+            let break_arm = branch.then_block.lock();
+            let reset = break_arm[0].as_assign().unwrap();
+            assert_eq!(reset.left[0].as_local(), Some(flag));
+            assert_eq!(reset.right, vec![Literal::Boolean(false).into()]);
+            assert!(matches!(break_arm[1], Statement::Break(_)));
+            let exhausted = result[2].as_if().unwrap();
+            assert_eq!(exhausted.condition, RValue::Local(flag.clone()));
+            assert_eq!(exhausted.then_block.lock().0, vec![Statement::Assign(copy)]);
+        }
+    }
+
+    /// A value returned from inside a numeric `for`, inlined: the result
+    /// register coalesces with the counter, a body exit jumps to the join,
+    /// and the exhaustion adapter stores the helper's tail value before it.
+    /// The counter is exported (`nil`, then `export = i` on `break`) and the
+    /// adapter runs under the exhaustion flag; a helper `break` landing in
+    /// the adapter runs a copy of it, publishing the stored value directly.
+    #[test]
+    fn numeric_counter_read_after_the_loop_is_exported_past_its_adapter() {
+        // mode 0: `i = nil`; 1: `miss(); i = -1`; 2: as 1, with a body break
+        // into the adapter; 3: the adapter reads the counter first (refused).
+        for mode in 0..4 {
+            let mut function = Function::new(0);
+            let init = function.new_block();
+            let header = function.new_block();
+            let body = function.new_block();
+            let check = function.new_block();
+            let adapter = function.new_block();
+            let join = function.new_block();
+            function.set_entry(init);
+            let counter = RcLocal::new(Local::new(Some("i".into())));
+            let limit = RcLocal::default();
+            let step = RcLocal::default();
+            let mut prep = NumForInit::new(counter.clone(), limit.clone(), step.clone());
+            prep.counter.1 = Literal::Number(1.0).into();
+            prep.limit.1 = Global::from("count").into();
+            prep.step.1 = Literal::Number(1.0).into();
+            function.block_mut(init).unwrap().push(prep.into());
+            function
+                .block_mut(header)
+                .unwrap()
+                .push(NumForNext::new(counter.clone(), limit.into(), step.into()).into());
+            let test = |name: &str| -> Statement {
+                If::new(Global::from(name).into(), Block::default(), Block::default()).into()
+            };
+            function.block_mut(body).unwrap().push(test("stop"));
+            function.block_mut(check).unwrap().push(test("hit"));
+            let store = |value: RValue| -> Statement { Assign::new(vec![counter.clone().into()], vec![value]).into() };
+            let miss = || -> Statement { Call::new(Global::from("miss").into(), vec![]).into() };
+            function.block_mut(adapter).unwrap().extend(match mode {
+                0 => vec![store(Literal::Nil.into())],
+                3 => vec![Call::new(Global::from("miss").into(), vec![counter.clone().into()]).into(), store(Literal::Nil.into())],
+                _ => vec![miss(), store(Literal::Number(-1.0).into())],
+            });
+            function.block_mut(join).unwrap().push(ast::Return::new(vec![counter.clone().into()]).into());
+            function.set_edges(init, vec![(header, BlockEdge::new(BranchType::Unconditional))]);
+            function.set_edges(header, vec![
+                (body, BlockEdge::new(BranchType::Then)),
+                (adapter, BlockEdge::new(BranchType::Else)),
+            ]);
+            // `stop`: the helper's own `break` (mode 2), else on to `hit`.
+            function.set_edges(body, vec![
+                (if mode == 2 { adapter } else { check }, BlockEdge::new(BranchType::Then)),
+                (check, BlockEdge::new(BranchType::Else)),
+            ]);
+            function.set_edges(check, vec![
+                (join, BlockEdge::new(BranchType::Then)),
+                (header, BlockEdge::new(BranchType::Else)),
+            ]);
+            function.set_edges(adapter, vec![(join, BlockEdge::new(BranchType::Unconditional))]);
+            let result = production_lift(function);
+            if mode == 3 {
+                assert!(result.is_none(), "the exhaustion counter has no source name");
+                continue;
+            }
+            let output = result.expect("numeric loop with an exhaustion adapter").to_string();
+            assert!(!output.contains("goto"), "{output}");
+            let export = output
+                .lines()
+                .next()
+                .and_then(|line| line.split(" = nil").next())
+                .map(|name| name.trim().to_string())
+                .expect("export declared first");
+            assert!(output.contains(&format!("{export} = i")), "{output}");
+            assert!(output.contains(&format!("return {export}")), "{output}");
+            match mode {
+                // The flag guards nothing: `i = nil` is the export's own value.
+                0 => assert!(!output.lines().any(|line| line.starts_with("if ")), "{output}"),
+                _ => {
+                    assert!(output.contains(&format!("miss()\n\t{export} = -1")), "{output}");
+                    let copies = output.matches("miss()").count();
+                    assert_eq!(copies, if mode == 2 { 2 } else { 1 }, "{output}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn structures_inverted_while_condition() {
+        let mut function = Function::new(0);
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(header);
+        function.block_mut(header).unwrap().push(
+            If::new(
+                Global::from("done").into(),
+                Block::default(),
+                Block::default(),
+            )
+            .into(),
+        );
+        function
+            .block_mut(body)
+            .unwrap()
+            .push(Call::new(Global::from("tick").into(), vec![]).into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(ast::Return::default().into());
+        function.set_edges(header, vec![
+            (exit, BlockEdge::new(BranchType::Then)),
+            (body, BlockEdge::new(BranchType::Else)),
+        ]);
+        function.set_edges(body, vec![(
+            header,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+        let output = production_lift(function)
+            .expect("else-edge while body")
+            .to_string();
+        assert!(output.contains("while not done do"), "{output}");
+        assert_eq!(output.matches("tick()").count(), 1, "{output}");
+    }
+
+    #[test]
+    fn whole_header_cycle_preserves_implicit_function_exit() {
+        let mut function = Function::new(0);
+        let header = function.new_block();
+        let left = function.new_block();
+        let right = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(header);
+        function.block_mut(header).unwrap().extend([
+            Call::new(Global::from("tick").into(), vec![]).into(),
+            If::new(
+                Global::from("left").into(),
+                Block::default(),
+                Block::default(),
+            )
+            .into(),
+        ]);
+        function.block_mut(left).unwrap().push(
+            If::new(
+                Global::from("done").into(),
+                Block::default(),
+                Block::default(),
+            )
+            .into(),
+        );
+        function
+            .block_mut(right)
+            .unwrap()
+            .push(Call::new(Global::from("work").into(), vec![]).into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Call::new(Global::from("finish").into(), vec![]).into());
+        function.set_edges(header, vec![
+            (left, BlockEdge::new(BranchType::Then)),
+            (right, BlockEdge::new(BranchType::Else)),
+        ]);
+        function.set_edges(left, vec![
+            (exit, BlockEdge::new(BranchType::Then)),
+            (header, BlockEdge::new(BranchType::Else)),
+        ]);
+        function.set_edges(right, vec![(
+            header,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+        let output = production_lift(function)
+            .expect("terminal fringe belongs to the cycle")
+            .to_string();
+        assert!(output.contains("while true do"), "{output}");
+        assert_eq!(output.matches("finish()").count(), 1, "{output}");
+        // The exit is the loop's own exit port: `break`, then `finish()` as
+        // the function's last statement. Inside the body it would need a
+        // `return` after it.
+        let after_finish = output.split("finish()").nth(1).unwrap_or_default();
+        assert!(
+            output.contains("return") || after_finish.trim().is_empty(),
+            "fallthrough must exit the function: {output}"
+        );
+    }
+
+    #[test]
+    fn preserves_while_header_effects_and_exhaustion_adapter() {
+        let mut function = Function::new(0);
+        let header = function.new_block();
+        let body = function.new_block();
+        let normal = function.new_block();
+        let join = function.new_block();
+        let condition = RcLocal::new(Local::new(Some("condition".into())));
+        function.set_entry(header);
+        function.block_mut(header).unwrap().extend([
+            Assign::new(vec![condition.clone().into()], vec![
+                Call::new(Global::from("test").into(), vec![]).into(),
+            ])
+            .into(),
+            If::new(condition.into(), Block::default(), Block::default()).into(),
+        ]);
+        function.block_mut(body).unwrap().push(
+            If::new(
+                Global::from("stop").into(),
+                Block::default(),
+                Block::default(),
+            )
+            .into(),
+        );
+        function
+            .block_mut(normal)
+            .unwrap()
+            .push(Call::new(Global::from("exhausted").into(), vec![]).into());
+        function
+            .block_mut(join)
+            .unwrap()
+            .push(ast::Return::default().into());
+        function.set_edges(header, vec![
+            (body, BlockEdge::new(BranchType::Then)),
+            (normal, BlockEdge::new(BranchType::Else)),
+        ]);
+        function.set_edges(body, vec![
+            (join, BlockEdge::new(BranchType::Then)),
+            (header, BlockEdge::new(BranchType::Else)),
+        ]);
+        function.set_edges(normal, vec![(
+            join,
+            BlockEdge::new(BranchType::Unconditional),
+        )]);
+        let block = production_lift(function).expect("header effects and an exhaustion-only edge");
+        let output = block.to_string();
+        let loop_statement = block[0].as_while().expect("effects stay inside while true");
+        assert_eq!(
+            loop_statement.condition,
+            RValue::Literal(Literal::Boolean(true))
+        );
+        let body = loop_statement.block.lock();
+        assert!(body[0].to_string().contains("test()"));
+        let guard = body[1].as_if().unwrap();
+        let exit = guard.then_block.lock();
+        assert!(exit[0].to_string().contains("exhausted()"));
+        assert!(matches!(exit[1], Statement::Break(_)));
+        assert_eq!(output.matches("exhausted()").count(), 1);
+    }
+
+    #[test]
+    fn numeric_first_step_can_have_a_distinct_ssa_result() {
+        for mode in 0..4 {
+            let mut function = Function::new(0);
+            let init = function.new_block();
+            let header = function.new_block();
+            let body = function.new_block();
+            let exit = function.new_block();
+            function.set_entry(init);
+            let initial = RcLocal::default();
+            let result = RcLocal::new(Local::new(Some("i".into())));
+            let limit = RcLocal::default();
+            let step = RcLocal::default();
+            let mut prep = NumForInit::new(initial.clone(), limit.clone(), step.clone());
+            prep.counter.1 = Literal::Number(1.0).into();
+            prep.limit.1 = Literal::Number(3.0).into();
+            prep.step.1 = Literal::Number(1.0).into();
+            let mut next = NumForNext::new(initial.clone(), limit.into(), step.into());
+            next.counter.0 = LValue::Local(result.clone());
+            function.block_mut(init).unwrap().push(prep.into());
+            function.block_mut(header).unwrap().push(next.into());
+            if mode == 1 {
+                function.block_mut(body).unwrap().push(
+                    Call::new(Global::from("sink").into(), vec![result.clone().into()]).into(),
+                );
+                function.set_edges(body, vec![(
+                    header,
+                    BlockEdge::new(BranchType::Unconditional),
+                )]);
+            } else {
+                function.block_mut(body).unwrap().push(
+                    ast::Return::new(vec![if mode == 2 {
+                        initial.into()
+                    } else {
+                        result.clone().into()
+                    }])
+                    .into(),
+                );
+            }
+            function.block_mut(exit).unwrap().push(
+                ast::Return::new(vec![if mode == 3 {
+                    result.into()
+                } else {
+                    Literal::Number(-1.0).into()
+                }])
+                .into(),
+            );
+            function.set_edges(init, vec![(
+                header,
+                BlockEdge::new(BranchType::Unconditional),
+            )]);
+            function.set_edges(header, vec![
+                (body, BlockEdge::new(BranchType::Then)),
+                (exit, BlockEdge::new(BranchType::Else)),
+            ]);
+            let output = production_lift(function);
+            if mode == 0 {
+                let output = output.expect("one-step numeric SSA result").to_string();
+                assert!(output.contains("for i = 1, 3 do"), "{output}");
+                assert!(output.contains("return i"), "{output}");
+            } else {
+                assert!(
+                    output.is_none(),
+                    "fixed-input backedge or hidden/live-out counter: {mode}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn structures_numeric_for_with_terminal_arms() {
+        for unconditional in [false, true] {
+            let mut function = Function::new(0);
+            let init = function.new_block();
+            let header = function.new_block();
+            let body = function.new_block();
+            let early = function.new_block();
+            let exit = function.new_block();
+            function.set_entry(init);
+            let counter = RcLocal::new(Local::new(Some("i".into())));
+            let limit = RcLocal::default();
+            let step = RcLocal::default();
+            let mut marker = NumForInit::new(counter.clone(), limit.clone(), step.clone());
+            marker.counter.1 = Literal::Number(1.0).into();
+            marker.limit.1 = Literal::Number(3.0).into();
+            marker.step.1 = Literal::Number(1.0).into();
+            function.block_mut(init).unwrap().push(marker.into());
+            function
+                .block_mut(header)
+                .unwrap()
+                .push(NumForNext::new(counter.clone(), limit.into(), step.into()).into());
+            function
+                .block_mut(early)
+                .unwrap()
+                .push(ast::Return::new(vec![counter.into()]).into());
+            function
+                .block_mut(exit)
+                .unwrap()
+                .push(ast::Return::new(vec![Literal::Number(0.0).into()]).into());
+            function.set_edges(init, vec![(
+                header,
+                BlockEdge::new(BranchType::Unconditional),
+            )]);
+            function.set_edges(header, vec![
+                (body, BlockEdge::new(BranchType::Then)),
+                (exit, BlockEdge::new(BranchType::Else)),
+            ]);
+            if unconditional {
+                function.set_edges(body, vec![(
+                    early,
+                    BlockEdge::new(BranchType::Unconditional),
+                )]);
+            } else {
+                function.block_mut(body).unwrap().push(
+                    If::new(
+                        Global::from("stop").into(),
+                        Block::default(),
+                        Block::default(),
+                    )
+                    .into(),
+                );
+                function.set_edges(body, vec![
+                    (early, BlockEdge::new(BranchType::Then)),
+                    (header, BlockEdge::new(BranchType::Else)),
+                ]);
+            }
+            let output = production_lift(function)
+                .expect("numeric return arm")
+                .to_string();
+            assert!(output.contains("for i = 1, 3 do"), "{output}");
+            assert!(output.contains("return i"), "{output}");
+            assert!(output.contains("return 0"), "{output}");
+        }
+    }
+
+    #[test]
+    fn rejects_numeric_for_with_post_prep_suffix() {
+        let mut function = Function::new(0);
+        let init = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(init);
+
+        let counter = RcLocal::new(Local::new(Some("i".into())));
+        let limit = RcLocal::new(Local::new(Some("limit".into())));
+        let step = RcLocal::new(Local::new(Some("step".into())));
+        let observed = RcLocal::new(Local::new(Some("observed".into())));
+        let mut marker = NumForInit::new(counter.clone(), limit.clone(), step.clone());
+        marker.counter.1 = Literal::Number(1.0).into();
+        marker.limit.1 = Literal::Number(3.0).into();
+        marker.step.1 = Literal::Number(1.0).into();
+        function.block_mut(init).unwrap().extend([
+            marker.into(),
+            // This read would observe a different value if moved before
+            // FORNPREP's hidden bound conversion.
+            Assign::new(
+                vec![LValue::Local(observed)],
+                vec![RValue::Local(limit.clone())],
+            )
+            .into(),
+        ]);
+        function.block_mut(header).unwrap().push(
+            NumForNext::new(
+                counter.clone(),
+                RValue::Local(limit.clone()),
+                RValue::Local(step.clone()),
+            )
+            .into(),
+        );
+        function
+            .block_mut(body)
+            .unwrap()
+            .push(Statement::Comment(ast::Comment::new("body".into())).into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (body, BlockEdge::new(BranchType::Then)),
+                (exit, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        assert!(matches!(
+            lift_attempt_with_ignored_locals(function, &FxHashSet::default()),
+            StructureAttempt::Unsafe(UnsafeStructureReason::ForInitSuffixOrder)
+        ));
+    }
+
+    #[test]
+    fn rewrite_while_alias_preserves_post_loop_copy_after_stale_nil_seed() {
+        let condition = RcLocal::default();
+        let carry = RcLocal::default();
+        let current = RcLocal::default();
+        let source = RcLocal::default();
+        let mut block = Block::from(vec![
+            Assign::new(
+                vec![LValue::Local(source.clone())],
+                vec![RValue::Literal(Literal::Nil)],
+            )
+            .into(),
+            Assign::new(
+                vec![LValue::Local(source.clone())],
+                vec![RValue::Literal(Literal::Number(42.0))],
+            )
+            .into(),
+            GenericFor::new(
+                Vec::new(),
+                vec![RValue::Local(condition.clone())],
+                Block::default(),
+            )
+            .into(),
+            Assign::new(
+                vec![LValue::Local(carry.clone())],
+                vec![RValue::Local(source.clone())],
+            )
+            .into(),
+        ]);
+
+        super::rewrite_while_carried_alias(&mut block, &condition, &carry, &current);
+
+        assert_eq!(block.0.len(), 4, "ordinary post-loop copy must not be removed");
+        assert!(matches!(block.0[3], Statement::Assign(_)));
+        let Statement::Assign(copy) = &block.0[3] else {
+            panic!("expected post-loop assignment");
+        };
+        assert_eq!(copy.left[0].as_local(), Some(&carry));
+        assert_eq!(copy.right[0].as_local(), Some(&source));
+    }
+
+    #[test]
+    fn generic_loop_with_external_body_entry_is_not_discovered() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        let init = function.new_block();
+        let side_entry = function.new_block();
+        let header = function.new_block();
+        let body = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(entry);
+
+        let generator = RcLocal::new(Local::new(Some("generator".into())));
+        let state = RcLocal::new(Local::new(Some("state".into())));
+        let control = RcLocal::new(Local::new(Some("control".into())));
+        let result = RcLocal::new(Local::new(Some("result".into())));
+        let origin = ForOrigin {
+            prep_pc: 10,
+            step_pc: 20,
+            body_pc: 21,
+            follow_pc: 30,
+            prep_kind: ForPrepKind::Generic,
+            base_register: 0,
+            result_count: 1,
+            aux: 1,
+            bytecode_version: 6,
+            vm_profile: VmProfileId::Luau,
+            explicit_nil_args: false,
+        };
+        let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
+        for_init.0.right = vec![RValue::Global(Global::from("items"))];
+        for_init.1 = Some(origin);
+        function.block_mut(init).unwrap().push(for_init.into());
+        let mut for_next = GenericForNext::new(vec![result], generator.into(), state, control);
+        for_next.origin = Some(origin);
+        function.block_mut(header).unwrap().push(for_next.into());
+        function
+            .block_mut(body)
+            .unwrap()
+            .push(Statement::Comment(ast::Comment::new("body".into())).into());
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+
+        function.set_edges(
+            entry,
+            vec![
+                (init, BlockEdge::new(BranchType::Then)),
+                (side_entry, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            init,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            side_entry,
+            vec![(body, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            header,
+            vec![
+                (body, BlockEdge::new(BranchType::Then)),
+                (exit, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        let analysis = Analysis::new(&function).expect("multi-entry CFG remains analyzable");
+        assert!(!analysis.loops_by_header.contains_key(&header));
+    }
+
+    #[test]
+    fn irreducible_two_entry_cycle_restructures_cleanly() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        let left = function.new_block();
+        let right = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(entry);
+
+        let sink = Global::from("sink");
+        let push_branch = |func: &mut Function, node: super::NodeIndex, tag: Option<f64>, cond_name: &str| {
+            let blk = func.block_mut(node).unwrap();
+            if let Some(v) = tag {
+                blk.push(
+                    Assign::new(
+                        vec![LValue::Global(sink.clone())],
+                        vec![RValue::Literal(Literal::Number(v))],
+                    )
+                    .into(),
+                );
+            }
+            blk.push(
+                If::new(
+                    RValue::Global(Global::from(cond_name)),
+                    Block::default(),
+                    Block::default(),
+                )
+                .into(),
+            );
+        };
+        push_branch(&mut function, entry, None, "enter_left");
+        push_branch(&mut function, left, Some(1.0), "go_right");
+        push_branch(&mut function, right, Some(2.0), "go_left");
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+
+        function.set_edges(
+            entry,
+            vec![
+                (left, BlockEdge::new(BranchType::Then)),
+                (right, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            left,
+            vec![
+                (right, BlockEdge::new(BranchType::Then)),
+                (exit, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            right,
+            vec![
+                (left, BlockEdge::new(BranchType::Then)),
+                (exit, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+
+        let output = lift(function).expect("irreducible two-entry cycle must restructure without goto fallback");
+        assert!(!output.0.is_empty());
+    }
+
+    #[test]
+    fn nested_if_joining_noncopyable_tail_falls_through_to_inside_join() {
+        // Inside a loop: `if a then if b then sink = 1 end end; if c then sink = 2 end`
+        // `shared_tail_shape` matches `a -> b -> {body, join}` and `a -> join`, where `body`
+        // also flows into `join` (`if c ...`). Failing `build_shared_tail_conditional` must
+        // roll back visited/rewrite state and fall through to `inside_join` instead of failing.
+        let mut function = Function::new(0);
+        let header = function.new_block();
+        let outer = function.new_block();
+        let inner = function.new_block();
+        let body = function.new_block();
+        let join = function.new_block();
+        let join_then = function.new_block();
+        let exit = function.new_block();
+        function.set_entry(header);
+
+        let sink = Global::from("sink");
+        let add_if = |func: &mut Function, node: super::NodeIndex, cond_name: &str| {
+            func.block_mut(node).unwrap().push(
+                If::new(
+                    RValue::Global(Global::from(cond_name)),
+                    Block::default(),
+                    Block::default(),
+                )
+                .into(),
+            );
+        };
+        let add_set = |func: &mut Function, node: super::NodeIndex, v: f64| {
+            func.block_mut(node).unwrap().push(
+                Assign::new(
+                    vec![LValue::Global(sink.clone())],
+                    vec![RValue::Literal(Literal::Number(v))],
+                )
+                .into(),
+            );
+        };
+
+        add_if(&mut function, header, "loop_cond");
+        add_if(&mut function, outer, "cond_a");
+        add_if(&mut function, inner, "cond_b");
+        add_set(&mut function, body, 1.0);
+        add_if(&mut function, join, "cond_c");
+        add_set(&mut function, join_then, 2.0);
+        function
+            .block_mut(exit)
+            .unwrap()
+            .push(Statement::Return(Default::default()).into());
+
+        function.set_edges(
+            header,
+            vec![
+                (outer, BlockEdge::new(BranchType::Then)),
+                (exit, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            outer,
+            vec![
+                (inner, BlockEdge::new(BranchType::Then)),
+                (join, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            inner,
+            vec![
+                (body, BlockEdge::new(BranchType::Then)),
+                (join, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            body,
+            vec![(join, BlockEdge::new(BranchType::Unconditional))],
+        );
+        function.set_edges(
+            join,
+            vec![
+                (join_then, BlockEdge::new(BranchType::Then)),
+                (header, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        function.set_edges(
+            join_then,
+            vec![(header, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        let attempt = lift_attempt_with_ignored_locals(function, &FxHashSet::default());
+        assert!(
+            matches!(attempt, StructureAttempt::Structured(_)),
+            "nested if joining a non-copyable sequential conditional inside a loop must structure cleanly, got {attempt:?}"
+        );
+    }
+}

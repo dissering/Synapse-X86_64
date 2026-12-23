@@ -1,13 +1,11 @@
+pub(crate) mod constructors;
+
 use anyhow::Result;
 
-use by_address::ByAddress;
-
 use petgraph::visit::EdgeRef;
-use parking_lot::Mutex;
 use petgraph::stable_graph::NodeIndex;
 
 use rustc_hash::FxHashMap;
-use triomphe::Arc;
 
 use super::{
     deserializer::{
@@ -15,11 +13,13 @@ use super::{
     },
     instruction::Instruction,
     op_code::OpCode,
+    temporaries::{Lines, Plan},
 };
-use ast::{self, LocalRw};
+use ast::{self, LocalRw, Reduce};
 use cfg::{
     block::{BlockEdge, BranchType},
     function::Function,
+    ssa::construct::straight::{function_binding, Straight},
 };
 
 /// A naming hint for the source local the compiler kept in `register` over
@@ -41,14 +41,15 @@ pub struct Lifter<'a> {
     typed_ranges: crate::metadata_index::RegisterRanges,
     debug_bindings: Vec<Option<ast::SourceBinding>>,
     bytecode_version: u8,
-    blocks: FxHashMap<usize, NodeIndex>,
+    /// By the instruction they start with.
+    blocks: Vec<Option<NodeIndex>>,
     function: Function,
     // Insertion-ordered (bytecode/PC order, deterministic) rather than a hash map:
     // the consumer sorts by `func_index` (a bytecode-proto index that is NOT unique
     // — one proto can be instantiated by several closure sites), and a stable sort
     // over PC order then breaks ties deterministically. A hash map keyed by the
     // ASLR-randomized `ByAddress` would leave tied entries in a run-dependent order.
-    child_functions: Vec<(ByAddress<Arc<Mutex<ast::Function>>>, usize, Option<String>)>,
+    child_functions: Vec<constructors::Child>,
     static_function_id: Option<String>,
     // Bytecode registers form a small dense range. Keep unmaterialized slots
     // empty so local IDs still follow first use, including reverse block order.
@@ -60,7 +61,115 @@ pub struct Lifter<'a> {
     for_origins_by_step: FxHashMap<usize, ast::ForOrigin>,
     current_node: Option<NodeIndex>,
     upvalues: Vec<ast::RcLocal>,
-    source_lines: Vec<Option<u32>>,
+    source_lines: &'a [Option<u32>],
+    restored: &'a [u32],
+    operand_lines: FxHashMap<usize, Vec<(u32, u32)>>,
+    moves: Option<Box<Moves>>,
+}
+
+/// Values on their way to the one statement that reads them (see
+/// [`crate::temporaries`]).
+struct Moves {
+    plan: Plan,
+    origins: Option<Box<MovedPcs>>,
+    /// Evaluated in this order, with no statement since the first of them.
+    pending: Vec<Pending>,
+    literals: Vec<(u8, ast::Literal)>,
+    /// A MOVE's register and the one it copies.
+    copies: Vec<(u8, u8)>,
+    /// Registers, then upvalues from 256 on, the block is known to have read.
+    named: [u64; 8],
+    /// See [`Function::moved_versions`].
+    versions: Vec<(usize, Option<ast::RcLocal>)>,
+    /// How many of `versions` have their statement index.
+    placed: usize,
+    moved: usize,
+    // Of the statement being lifted.
+    takes_pending: bool,
+    taken: usize,
+    closed: bool,
+    depth: usize,
+    /// Operands not in `named`, last first.
+    unnamed: Vec<u16>,
+    deferred: bool,
+    /// `closed` and `depth` of the open values.
+    open: (bool, usize),
+    /// Writes a single block in versions, and how many of its statements and
+    /// `versions` it has.
+    straight: Option<Straight>,
+    written: (usize, usize),
+}
+
+/// A deferred register either becomes an operand of its one reader or
+/// gets its own statement before that reader. Keep the instruction history
+/// with the value until that decision is final.
+#[derive(Default)]
+struct MovedPcs {
+    values: FxHashMap<u8, Vec<usize>>,
+    writing: Option<u8>,
+    inputs: Vec<usize>,
+    placed: Vec<Vec<usize>>,
+}
+
+impl MovedPcs {
+    fn read(&mut self, register: u8) {
+        if let Some(pcs) = self.values.remove(&register) {
+            self.inputs.extend(pcs);
+        }
+    }
+
+    fn flush(&mut self, register: u8) {
+        let pcs = self.values.remove(&register).expect("pending value has a defining instruction");
+        self.placed.push(pcs);
+    }
+}
+
+struct Pending {
+    register: u8,
+    value: ast::RValue,
+    depth: usize,
+    lines: ast::source_lines::SourceLines,
+    /// Length of `Moves::versions` once it was lifted: its own is the last.
+    versions: usize,
+}
+
+/// Well below [`ast::MAX_INLINED_DEPTH`]: deeper values are left to the inliner.
+const MAX_MOVED_DEPTH: usize = 64;
+
+impl Moves {
+    fn new(plan: Plan, trace: bool) -> Self {
+        Self {
+            origins: trace.then(Box::default),
+            plan, pending: Vec::new(), literals: Vec::new(), copies: Vec::new(), named: [0; 8],
+            versions: Vec::new(), placed: 0, moved: 0, takes_pending: false, taken: 0, closed: true, depth: 1,
+            unnamed: Vec::new(), deferred: false, open: (false, 0), straight: None, written: (0, 0),
+        }
+    }
+
+    fn is_named(&self, local: u16) -> bool {
+        u8::try_from(local).is_ok_and(|register| self.plan.is_defined(register))
+            || self.named[usize::from(local >> 6)] >> (local & 63) & 1 != 0
+    }
+
+    fn name(&mut self, local: u16) {
+        self.named[usize::from(local >> 6)] |= 1 << (local & 63);
+    }
+
+    /// What the one reader of `register` reads instead, if it is a copy.
+    fn copied(&mut self, register: u8) -> u8 {
+        match self.copies.iter().position(|copy| copy.0 == register) {
+            Some(copy) => {
+                if let Some(trace) = &mut self.origins { trace.read(register); }
+                self.copies.swap_remove(copy).1
+            }
+            None => register,
+        }
+    }
+
+    fn place(&mut self, versions: usize, statement: usize) {
+        for version in &mut self.versions[self.placed..versions] { version.0 = statement; }
+        self.placed = versions;
+    }
 }
 
 fn take_top(
@@ -72,7 +181,42 @@ fn take_top(
     top.take().unwrap()
 }
 
+/// Scalar constants are shared by the general and planned emitters.
+pub(crate) fn scalar_literal(constant: &BytecodeConstant, strings: &[&[u8]]) -> Option<ast::Literal> {
+    Some(match constant {
+        BytecodeConstant::Nil => ast::Literal::Nil,
+        BytecodeConstant::Boolean(v) => ast::Literal::Boolean(*v),
+        BytecodeConstant::Number(v) => ast::Literal::Number(*v),
+        BytecodeConstant::String(v) => {
+            // A string-constant index of 0 is the "no string" sentinel (the
+            // same `== 0` convention the function-name path uses). `v - 1` would
+            // underflow and `string_table[usize::MAX]` panic the whole proto
+            // (L6); decode it as the empty string instead.
+            #[cfg(feature = "byte-storage-trace")]
+            {
+                // GETGLOBAL/SETGLOBAL/GETIMPORT and NAMECALL move this
+                // buffer into their final name type without another copy.
+                // Count their initial materialization here exactly once.
+                let length = if *v == 0 { 0 } else { strings[*v - 1].len() };
+                ast::telemetry::count("byte_lift_string_copy_calls", 1);
+                ast::telemetry::count("byte_lift_string_copy_bytes", length as u64);
+                ast::telemetry::count("byte_lift_string_copy_nonempty", u64::from(length != 0));
+            }
+            if *v == 0 {
+                ast::Literal::String(Vec::new())
+            } else {
+                ast::Literal::String(strings[*v - 1].to_vec())
+            }
+        }
+        BytecodeConstant::Vector(x, y, z, _) => ast::Literal::Vector(*x, *y, *z),
+        BytecodeConstant::VectorD(x, y, z, _) => ast::Literal::VectorD(*x, *y, *z),
+        BytecodeConstant::Integer(v) => ast::Literal::Integer(*v),
+        _ => return None,
+    })
+}
+
 impl<'a> Lifter<'a> {
+    #[cfg(test)]
     pub fn lift(
         f_list: &'a Vec<BytecodeFunction>,
         str_list: &'a [&'a [u8]],
@@ -81,12 +225,37 @@ impl<'a> Lifter<'a> {
         static_function_id: Option<String>,
         typed_locals: &'a [TypedLocalHint],
         trace_provenance: bool,
+        versions: Option<u64>,
     ) -> (
         Function,
         Vec<ast::RcLocal>,
-        Vec<(ByAddress<Arc<Mutex<ast::Function>>>, usize, Option<String>)>,
+        Vec<constructors::Child>,
+    ) {
+        let lines = crate::upvalue_analysis::decode_source_lines(&f_list[function_id]);
+        Lifter::lift_with_lines(f_list, str_list, bytecode_version, function_id,
+            static_function_id, typed_locals, trace_provenance, versions, &lines, &[])
+    }
+
+    pub fn lift_with_lines(
+        f_list: &'a Vec<BytecodeFunction>,
+        str_list: &'a [&'a [u8]],
+        bytecode_version: u8,
+        function_id: usize,
+        static_function_id: Option<String>,
+        typed_locals: &'a [TypedLocalHint],
+        trace_provenance: bool,
+        // The first id of the function's versions, if it may be lifted in them.
+        versions: Option<u64>,
+        source_lines: &'a [Option<u32>],
+        // Calls put back in place of inlined code.
+        restored: &'a [u32],
+    ) -> (
+        Function,
+        Vec<ast::RcLocal>,
+        Vec<constructors::Child>,
     ) {
         let mut context = Self {
+            restored,
             function_list: f_list,
             string_table: str_list,
             typed_locals,
@@ -96,7 +265,7 @@ impl<'a> Lifter<'a> {
                 .map(|local| (local.register, local.start_pc, local.end_pc))),
             debug_bindings: Vec::new(),
             bytecode_version,
-            blocks: FxHashMap::default(),
+            blocks: vec![None; f_list[function_id].instructions.len() + 2],
             function: Function::new(function_id),
             child_functions: Vec::new(),
             static_function_id,
@@ -106,8 +275,13 @@ impl<'a> Lifter<'a> {
             for_origins_by_step: FxHashMap::default(),
             current_node: None,
             upvalues: Vec::new(),
-            source_lines: crate::upvalue_analysis::decode_source_lines(&f_list[function_id]),
+            source_lines,
+            operand_lines: FxHashMap::default(),
+            moves: None,
         };
+        if !context.source_lines.is_empty() {
+            context.operand_lines = crate::source_layout::operand_lines(&f_list[function_id].instructions, context.source_lines);
+        }
 
         if let (true, Some(identity)) = (trace_provenance, &context.static_function_id) {
             context.function.provenance = Some(Box::new(cfg::provenance::FunctionTrace::new(function_id, identity.clone())));
@@ -117,17 +291,17 @@ impl<'a> Lifter<'a> {
 
         context.debug_bindings = f_list[function_id].debug_locals.iter()
             .map(|local| context.debug_binding(local)).collect();
-        context.lift_function();
+        context.lift_function(versions);
         (context.function, context.upvalues, context.child_functions)
     }
 
-    fn lift_function(&mut self) {
+    fn lift_function(&mut self, versions: Option<u64>) {
+        let lifted = ast::current_local_id();
         self.discover_blocks().unwrap();
         self.build_for_origin_map();
 
-        let mut blocks = self.blocks.keys().cloned().collect::<Vec<_>>();
-
-        blocks.sort_unstable();
+        let blocks = self.blocks.iter().enumerate()
+            .filter_map(|(pc, block)| block.map(|_| pc)).collect::<Vec<_>>();
 
         for slot in 0..self.function_list[self.function.id].num_upvalues {
             let local = ast::RcLocal::default();
@@ -161,26 +335,81 @@ impl<'a> Lifter<'a> {
 
         self.function.is_variadic = self.function_list[self.function.id].is_vararg;
 
+        // A source binding or type hint still needs its own definition. A
+        // diagnostic follows the operand, including each consumed instruction.
+        if self.typed_locals.is_empty() && self.debug_bindings.is_empty()
+            && self.source_lines.iter().all(|line| line.is_some_and(|line| line != 0))
+        {
+            let lines = Lines {
+                lines: self.source_lines,
+                first: u32::try_from(self.function_list[self.function.id].line_defined).unwrap_or(u32::MAX),
+            };
+            self.moves = Plan::new(&self.function_list[self.function.id].instructions, lines, &blocks, self.register_map.len())
+                .map(|plan| Box::new(Moves::new(plan, self.function.provenance.is_some())));
+        }
+
+        // A function creating a closure publishes its binding IDs in the
+        // capture chain. Number them with the general SSA builder in all modes.
+        // Without a jump there is one block, which leads nowhere. Construction
+        // keeps some values of a declared nil and of a parameter apart.
+        let keeps_apart = |instruction: &Instruction| match *instruction {
+            Instruction::BC { op_code: OpCode::LOP_LOADNIL, .. } => true,
+            Instruction::BC { op_code: OpCode::LOP_MOVE, a, .. } => a < self.function_list[self.function.id].num_parameters,
+            _ => false,
+        };
+        if let (1, Some(moves), Some(first_id)) = (blocks.len(), &mut self.moves, versions)
+            && self.function.provenance.is_none()
+            && !self.function_list[self.function.id].instructions.iter().any(|ins| matches!(ins,
+                Instruction::AD { op_code: OpCode::LOP_NEWCLOSURE | OpCode::LOP_DUPCLOSURE, .. }))
+            && moves.plan.captures_nothing()
+            && !self.function_list[self.function.id].instructions.iter().any(keeps_apart)
+            && !crate::temporaries::updates_in_place(&self.function_list[self.function.id].instructions)
+        {
+            self.function.single_block = true;
+            let only = self.blocks[0].unwrap();
+            moves.straight = Some(Straight::new(only, lifted, first_id, &self.upvalues, &self.function.parameters));
+        }
         for (index, &start_pc) in blocks.iter().enumerate().rev() {
             let end_pc = blocks.get(index + 1).copied()
                 .unwrap_or(self.function_list[self.function.id].instructions.len()) - 1;
             self.current_node = Some(self.block_to_node(start_pc));
             self.function
                 .set_block_pc_range(self.current_node.unwrap(), start_pc, end_pc);
+            if let Some(moves) = &mut self.moves { moves.plan.enter(index); }
+            let closures = self.child_functions.len();
             let (statements, edges, statement_pcs, statement_origins) = self.lift_block(start_pc, end_pc);
+            let closures = self.child_functions.len() != closures && !self.function.single_block;
             self.record_lifted_origins(&statements, &statement_origins);
-            self.record_typed_local_hints(&statements, &statement_pcs);
+            self.record_typed_local_hints(&statements, &statement_pcs, closures);
             let block = self.function.block_mut(self.current_node.unwrap()).unwrap();
-            block.0.extend(statements);
+            if block.is_empty() { block.0 = statements; } else { block.0.extend(statements); }
             self.function.set_edges(self.current_node.unwrap(), edges);
         }
 
+        if let Some(straight) = self.moves.as_mut().and_then(|moves| moves.straight.take()) {
+            let only = self.block_to_node(0);
+            assert!(self.function.edges(only).next().is_none());
+            self.function.block_mut(only).unwrap().retain(|statement| !matches!(statement, ast::Statement::Empty(_)));
+            self.function.set_entry(only);
+            straight.finish(&mut self.function);
+            return;
+        }
+        self.number_registers(lifted);
         let entry_node = self.function.new_block();
         self.function.set_edges(entry_node, vec![(
             self.block_to_node(0),
             BlockEdge::new(BranchType::Unconditional),
         )]);
         self.function.set_entry(entry_node);
+    }
+
+    fn number_registers(&mut self, first: u64) {
+        for (number, local) in self.register_map.iter().enumerate() {
+            let Some(index) = local.as_ref().and_then(|local| local.stable_id().checked_sub(first)) else { continue };
+            let numbers = &mut self.function.register_numbers;
+            if index as usize >= numbers.len() { numbers.resize(index as usize + 1, u8::MAX); }
+            numbers[index as usize] = u8::try_from(number).unwrap_or(u8::MAX);
+        }
     }
 
     /// Attach the compiler's typed-local naming hints to the statements just
@@ -224,40 +453,24 @@ impl<'a> Lifter<'a> {
         })
     }
 
-    fn record_typed_local_hints(&mut self, statements: &[ast::Statement], pcs: &[usize]) {
+    fn record_typed_local_hints(&mut self, statements: &[ast::Statement], pcs: &[usize], closures: bool) {
         let node = self.current_node.unwrap();
         // The block's statements are appended to whatever the block already
         // holds (always empty for lifted blocks, but stay exact).
         let base = self.function.block(node).map_or(0, |block| block.len());
         // Function names remain direct evidence when local debug info is stripped.
-        for (index, statement) in statements.iter().enumerate() {
+        for (index, statement) in statements.iter().enumerate().filter(|_| closures) {
             if let ast::Statement::Assign(assign) = statement {
                 if assign.left.len() != 1 || assign.right.len() != 1 || assign.left[0].as_local().is_none() { continue; }
                 let ast::RValue::Closure(closure) = &assign.right[0] else { continue; };
-                let function = closure.function.lock();
-                if let (Some(prototype), Some(name)) = (function.bytecode_proto_id,
-                    function.name.as_ref().filter(|n| ast::valid_source_name(n)))
-                {
-                    self.function.local_source_bindings.entry((node, base + index, 0)).or_default().push(ast::SourceBinding {
-                        origin: ast::BindingOrigin::Function { prototype }, name: name.clone(),
-                    });
+                if let Some(binding) = function_binding(closure) {
+                    self.function.local_source_bindings.entry((node, base + index, 0)).or_default().push(binding);
                 }
             }
         }
         let debug_locals = &self.function_list[self.function.id].debug_locals;
         if self.typed_locals.is_empty() && debug_locals.is_empty() { return; }
         let block_start = self.function.block_pc_range(node).unwrap().start;
-        let mut ranges = Vec::new();
-        for register in 0..self.debug_ranges.register_count() {
-            ranges.clear();
-            self.debug_ranges.covering(register as u8, block_start, &mut ranges);
-            if let [index] = ranges.as_slice() {
-                let debug = &debug_locals[*index];
-                if let (Some(local), Some(binding)) = (self.register_map.get(debug.register as usize).and_then(Option::as_ref), self.debug_bindings[*index].as_ref()) {
-                    self.function.entry_source_bindings.insert((node, local.clone()), binding.clone());
-                }
-            }
-        }
         // Enumerate local writes once, preserving PC/statement/write order.
         let mut writes = Vec::new();
         let mut definitions: FxHashMap<u8, Vec<(usize, usize, usize)>> = FxHashMap::default();
@@ -271,7 +484,46 @@ impl<'a> Lifter<'a> {
                 }
             }
         }
-        let block_end = self.function.block_pc_range(node).unwrap().end + 1;
+        let last = self.function.block_pc_range(node).unwrap().end;
+        // Behind a loop's preparation only its own variables start.
+        let block_end = last + usize::from(!matches!(self.function_list[self.function.id].instructions.get(last),
+            Some(Instruction::AD { op_code: OpCode::LOP_FORNPREP | OpCode::LOP_FORGPREP | OpCode::LOP_FORGPREP_INEXT
+                | OpCode::LOP_FORGPREP_NEXT, .. })));
+        let mut ranges = Vec::new();
+        for register in 0..self.debug_ranges.register_count() {
+            ranges.clear();
+            self.debug_ranges.covering(register as u8, block_start, &mut ranges);
+            // Two variables in one register at once are one value under two
+            // names (`local u = i`, neither assigned again, takes no register
+            // of its own): the register is that of the one that started first,
+            // and of two that start together the one whose scope closes last,
+            // which Luau lists last.
+            if ranges.len() > 1 {
+                let owner = ranges.iter().copied()
+                    .min_by_key(|&index| (debug_locals[index].start_pc, std::cmp::Reverse(index))).unwrap();
+                ranges.clear();
+                ranges.push(owner);
+            }
+            let covering = ranges.len();
+            // A variable that starts here before anything writes its register
+            // has the value the block was entered with: a table filled across
+            // blocks (`local t = { a, if c then b else d }`) was made in another.
+            let first = definitions.get(&(register as u8)).map_or(block_end, |writes| writes[0].0.min(block_end));
+            self.debug_ranges.starting_after_through(register as u8, block_start, first, &mut ranges);
+            // One that starts while the owner is in scope is another name of it.
+            if covering == 1 {
+                let end = debug_locals[ranges[0]].end_pc;
+                let mut at = 0;
+                ranges.retain(|&index| { at += 1; at == 1 || debug_locals[index].start_pc >= end });
+            }
+            if let [index] = ranges.as_slice() {
+                let debug = &debug_locals[*index];
+                if let (Some(local), Some(binding)) = (self.register_map.get(debug.register as usize).and_then(Option::as_ref), self.debug_bindings[*index].as_ref()) {
+                    let bindings = if covering == 1 { &mut self.function.entry_source_bindings } else { &mut self.function.started_source_bindings };
+                    bindings.insert((node, local.clone()), binding.clone());
+                }
+            }
+        }
         for (pc, index, written_index, register) in writes {
                 // A debug interval starts AFTER initialization. Use the last
                 // reaching write within this block; never guess across CFG edges.
@@ -374,7 +626,7 @@ impl<'a> Lifter<'a> {
     /// directly or moves the temporary result into it before the two nil loads.
     /// That temporary is allocated above the loop base; a MOVE from below the
     /// base copies a local (`local t = f(); for k, v in t do`) instead.
-    fn has_explicit_nil_args(instructions: &[Instruction], prep_pc: usize, base: u8) -> bool {
+    pub(crate) fn has_explicit_nil_args(instructions: &[Instruction], prep_pc: usize, base: u8) -> bool {
         let load_nil = |pc: usize, register: u8| {
             matches!(
                 instructions.get(pc),
@@ -452,8 +704,9 @@ impl<'a> Lifter<'a> {
     }
 
     fn discover_blocks(&mut self) -> Result<()> {
-        self.blocks.insert(0, self.function.new_block());
-        for (insn_index, insn) in self.function_list[self.function.id]
+        self.start_block(0);
+        let function_list = self.function_list;
+        for (insn_index, insn) in function_list[self.function.id]
             .instructions
             .iter()
             .enumerate()
@@ -462,12 +715,8 @@ impl<'a> Lifter<'a> {
                 Instruction::BC { op_code, c, .. } => match op_code {
                     OpCode::LOP_LOADB if *c != 0 => {
                         let dest_index = (insn_index + 1).checked_add_signed((*c).into()).unwrap();
-                        self.blocks
-                            .entry(insn_index + 1)
-                            .or_insert_with(|| self.function.new_block());
-                        self.blocks
-                            .entry(dest_index)
-                            .or_insert_with(|| self.function.new_block());
+                        self.start_block(insn_index + 1);
+                        self.start_block(dest_index);
                     }
                     _ => {}
                 },
@@ -483,12 +732,8 @@ impl<'a> Lifter<'a> {
                     | OpCode::LOP_JUMPIF
                     | OpCode::LOP_JUMPIFNOT => {
                         let dest_index = (insn_index + 1).checked_add_signed((*d).into()).unwrap();
-                        self.blocks
-                            .entry(insn_index + 1)
-                            .or_insert_with(|| self.function.new_block());
-                        self.blocks
-                            .entry(dest_index)
-                            .or_insert_with(|| self.function.new_block());
+                        self.start_block(insn_index + 1);
+                        self.start_block(dest_index);
                     }
                     OpCode::LOP_JUMPIFEQ
                     | OpCode::LOP_JUMPIFLE
@@ -501,55 +746,33 @@ impl<'a> Lifter<'a> {
                     | OpCode::LOP_JUMPXEQKN
                     | OpCode::LOP_JUMPXEQKS => {
                         let dest_index = (insn_index + 1).checked_add_signed((*d).into()).unwrap();
-                        self.blocks
-                            .entry(insn_index + 2)
-                            .or_insert_with(|| self.function.new_block());
-                        self.blocks
-                            .entry(dest_index)
-                            .or_insert_with(|| self.function.new_block());
+                        self.start_block(insn_index + 2);
+                        self.start_block(dest_index);
                     }
                     OpCode::LOP_FORNPREP => {
                         let dest_index = (insn_index + 1).checked_add_signed((*d).into()).unwrap();
-                        self.blocks
-                            .entry(insn_index + 1)
-                            .or_insert_with(|| self.function.new_block());
-                        self.blocks
-                            .entry(dest_index)
-                            .or_insert_with(|| self.function.new_block());
+                        self.start_block(insn_index + 1);
+                        self.start_block(dest_index);
                     }
                     OpCode::LOP_FORGPREP
                     | OpCode::LOP_FORGPREP_NEXT
                     | OpCode::LOP_FORGPREP_INEXT => {
                         let dest_index = (insn_index + 1).checked_add_signed((*d).into()).unwrap();
-                        self.blocks
-                            .entry(insn_index + 1)
-                            .or_insert_with(|| self.function.new_block());
-                        self.blocks
-                            .entry(dest_index)
-                            .or_insert_with(|| self.function.new_block());
+                        self.start_block(insn_index + 1);
+                        self.start_block(dest_index);
                     }
                     OpCode::LOP_FORNLOOP => {
                         let dest_index = (insn_index + 1).checked_add_signed((*d).into()).unwrap();
-                        self.blocks
-                            .entry(insn_index)
-                            .or_insert_with(|| self.function.new_block());
-                        self.blocks
-                            .entry(insn_index + 1)
-                            .or_insert_with(|| self.function.new_block());
-                        self.blocks
-                            .entry(dest_index)
-                            .or_insert_with(|| self.function.new_block());
+                        self.start_block(insn_index);
+                        self.start_block(insn_index + 1);
+                        self.start_block(dest_index);
                     }
                     OpCode::LOP_FORGLOOP => {
                         let dest_index = (insn_index + 1)
                             .checked_add_signed((*d).try_into().unwrap())
                             .unwrap();
-                        self.blocks
-                            .entry(insn_index + 1)
-                            .or_insert_with(|| self.function.new_block());
-                        self.blocks
-                            .entry(dest_index)
-                            .or_insert_with(|| self.function.new_block());
+                        self.start_block(insn_index + 1);
+                        self.start_block(dest_index);
                     }
                     OpCode::LOP_CMPPROTO => {
                         unreachable!("CMPPROTO must be rejected before lifting");
@@ -562,12 +785,8 @@ impl<'a> Lifter<'a> {
                         let dest_index = (insn_index + 1)
                             .checked_add_signed((*e).try_into().unwrap())
                             .unwrap();
-                        self.blocks
-                            .entry(insn_index + 1)
-                            .or_insert_with(|| self.function.new_block());
-                        self.blocks
-                            .entry(dest_index)
-                            .or_insert_with(|| self.function.new_block());
+                        self.start_block(insn_index + 1);
+                        self.start_block(dest_index);
                     }
                 }
             }
@@ -581,22 +800,18 @@ impl<'a> Lifter<'a> {
         block_start: usize,
         block_end: usize,
     ) -> (Vec<ast::Statement>, Vec<(NodeIndex, BlockEdge)>, Vec<usize>, Vec<Vec<usize>>) {
-        let mut statements = Vec::with_capacity((block_start..=block_end).count());
+        let mut statements = Vec::new();
         let mut edges = Vec::new();
         // Bytecode PC of the instruction each statement was lifted from
         // (parallel to `statements`; a multi-instruction lift is attributed to
         // its first instruction).
         let track_statement_pcs = !self.typed_locals.is_empty()
             || !self.function_list[self.function.id].debug_locals.is_empty();
-        let mut statement_pcs = if track_statement_pcs {
-            Vec::with_capacity(statements.capacity())
-        } else {
-            Vec::new()
-        };
+        let mut statement_pcs = Vec::new();
 
         let mut top: Option<(ast::RValue, u8)> = None;
         // CALL target and builtin ID; FASTPCALL's A is a register, not a builtin.
-        let mut fastcall_target: Option<(usize, Option<u8>)> = None;
+        let mut fastcall_target: Option<(usize, Option<u8>, Option<u8>)> = None;
         let trace_origins = self.function.provenance.is_some();
         let mut pending_pcs = Vec::new();
         let mut statement_origins = Vec::new();
@@ -607,7 +822,8 @@ impl<'a> Lifter<'a> {
 
         while let Some((index, instruction)) = iter.next() {
             let pc = block_start + index;
-            let lifted_before = statements.len();
+            let mut lifted_before = statements.len();
+            self.start_statement(pc);
             let mut consumed_pcs = Vec::new();
             let mut set_pending = false;
             let mut stop = false;
@@ -622,26 +838,35 @@ impl<'a> Lifter<'a> {
                     // TODO: do we want to nil initialize all registers here?
                     OpCode::LOP_PREPVARARGS => {}
                     OpCode::LOP_MOVE => {
-                        let a = self.register(a as _);
-                        let b = self.register(b as _);
-                        statements.push(ast::Assign::new(vec![a.into()], vec![b.into()]).into());
+                        self.need(a);
+                        self.need(b);
+                        // Copy propagation reads the register, so its value cannot be on its way.
+                        if self.moves.as_ref().is_some_and(|moves| moves.pending.iter().any(|pending| pending.register == b)) {
+                            lifted_before = self.settle(&mut statements, lifted_before);
+                        }
+                        let b = self.moves.as_mut().map_or(b, |moves| moves.copied(b));
+                        if !self.wait_to_copy(a, b, statements.is_empty(), top.is_some()) {
+                            let b = self.register(b as _);
+                            self.assign(&mut statements, a, b.into());
+                        }
                     }
                     OpCode::LOP_GETUPVAL => {
-                        let a = self.register(a as _);
+                        self.need(a);
+                        if let Some(moves) = &mut self.moves && !moves.is_named(256 + u16::from(b)) {
+                            moves.unnamed.push(256 + u16::from(b));
+                        }
                         let up = self.upvalues[b as usize].clone();
-                        statements.push(ast::Assign::new(vec![a.into()], vec![up.into()]).into());
+                        self.define(&mut statements, a, up.into(), top.is_some());
                     }
                     OpCode::LOP_SETUPVAL => {
-                        let a = self.register(a as _);
+                        self.need(a);
+                        let value = self.value(a);
                         let up = self.upvalues[b as usize].clone();
-                        statements.push(ast::Assign::new(vec![up.into()], vec![a.into()]).into());
+                        statements.push(ast::Assign::new(vec![up.into()], vec![value]).into());
                     }
-                    OpCode::LOP_LOADNIL => {
-                        let target = self.register(a as _);
-                        statements.push(
-                            ast::Assign::new(vec![target.into()], vec![ast::Literal::Nil.into()])
-                                .into(),
-                        )
+                    OpCode::LOP_LOADNIL => self.load(&mut statements, a, ast::Literal::Nil, top.is_some()),
+                    OpCode::LOP_LOADB if c == 0 => {
+                        self.load(&mut statements, a, ast::Literal::Boolean(b != 0), top.is_some());
                     }
                     OpCode::LOP_LOADB => {
                         let target = self.register(a as _);
@@ -671,107 +896,79 @@ impl<'a> Lifter<'a> {
                         }
                     }
                     OpCode::LOP_NEWTABLE => {
-                        // B is the hash part's size as a power of two plus one
-                        // (0: none), which decides the order `pairs` visits
-                        // keys in (`ast::TableShape`).
-                        let mut table = ast::Table::default();
-                        table.2 = ast::TableShape::NewTable { hash: if b == 0 { 0 } else { 1u32 << (u32::from(b) - 1).min(30) }, array: aux };
+                        let table = constructors::empty_table(b, aux);
                         statements.push(
                             ast::Assign::new(vec![self.register(a as _).into()], vec![table.into()]).into(),
                         );
                     }
                     OpCode::LOP_GETGLOBAL => {
-                        let value = self.register(a as _);
+                        self.need(a);
                         let global_name = self.constant(aux as _).into_string().unwrap();
-                        statements.push(
-                            ast::Assign::new(
-                                vec![value.into()],
-                                vec![ast::Global::new(global_name).into()],
-                            )
-                            .into(),
-                        );
+                        self.define(&mut statements, a, ast::Global::new(global_name).into(), top.is_some());
                     }
                     OpCode::LOP_SETGLOBAL => {
-                        let value = self.register(a as _);
+                        self.need(a);
+                        let value = self.value(a);
                         let global_name = self.constant(aux as _).into_string().unwrap();
                         statements.push(
                             ast::Assign::new(
                                 vec![ast::Global::new(global_name).into()],
-                                vec![value.into()],
+                                vec![value],
                             )
                             .into(),
                         );
                     }
                     OpCode::LOP_GETTABLE => {
-                        let target = self.register(a as _);
-                        let table = self.register(b as _);
-                        let key = self.register(c as _);
-                        statements.push(
-                            ast::Assign::new(
-                                vec![target.into()],
-                                vec![ast::Index::new(table.into(), key.into()).into()],
-                            )
-                            .into(),
-                        );
+                        self.need(a);
+                        self.need(b);
+                        self.need(c);
+                        let key = self.value(c);
+                        let table = self.value(b);
+                        self.define(&mut statements, a, ast::Index::new(table, key).into(), top.is_some());
                     }
                     OpCode::LOP_GETTABLEKS => {
-                        let target = self.register(a as _);
-                        let table = self.register(b as _);
+                        self.need(a);
+                        self.need(b);
+                        let table = self.value(b);
                         let key = self.constant(aux as _);
-                        statements.push(
-                            ast::Assign::new(
-                                vec![target.into()],
-                                vec![ast::Index::new(table.into(), key.into()).into()],
-                            )
-                            .into(),
-                        );
+                        self.define(&mut statements, a, ast::Index::new(table, key.into()).into(), top.is_some());
                     }
                     OpCode::LOP_GETTABLEN => {
-                        let value = self.register(a as _);
-                        let table = self.register(b as _);
+                        self.need(a);
+                        self.need(b);
+                        let table = self.value(b);
                         let key = ast::Literal::Number((c as usize + 1) as f64);
-                        statements.push(
-                            ast::Assign::new(
-                                vec![value.into()],
-                                vec![ast::Index::new(table.into(), key.into()).into()],
-                            )
-                            .into(),
-                        );
+                        self.define(&mut statements, a, ast::Index::new(table, key.into()).into(), top.is_some());
                     }
                     OpCode::LOP_SETTABLE => {
-                        let value = self.register(a as _);
-                        let table = self.register(b as _);
-                        let key = self.register(c as _);
+                        self.need(a);
+                        self.need(b);
+                        self.need(c);
+                        let value = self.value(a);
+                        let key = self.value(c);
+                        let table = self.value(b);
                         statements.push(
-                            ast::Assign::new(
-                                vec![ast::Index::new(table.into(), key.into()).into()],
-                                vec![value.into()],
-                            )
-                            .into(),
+                            ast::Assign::new(vec![ast::Index::new(table, key).into()], vec![value]).into(),
                         );
                     }
                     OpCode::LOP_SETTABLEKS => {
-                        let value = self.register(a as _);
-                        let table = self.register(b as _);
+                        self.need(a);
+                        self.need(b);
+                        let value = self.value(a);
+                        let table = self.value(b);
                         let key = self.constant(aux as _);
                         statements.push(
-                            ast::Assign::new(
-                                vec![ast::Index::new(table.into(), key.into()).into()],
-                                vec![value.into()],
-                            )
-                            .into(),
+                            ast::Assign::new(vec![ast::Index::new(table, key.into()).into()], vec![value]).into(),
                         );
                     }
                     OpCode::LOP_SETTABLEN => {
-                        let value = self.register(a as _);
-                        let table = self.register(b as _);
+                        self.need(a);
+                        self.need(b);
+                        let value = self.value(a);
+                        let table = self.value(b);
                         let key = ast::Literal::Number((c as usize + 1) as f64);
                         statements.push(
-                            ast::Assign::new(
-                                vec![ast::Index::new(table.into(), key.into()).into()],
-                                vec![value.into()],
-                            )
-                            .into(),
+                            ast::Assign::new(vec![ast::Index::new(table, key.into()).into()], vec![value]).into(),
                         );
                     }
                     OpCode::LOP_ADD
@@ -791,16 +988,13 @@ impl<'a> Lifter<'a> {
                             OpCode::LOP_IDIV => ast::BinaryOperation::IDiv,
                             _ => unreachable!(),
                         };
-                        let target = self.register(a as _);
-                        let left = self.register(b as _);
-                        let right = self.register(c as _);
-                        statements.push(
-                            ast::Assign::new(
-                                vec![target.into()],
-                                vec![ast::Binary::new(left.into(), right.into(), op).into()],
-                            )
-                            .into(),
-                        );
+                        self.need(a);
+                        self.need(b);
+                        self.need(c);
+                        let right = self.value(c);
+                        let left = self.value(b);
+                        let value = self.reduced(ast::Binary::new(left, right, op).into());
+                        self.define(&mut statements, a, value, top.is_some());
                     }
                     OpCode::LOP_ADDK
                     | OpCode::LOP_SUBK
@@ -819,16 +1013,12 @@ impl<'a> Lifter<'a> {
                             OpCode::LOP_IDIVK => ast::BinaryOperation::IDiv,
                             _ => unreachable!(),
                         };
-                        let target = self.register(a as _);
-                        let left = self.register(b as _);
+                        self.need(a);
+                        self.need(b);
+                        let left = self.value(b);
                         let right = self.constant(c as _);
-                        statements.push(
-                            ast::Assign::new(
-                                vec![target.into()],
-                                vec![ast::Binary::new(left.into(), right.into(), op).into()],
-                            )
-                            .into(),
-                        );
+                        let value = self.reduced(ast::Binary::new(left, right.into(), op).into());
+                        self.define(&mut statements, a, value, top.is_some());
                     }
                     OpCode::LOP_NOT | OpCode::LOP_MINUS | OpCode::LOP_LENGTH => {
                         let op = match op_code {
@@ -838,7 +1028,7 @@ impl<'a> Lifter<'a> {
                             _ => unreachable!(),
                         };
                         let target = self.register(a as _);
-                        let value = self.register(b as _);
+                        let value = self.variable(b as _);
                         statements.push(
                             ast::Assign::new(
                                 vec![target.into()],
@@ -849,17 +1039,14 @@ impl<'a> Lifter<'a> {
                     }
                     OpCode::LOP_RETURN => {
                         let values = if b != 0 {
-                            operand_registers(a, b)
-                                .map(|r| self.register(r as _).into())
-                                .collect()
+                            self.values(operand_registers(a, b), None)
                         } else {
                             let (tail, end) = take_top(&mut top, &mut pending_pcs, &mut consumed_pcs);
-                            (a..end)
-                                .map(|r| self.register(r as _).into())
-                                .chain(std::iter::once(tail))
-                                .collect()
+                            self.values(a.into()..end.into(), Some(tail))
                         };
-                        statements.push(ast::Return::new(values).into());
+                        let last = pc + 1 == self.function_list[self.function.id].instructions.len();
+                        let site = ast::ReturnSite { address: pc as u32 + 1, register: a, last };
+                        statements.push(ast::Return { site, values, ..Default::default() }.into());
                         stop = true;
                     }
                     // NATIVECALL is a JIT dispatch hint; the actual call is the
@@ -878,11 +1065,13 @@ impl<'a> Lifter<'a> {
                     | OpCode::LOP_FASTCALL3
                     | OpCode::LOP_FASTPCALL => {
                         fastcall_target = Some((pc + 1 + c as usize,
-                            (op_code != OpCode::LOP_FASTPCALL).then_some(a)));
+                            (op_code != OpCode::LOP_FASTPCALL).then_some(a),
+                            (!matches!(op_code, OpCode::LOP_FASTCALL | OpCode::LOP_FASTPCALL)).then_some(b)));
                     }
                     OpCode::LOP_NAMECALL | OpCode::LOP_NAMECALLUDATA => {
                         let namecall_base = a;
-                        let namecall_object = self.register(b as _);
+                        let namecall_object = b;
+                        self.need(b);
                         // NAMECALL uses the full aux as the method-name constant index;
                         // NAMECALLUDATA stashes a userdata atom in the high 16 bits, so the
                         // index is only the low 16 bits (LUAU_INSN_AUX_KV16).
@@ -916,22 +1105,19 @@ impl<'a> Lifter<'a> {
                                 assert!(a == namecall_base);
                                 // TODO: repeated code :(
                                 let arguments = if b != 0 {
-                                    (a + 2..a + b)
-                                        .map(|r| self.register(r as _).into())
-                                        .collect()
+                                    self.values((a + 2).into()..(a + b).into(), None)
                                 } else {
                                     let top = take_top(&mut top, &mut pending_pcs, &mut consumed_pcs);
-                                    (a + 2..top.1)
-                                        .map(|r| self.register(r as _).into())
-                                        .chain(std::iter::once(top.0))
-                                        .collect()
+                                    self.values((a + 2).into()..top.1.into(), Some(top.0))
                                 };
+                                let namecall_object = self.value(namecall_object);
 
                                 // A method no identifier names is refused before lifting.
                                 let method = String::from_utf8(namecall_method)
                                     .expect("NAMECALL methods are identifiers");
-                                let call: ast::Select =
-                                    ast::MethodCall::new(namecall_object.into(), method, arguments).into();
+                                let mut call = ast::MethodCall::new(namecall_object, method, arguments);
+                                self.note_operand_lines(&mut call.node_origin, pc + 2);
+                                let call: ast::Select = call.into();
 
                                 if c != 0 {
                                     if c == 1 {
@@ -940,6 +1126,9 @@ impl<'a> Lifter<'a> {
                                             ast::Select::MethodCall(call) => call.into(),
                                             ast::Select::VarArg(_) => unreachable!(),
                                         });
+                                    } else if c == 2 {
+                                        self.need(a);
+                                        self.define(&mut statements, a, ast::RValue::Select(call), top.is_some());
                                     } else {
                                         statements.push(
                                             ast::Assign::new(
@@ -959,6 +1148,7 @@ impl<'a> Lifter<'a> {
                                         ast::Select::VarArg(_) => unreachable!(),
                                     };
                                     top = Some((call, a));
+                                    self.leave_open();
                                     set_pending = true;
                                 }
                             }
@@ -969,27 +1159,33 @@ impl<'a> Lifter<'a> {
                     // source-level call. The aux slot id carries no meaning and its injected
                     // NOP is consumed by the LOP_NOP arm on the next iteration.
                     OpCode::LOP_CALL | OpCode::LOP_CALLFB => {
-                        let arguments = if b != 0 {
-                            (a + 1..a + b)
-                                .map(|r| self.register(r as _).into())
-                                .collect()
+                        let fastcall = fastcall_target.take_if(|(target, ..)| *target == pc);
+                        let (range, tail) = if b != 0 {
+                            ((a + 1).into()..(a + b).into(), None)
                         } else {
                             let top = take_top(&mut top, &mut pending_pcs, &mut consumed_pcs);
-                            (a + 1..top.1)
-                                .map(|r| self.register(r as _).into())
-                                .chain(std::iter::once(top.0))
-                                .collect()
+                            ((a + 1).into()..top.1.into(), Some(top.0))
                         };
-
-                        let mut call = ast::Call::new(self.register(a as _).into(), arguments);
-                        if let Some((_, builtin)) = fastcall_target.take_if(|(target, _)| *target == pc) {
+                        let callee = if fastcall.is_some() { self.late_callee(a, range.clone()) } else { None };
+                        let arguments = self.values(range, tail);
+                        self.need(a);
+                        let callee = callee.unwrap_or_else(|| self.value(a));
+                        let mut call = ast::Call::new(callee, arguments);
+                        if let Some((_, builtin, first)) = fastcall {
                             call.callee_after_arguments = true;
+                            call.first_argument_saved = first.is_some_and(|register| register < a);
                             call.builtin_fastcall = builtin.map(|builtin| (builtin, c));
+                        }
+                        self.note_operand_lines(&mut call.node_origin, pc);
+                        if self.restored.binary_search(&(pc as u32)).is_ok() {
+                            call = call.reconstructed(ast::call_origins::Kind::Inlined);
                         }
 
                         if c != 0 {
                             if c == 1 {
                                 statements.push(call.into());
+                            } else if c == 2 {
+                                self.define(&mut statements, a, ast::RValue::Select(call.into()), top.is_some());
                             } else {
                                 statements.push(
                                     ast::Assign::new(
@@ -1003,6 +1199,7 @@ impl<'a> Lifter<'a> {
                             }
                         } else {
                             top = Some((call.into(), a));
+                            self.leave_open();
                             set_pending = true;
                         }
                     }
@@ -1013,61 +1210,37 @@ impl<'a> Lifter<'a> {
                         statements.push(ast::Close { locals }.into());
                     }
                     OpCode::LOP_SETLIST => {
-                        let setlist = if c != 0 {
-                            ast::SetList::new(
-                                self.register(a as _),
-                                aux as usize,
-                                operand_registers(b, c)
-                                    .map(|r| self.register(r as _).into())
-                                    .collect(),
-                                None,
-                            )
+                        let object = self.register(a as _);
+                        let mut setlist = if c != 0 {
+                            ast::SetList::new(object, aux as usize, self.values(operand_registers(b, c), None), None)
                         } else {
                             let top = take_top(&mut top, &mut pending_pcs, &mut consumed_pcs);
-                            ast::SetList::new(
-                                self.register(a as _).clone(),
-                                aux as usize,
-                                (b..top.1).map(|r| self.register(r as _).into()).collect(),
-                                Some(top.0),
-                            )
+                            ast::SetList::new(object, aux as usize, self.values(b.into()..top.1.into(), None), Some(top.0))
                         };
+                        self.note_operand_lines(&mut setlist.node_origin, pc);
                         statements.push(setlist.into());
                     }
                     OpCode::LOP_CONCAT => {
-                        let operands = (b..=c)
-                            .map(|r| self.register(r as _))
-                            .rev()
-                            .collect::<Vec<_>>();
+                        let operands = self.values(b.into()..usize::from(c) + 1, None);
                         assert!(operands.len() >= 2);
-                        let mut operands = operands.into_iter();
+                        let mut operands = operands.into_iter().rev();
                         let right = operands.next().unwrap();
                         let left = operands.next().unwrap();
-                        let mut concat = ast::Binary::new(
-                            left.into(),
-                            right.into(),
-                            ast::BinaryOperation::Concat,
-                        );
-                        for r in operands {
-                            concat = ast::Binary::new(
-                                r.into(),
-                                concat.into(),
-                                ast::BinaryOperation::Concat,
-                            );
+                        let mut concat = ast::Binary::new(left, right, ast::BinaryOperation::Concat);
+                        for operand in operands {
+                            concat = ast::Binary::new(operand, concat.into(), ast::BinaryOperation::Concat);
                         }
-                        statements.push(
-                            ast::Assign::new(
-                                vec![self.register(a as _).into()],
-                                vec![concat.into()],
-                            )
-                            .into(),
-                        );
+                        if let Some(moves) = &mut self.moves { moves.depth += usize::from(c - b); }
+                        self.need(a);
+                        let value = self.reduced(concat.into());
+                        self.define(&mut statements, a, value, top.is_some());
                     }
                     OpCode::LOP_AND => statements.push(
                         ast::Assign::new(
                             vec![self.register(a as _).into()],
                             vec![ast::Binary::new(
-                                self.register(b as _).into(),
-                                self.register(c as _).into(),
+                                self.variable(b as _).into(),
+                                self.variable(c as _).into(),
                                 ast::BinaryOperation::And,
                             )
                             .into()],
@@ -1078,7 +1251,7 @@ impl<'a> Lifter<'a> {
                         ast::Assign::new(
                             vec![self.register(a as _).into()],
                             vec![ast::Binary::new(
-                                self.register(b as _).into(),
+                                self.variable(b as _).into(),
                                 self.constant(c as _).into(),
                                 ast::BinaryOperation::And,
                             )
@@ -1090,8 +1263,8 @@ impl<'a> Lifter<'a> {
                         ast::Assign::new(
                             vec![self.register(a as _).into()],
                             vec![ast::Binary::new(
-                                self.register(b as _).into(),
-                                self.register(c as _).into(),
+                                self.variable(b as _).into(),
+                                self.variable(c as _).into(),
                                 ast::BinaryOperation::Or,
                             )
                             .into()],
@@ -1102,7 +1275,7 @@ impl<'a> Lifter<'a> {
                         ast::Assign::new(
                             vec![self.register(a as _).into()],
                             vec![ast::Binary::new(
-                                self.register(b as _).into(),
+                                self.variable(b as _).into(),
                                 self.constant(c as _).into(),
                                 ast::BinaryOperation::Or,
                             )
@@ -1112,7 +1285,10 @@ impl<'a> Lifter<'a> {
                     ),
                     OpCode::LOP_GETVARARGS => {
                         let vararg = ast::VarArg {};
-                        if b != 0 {
+                        if b == 2 {
+                            self.need(a);
+                            self.define(&mut statements, a, ast::RValue::Select(vararg.into()), top.is_some());
+                        } else if b != 0 {
                             statements.push(
                                 ast::Assign::new(
                                     operand_registers(a, b)
@@ -1124,6 +1300,7 @@ impl<'a> Lifter<'a> {
                             );
                         } else {
                             top = Some((vararg.into(), a));
+                            self.leave_open();
                             set_pending = true;
                         }
                     }
@@ -1134,52 +1311,42 @@ impl<'a> Lifter<'a> {
                             OpCode::LOP_DIVRK => ast::BinaryOperation::Div,
                             _ => unreachable!(),
                         };
-                        let target = self.register(a as _);
+                        self.need(a);
+                        self.need(c);
                         let left = self.constant(b as _);
-                        let right = self.register(c as _);
-                        statements.push(
-                            ast::Assign::new(
-                                vec![target.into()],
-                                vec![ast::Binary::new(left.into(), right.into(), op).into()],
-                            )
-                            .into(),
-                        );
+                        if !is_inert(&left) && let Some(moves) = &mut self.moves { moves.takes_pending = false; }
+                        let right = self.value(c);
+                        let value = self.reduced(ast::Binary::new(left.into(), right, op).into());
+                        self.define(&mut statements, a, value, top.is_some());
                     }
                     OpCode::LOP_GETUDATAKS => {
                         // Userdata field read by constant string key; same shape as
                         // GETTABLEKS. The key index is the low 16 bits of aux.
-                        let target = self.register(a as _);
-                        let table = self.register(b as _);
+                        self.need(a);
+                        self.need(b);
+                        let table = self.value(b);
                         let key = self.constant((aux & 0xFFFF) as _);
-                        statements.push(
-                            ast::Assign::new(
-                                vec![target.into()],
-                                vec![ast::Index::new(table.into(), key.into()).into()],
-                            )
-                            .into(),
-                        );
+                        self.define(&mut statements, a, ast::Index::new(table, key.into()).into(), top.is_some());
                     }
                     OpCode::LOP_SETUDATAKS => {
                         // Userdata field write by constant string key; same shape as
                         // SETTABLEKS. The key index is the low 16 bits of aux.
-                        let value = self.register(a as _);
-                        let table = self.register(b as _);
+                        self.need(a);
+                        self.need(b);
+                        let value = self.value(a);
+                        let table = self.value(b);
                         let key = self.constant((aux & 0xFFFF) as _);
                         statements.push(
-                            ast::Assign::new(
-                                vec![ast::Index::new(table.into(), key.into()).into()],
-                                vec![value.into()],
-                            )
-                            .into(),
+                            ast::Assign::new(vec![ast::Index::new(table, key.into()).into()], vec![value]).into(),
                         );
                     }
                     OpCode::LOP_NEWCLASSMEMBER => {
                         // Experimental Luau Classes member registration, rendered as a field
                         // assignment `class[name] = value`. B is reserved; the member name is
                         // the full-aux constant string and the value is register C.
-                        let table = self.register(a as _);
+                        let table = self.variable(a as _);
                         let key = self.constant(aux as _);
-                        let value = self.register(c as _);
+                        let value = self.variable(c as _);
                         statements.push(
                             ast::Assign::new(
                                 vec![ast::Index::new(table.into(), key.into()).into()],
@@ -1197,29 +1364,20 @@ impl<'a> Lifter<'a> {
                         // whole proto (L2). Otherwise identical to LOADK. The injected
                         // aux NOP is consumed by the `LOP_NOP` arm next iteration.
                         let constant = self.constant(aux as _);
-                        let target = self.register(a as _);
-                        statements
-                            .push(ast::Assign::new(vec![target.into()], vec![constant.into()]).into());
+                        self.load(&mut statements, a, constant, top.is_some());
                     }
                     _ => unreachable!("{:?}", instruction),
                 },
                 Instruction::AD { op_code, a, d, aux } => match op_code {
                     OpCode::LOP_LOADK => {
                         let constant = self.constant(d as _);
-                        let target = self.register(a as _);
-                        let statement =
-                            ast::Assign::new(vec![target.into()], vec![constant.into()]);
-                        statements.push(statement.into());
+                        self.load(&mut statements, a, constant, top.is_some());
                     }
                     OpCode::LOP_LOADN => {
-                        let target = self.register(a as _);
-                        let statement = ast::Assign::new(vec![target.into()], vec![
-                            ast::Literal::Number(d as _).into(),
-                        ]);
-                        statements.push(statement.into());
+                        self.load(&mut statements, a, ast::Literal::Number(d as _), top.is_some());
                     }
                     OpCode::LOP_GETIMPORT => {
-                        let target = self.register(a as _);
+                        self.need(a);
                         let import_len = (aux >> 30) & 3;
                         assert!(import_len <= 3);
                         let mut import_expression: ast::RValue = ast::Global::new(
@@ -1242,11 +1400,10 @@ impl<'a> Lifter<'a> {
                             )
                             .into();
                         }
-                        let assign = ast::Assign::new(vec![target.into()], vec![import_expression]);
-                        statements.push(assign.into());
+                        self.define(&mut statements, a, import_expression, top.is_some());
                     }
                     OpCode::LOP_JUMPIFNOT => {
-                        let condition = self.register(a as _);
+                        let condition = self.variable(a as _);
                         let statement = ast::If::new(
                             condition.into(),
                             ast::Block::default(),
@@ -1265,7 +1422,7 @@ impl<'a> Lifter<'a> {
                         statements.push(statement.into());
                     }
                     OpCode::LOP_JUMPIF => {
-                        let condition = self.register(a as _);
+                        let condition = self.variable(a as _);
                         let statement = ast::If::new(
                             condition.into(),
                             ast::Block::default(),
@@ -1284,8 +1441,8 @@ impl<'a> Lifter<'a> {
                         statements.push(statement.into());
                     }
                     OpCode::LOP_JUMPIFNOTEQ => {
-                        let a = self.register(a as _);
-                        let aux = self.register(aux as _);
+                        let a = self.variable(a as _);
+                        let aux = self.variable(aux as _);
                         statements.push(
                             ast::If::new(
                                 ast::Binary::new(a.into(), aux.into(), ast::BinaryOperation::Equal)
@@ -1306,121 +1463,55 @@ impl<'a> Lifter<'a> {
                             BlockEdge::new(BranchType::Else),
                         ));
                     }
-                    OpCode::LOP_JUMPIFNOTLE => {
-                        let a = self.register(a as _);
-                        let aux = self.register(aux as _);
-                        statements.push(
-                            ast::If::new(
-                                ast::Binary::new(
-                                    a.into(),
-                                    aux.into(),
-                                    ast::BinaryOperation::LessThanOrEqual,
-                                )
-                                .into(),
-                                ast::Block::default(),
-                                ast::Block::default(),
-                            )
-                            .into(),
+                    OpCode::LOP_JUMPIFLE | OpCode::LOP_JUMPIFLT
+                    | OpCode::LOP_JUMPIFNOTLE | OpCode::LOP_JUMPIFNOTLT => {
+                        use ast::BinaryOperation as Relation;
+                        // Luau encodes a > b as b < a, but evaluates a
+                        // first. A late capture load after the right-hand
+                        // producer is still visible here, before SSA
+                        // replaces a read-only upvalue by a local.
+                        let reverse = matches!(
+                            &self.function_list[self.function.id].instructions[block_start..pc],
+                            [.., Instruction::BC { op_code: OpCode::LOP_LENGTH | OpCode::LOP_MINUS, a: value, .. },
+                                Instruction::BC { op_code: OpCode::LOP_GETUPVAL, a: read, .. }]
+                                if *read == a && u32::from(*value) == aux && value != read
                         );
-                        edges.push((
-                            self.block_to_node(block_start + index + 2),
-                            BlockEdge::new(BranchType::Then),
-                        ));
-                        edges.push((
-                            self.block_to_node(
-                                ((block_start + index + 1) as isize + d as isize) as usize,
-                            ),
-                            BlockEdge::new(BranchType::Else),
-                        ));
-                    }
-                    OpCode::LOP_JUMPIFNOTLT => {
-                        let a = self.register(a as _);
-                        let aux = self.register(aux as _);
-                        statements.push(
-                            ast::If::new(
-                                ast::Binary::new(
-                                    a.into(),
-                                    aux.into(),
-                                    ast::BinaryOperation::LessThan,
-                                )
-                                .into(),
-                                ast::Block::default(),
-                                ast::Block::default(),
-                            )
-                            .into(),
-                        );
-                        edges.push((
-                            self.block_to_node(block_start + index + 2),
-                            BlockEdge::new(BranchType::Then),
-                        ));
-                        edges.push((
-                            self.block_to_node(
-                                ((block_start + index + 1) as isize + d as isize) as usize,
-                            ),
-                            BlockEdge::new(BranchType::Else),
-                        ));
+                        let mut left = self.variable(a as _);
+                        let mut right = self.variable(aux as _);
+                        if reverse {
+                            std::mem::swap(&mut left, &mut right);
+                        }
+                        let inclusive = matches!(op_code, OpCode::LOP_JUMPIFLE | OpCode::LOP_JUMPIFNOTLE);
+                        let relation = match (reverse, inclusive) {
+                            (false, false) => Relation::LessThan,
+                            (false, true) => Relation::LessThanOrEqual,
+                            (true, false) => Relation::GreaterThan,
+                            (true, true) => Relation::GreaterThanOrEqual,
+                        };
+                        statements.push(ast::If::new(
+                            ast::Binary::new(left.into(), right.into(), relation).into(),
+                            ast::Block::default(),
+                            ast::Block::default(),
+                        ).into());
+                        let taken = ((pc + 1) as isize + d as isize) as usize;
+                        let fallthrough = pc + 2;
+                        // Change edge order, never complement a comparison.
+                        // In particular, NaN is neither < nor >=.
+                        let (yes, no) = if matches!(op_code, OpCode::LOP_JUMPIFNOTLE | OpCode::LOP_JUMPIFNOTLT) {
+                            (fallthrough, taken)
+                        } else {
+                            (taken, fallthrough)
+                        };
+                        edges.push((self.block_to_node(yes), BlockEdge::new(BranchType::Then)));
+                        edges.push((self.block_to_node(no), BlockEdge::new(BranchType::Else)));
                     }
                     OpCode::LOP_JUMPIFEQ => {
-                        let a = self.register(a as _);
-                        let aux = self.register(aux as _);
+                        let a = self.variable(a as _);
+                        let aux = self.variable(aux as _);
                         statements.push(
                             ast::If::new(
                                 ast::Binary::new(a.into(), aux.into(), ast::BinaryOperation::Equal)
                                     .into(),
-                                ast::Block::default(),
-                                ast::Block::default(),
-                            )
-                            .into(),
-                        );
-                        edges.push((
-                            self.block_to_node(
-                                ((block_start + index + 1) as isize + d as isize) as usize,
-                            ),
-                            BlockEdge::new(BranchType::Then),
-                        ));
-                        edges.push((
-                            self.block_to_node(block_start + index + 2),
-                            BlockEdge::new(BranchType::Else),
-                        ));
-                    }
-                    OpCode::LOP_JUMPIFLE => {
-                        let a = self.register(a as _);
-                        let aux = self.register(aux as _);
-                        statements.push(
-                            ast::If::new(
-                                ast::Binary::new(
-                                    a.into(),
-                                    aux.into(),
-                                    ast::BinaryOperation::LessThanOrEqual,
-                                )
-                                .into(),
-                                ast::Block::default(),
-                                ast::Block::default(),
-                            )
-                            .into(),
-                        );
-                        edges.push((
-                            self.block_to_node(
-                                ((block_start + index + 1) as isize + d as isize) as usize,
-                            ),
-                            BlockEdge::new(BranchType::Then),
-                        ));
-                        edges.push((
-                            self.block_to_node(block_start + index + 2),
-                            BlockEdge::new(BranchType::Else),
-                        ));
-                    }
-                    OpCode::LOP_JUMPIFLT => {
-                        let a = self.register(a as _);
-                        let aux = self.register(aux as _);
-                        statements.push(
-                            ast::If::new(
-                                ast::Binary::new(
-                                    a.into(),
-                                    aux.into(),
-                                    ast::BinaryOperation::LessThan,
-                                )
-                                .into(),
                                 ast::Block::default(),
                                 ast::Block::default(),
                             )
@@ -1446,7 +1537,7 @@ impl<'a> Lifter<'a> {
                         ));
                     }
                     OpCode::LOP_JUMPXEQKNIL => {
-                        let a = self.register(a as _);
+                        let a = self.variable(a as _);
                         statements.push(
                             ast::If::new(
                                 ast::Binary::new(
@@ -1485,7 +1576,7 @@ impl<'a> Lifter<'a> {
                         }
                     }
                     OpCode::LOP_JUMPXEQKB => {
-                        let a = self.register(a as _);
+                        let a = self.variable(a as _);
                         let literal = if aux & 1 != 0 {
                             ast::Literal::Boolean(true)
                         } else {
@@ -1529,7 +1620,7 @@ impl<'a> Lifter<'a> {
                         }
                     }
                     OpCode::LOP_JUMPXEQKN | OpCode::LOP_JUMPXEQKS => {
-                        let a = self.register(a as _);
+                        let a = self.variable(a as _);
                         let literal = self.constant((aux & ((1 << 24) - 1)) as _);
                         statements.push(
                             ast::If::new(
@@ -1593,7 +1684,7 @@ impl<'a> Lifter<'a> {
                         let loop_node = (pc + 1..exit.min(instructions.len()))
                             .find(|&at| matches!(instructions[at],
                                 Instruction::AD { op_code: OpCode::LOP_FORNLOOP, a: loop_a, .. } if loop_a == a))
-                            .and_then(|loop_pc| self.blocks.get(&loop_pc).copied())
+                            .and_then(|loop_pc| self.blocks[loop_pc])
                             .expect("FORNPREP: no FORNLOOP on its registers before its exit");
                         // The compiler can thread FORNLOOP's backedge through
                         // an empty `break` body, even when the step is dead.
@@ -1709,7 +1800,8 @@ impl<'a> Lifter<'a> {
                     OpCode::LOP_DUPTABLE => {
                         // Loader templates contain actual zero-valued fields,
                         // observable even if no SETTABLE ever follows DUPTABLE.
-                        let template = self.template_to_rvalue(d as usize);
+                        let template = constructors::template(&self.function_list[self.function.id].constants, self.string_table, d as usize)
+                            .expect("validated table template").into();
                         statements.push(
                             ast::Assign::new(vec![self.register(a as _).into()], vec![template])
                                 .into(),
@@ -1732,16 +1824,6 @@ impl<'a> Lifter<'a> {
                             },
                             _ => unreachable!(),
                         };
-                        let func_name_index = self.function_list[func_index].function_name;
-                        let func_name = if func_name_index == 0 {
-                            None
-                        } else {
-                            Some(
-                                String::from_utf8_lossy(&self.string_table[func_name_index - 1])
-                                    .into_owned(),
-                            )
-                        };
-
                         let func = &self.function_list[func_index];
                         let mut upvalues_passed = Vec::with_capacity(func.num_upvalues.into());
                         for _ in 0..func.num_upvalues {
@@ -1765,32 +1847,19 @@ impl<'a> Lifter<'a> {
                             upvalues_passed.push(local);
                         }
 
-                        let function = Arc::<Mutex<ast::Function>>::default();
-                        let child_function_id = self.static_function_id.as_ref().map(|parent_id| {
-                            format!("{parent_id}/p{}@pc{constructor_pc}:p{func_index}", self.function.id)
-                        });
-                        self.child_functions.push((
-                            ByAddress(function.clone()),
-                            func_index,
-                            child_function_id.clone(),
-                        ));
-                        {
-                            let mut lifted_function = function.lock();
-                            lifted_function.bytecode_proto_id = Some(func_index);
-                            lifted_function.closure_constant =
-                                (op_code == OpCode::LOP_DUPCLOSURE).then_some(d as usize);
-                            lifted_function.bytecode_function_id = child_function_id;
-                            lifted_function.retain_for_reconstruction =
-                                crate::reconstruction_candidates::retain(func, func_name.as_deref());
-                            lifted_function.native =
-                                func.flags & crate::deserializer::function::LPF_NATIVE_FUNCTION != 0;
-                            lifted_function.name = func_name;
-                        }
+                        let child = constructors::Site {
+                            parent: self.function.id,
+                            pc: constructor_pc,
+                            child: func_index,
+                            constant: (op_code == OpCode::LOP_DUPCLOSURE).then_some(d as usize),
+                        }.instantiate(func, self.string_table, self.static_function_id.as_deref());
+                        let function = child.0.clone();
+                        self.child_functions.push(child);
                         statements.push(
                             ast::Assign::new(vec![dest_local.into()], vec![
                                 ast::Closure {
                                     node_origin: Default::default(),
-                                    function: ByAddress(function),
+                                    function,
                                     upvalues: upvalues_passed,
                                 }
                                 .into(),
@@ -1822,10 +1891,17 @@ impl<'a> Lifter<'a> {
                         );
                     }
                 },
+                _ => unimplemented!("{:?}", instruction),
             }
+            lifted_before = self.finish_statement(&mut statements, lifted_before);
             if !self.source_lines.is_empty() {
                 let next_pc = iter.clone().next().map_or(block_end + 1, |(index, _)| block_start + index);
                 let lines = ast::source_lines::SourceLines::of(self.source_lines[pc..next_pc].iter().copied().flatten());
+                if let Some(moves) = &mut self.moves && moves.deferred {
+                    let pending = moves.pending.last_mut().unwrap();
+                    pending.lines = lines;
+                    ast::source_lines::seed_value(&mut pending.value, lines);
+                }
                 for statement in &mut statements[lifted_before..] {
                     ast::source_lines::seed_statement(statement, lines);
                 }
@@ -1837,16 +1913,56 @@ impl<'a> Lifter<'a> {
                 statement_pcs.resize(statements.len(), pc);
                 debug_assert!(statement_pcs.len() >= lifted_before);
             }
-            if trace_origins && (statements.len() != lifted_before || set_pending) {
+            let moved = if trace_origins {
+                self.moves.as_mut().and_then(|moves| moves.origins.as_deref_mut()).and_then(|trace| {
+                    statement_origins.append(&mut trace.placed);
+                    consumed_pcs.append(&mut trace.inputs);
+                    trace.writing.take()
+                })
+            } else { None };
+            if trace_origins && (statements.len() != lifted_before || set_pending || moved.is_some()) {
                 let next_pc = iter.clone().next().map_or(block_end + 1, |(index, _)| block_start + index);
                 consumed_pcs.extend((pc..next_pc).filter(|&at| at == pc || !matches!(
                     self.function_list[self.function.id].instructions[at], Instruction::BC { op_code: OpCode::LOP_NOP, .. })));
                 consumed_pcs.sort_unstable();
                 consumed_pcs.dedup();
                 if set_pending { pending_pcs = consumed_pcs.clone(); }
-                statement_origins.resize(statements.len(), consumed_pcs);
+                if let Some(register) = moved {
+                    let trace = self.moves.as_mut().unwrap().origins.as_mut().unwrap();
+                    let previous = trace.values.insert(register, consumed_pcs);
+                    debug_assert!(previous.is_none() && statements.len() == lifted_before);
+                } else {
+                    statement_origins.resize(statements.len(), consumed_pcs);
+                }
             }
+            self.write_in_versions(&mut statements);
             if stop { break; }
+        }
+
+        let lifted = statements.len();
+        self.settle(&mut statements, lifted);
+        if let Some(moves) = &mut self.moves { moves.place(moves.versions.len(), statements.len()); }
+        self.write_in_versions(&mut statements);
+        if let Some(moves) = &mut self.moves {
+            let node = self.current_node.unwrap();
+            if let Some(straight) = &mut moves.straight {
+                for (_, read) in &moves.versions[moves.written.1..] { straight.moved(read.as_ref()); }
+            }
+            moves.placed = 0;
+            moves.named = [0; 8];
+            if let Some(trace) = &mut moves.origins {
+                statement_origins.append(&mut trace.placed);
+                debug_assert!(trace.values.is_empty() && trace.inputs.is_empty());
+                debug_assert_eq!(statement_origins.len(), statements.len());
+            }
+            debug_assert!(moves.literals.is_empty() && moves.copies.is_empty());
+            if self.function.moved_versions.len() <= node.index() {
+                let nodes = self.function.graph().node_count();
+                self.function.moved_versions.resize(nodes, Vec::new());
+                self.function.moved_temporaries.resize(nodes, 0);
+            }
+            self.function.moved_versions[node.index()] = std::mem::take(&mut moves.versions);
+            self.function.moved_temporaries[node.index()] = std::mem::take(&mut moves.moved);
         }
 
         let last_index = iter
@@ -1874,6 +1990,218 @@ impl<'a> Lifter<'a> {
         (statements, edges, statement_pcs, statement_origins)
     }
 
+    /// Write what stands of a single block in versions.
+    fn write_in_versions(&mut self, statements: &mut [ast::Statement]) {
+        let Some(moves) = &mut self.moves else { return };
+        let Some(straight) = &mut moves.straight else { return };
+        for (index, statement) in statements.iter_mut().enumerate().skip(moves.written.0) {
+            while let Some((_, read)) = moves.versions[..moves.placed].get(moves.written.1).filter(|moved| moved.0 <= index) {
+                straight.moved(read.as_ref());
+                moves.written.1 += 1;
+            }
+            straight.statement(statement);
+        }
+        moves.written.0 = statements.len();
+    }
+
+    fn note_operand_lines(&mut self, origin: &mut ast::node_origins::Origin, pc: usize) {
+        for (operand, line) in self.operand_lines.remove(&pc).unwrap_or_default() { origin.add_part(operand, line); }
+    }
+
+    fn start_statement(&mut self, pc: usize) {
+        let Some(moves) = &mut self.moves else { return };
+        moves.plan.advance(pc);
+        moves.taken = 0;
+        moves.closed = true;
+        moves.depth = 1;
+        moves.unnamed.clear();
+        moves.deferred = false;
+        moves.takes_pending = !moves.pending.is_empty() && moves.plan.takes_pending();
+    }
+
+    /// Put the values that did not move in front of the statement lifted to
+    /// `at`, if one was. Returns where it is now.
+    fn finish_statement(&mut self, statements: &mut Vec<ast::Statement>, at: usize) -> usize {
+        if self.moves.is_none() || statements.len() == at { return at; }
+        let at = self.settle(statements, at);
+        let Some(moves) = &mut self.moves else { unreachable!() };
+        moves.place(moves.versions.len(), at);
+        while let Some(local) = moves.unnamed.pop() { moves.name(local); }
+        at
+    }
+
+    /// Lift every pending value to a statement, the first to index `at`.
+    /// Returns the index after the last.
+    fn settle(&mut self, statements: &mut Vec<ast::Statement>, mut at: usize) -> usize {
+        let Some(moves) = &mut self.moves else { return at };
+        if moves.pending.is_empty() { return at; }
+        for (lifted, pending) in std::mem::take(&mut moves.pending).into_iter().enumerate() {
+            let target = self.register(pending.register.into());
+            let mut statement = ast::Assign::new(vec![target.into()], vec![pending.value]).into();
+            if !self.source_lines.is_empty() { ast::source_lines::seed_statement(&mut statement, pending.lines); }
+            statements.insert(at, statement);
+            let Some(moves) = &mut self.moves else { unreachable!() };
+            if let Some(trace) = &mut moves.origins { trace.flush(pending.register); }
+            // The statement has its version.
+            moves.versions.remove(pending.versions - lifted - 1);
+            moves.place(pending.versions - lifted - 1, at);
+            at += 1;
+        }
+        at
+    }
+
+    /// Mint the register's local: the instructions name them in this order.
+    fn need(&mut self, register: u8) {
+        if self.register_map.get(usize::from(register)).is_none_or(Option::is_none) { self.register(register.into()); }
+    }
+
+    /// An operand that stays a local.
+    fn variable(&mut self, register: usize) -> ast::RcLocal {
+        match &mut self.moves {
+            Some(moves) if !moves.copies.is_empty() => {
+                let register = moves.copied(register as u8);
+                self.register(register.into())
+            }
+            _ => self.register(register),
+        }
+    }
+
+    /// An operand of the statement being lifted: the pending value if that is
+    /// the last one. Take the operands in reverse order of evaluation.
+    fn value(&mut self, register: u8) -> ast::RValue {
+        let Some(moves) = &mut self.moves else { return self.register(register.into()).into() };
+        if let Some(literal) = moves.literals.iter().position(|literal| literal.0 == register) {
+            moves.taken += 1;
+            moves.moved += 1;
+            if let Some(trace) = &mut moves.origins { trace.read(register); }
+            return moves.literals.swap_remove(literal).1.into();
+        }
+        if moves.takes_pending && moves.pending.last().is_some_and(|pending| pending.register == register) {
+            if let Some(trace) = &mut moves.origins { trace.read(register); }
+            let pending = moves.pending.pop().unwrap();
+            moves.taken += 1;
+            moves.moved += 1;
+            moves.depth = moves.depth.max(pending.depth);
+            return pending.value;
+        }
+        let register = moves.copied(register);
+        moves.closed &= moves.plan.is_closed(register);
+        if !moves.is_named(register.into()) { moves.unnamed.push(register.into()); }
+        self.register(register.into()).into()
+    }
+
+    /// The operands in `range`, and the open values after them.
+    fn values(&mut self, range: std::ops::Range<usize>, open: Option<ast::RValue>) -> Vec<ast::RValue> {
+        for register in range.clone() { self.need(register as u8); }
+        if let (Some(moves), Some(_)) = (&mut self.moves, &open) {
+            moves.closed &= moves.open.0;
+            moves.depth = moves.depth.max(moves.open.1);
+        }
+        let mut values = Vec::with_capacity(range.len() + usize::from(open.is_some()));
+        values.extend(open);
+        values.extend(range.rev().map(|register| self.value(register as u8)));
+        values.reverse();
+        values
+    }
+
+    /// The function of a call that loads it after its arguments.
+    fn late_callee(&mut self, register: u8, arguments: std::ops::Range<usize>) -> Option<ast::RValue> {
+        fn is_import(value: &ast::RValue) -> bool {
+            match value {
+                ast::RValue::Global(_) => true,
+                ast::RValue::Index(index) => {
+                    matches!(*index.right, ast::RValue::Literal(ast::Literal::String(_))) && is_import(&index.left)
+                }
+                _ => false,
+            }
+        }
+        let moves = self.moves.as_ref().filter(|moves| moves.takes_pending)?;
+        let import = is_import(&moves.pending.last().filter(|pending| pending.register == register)?.value);
+        for argument in arguments { self.need(argument as u8); }
+        let callee = self.value(register);
+        // The inliner only moves the arguments past an import.
+        if let Some(moves) = &mut self.moves { moves.takes_pending = import; }
+        Some(callee)
+    }
+
+    /// Reduced once per value taken, as the inliner does.
+    fn reduced(&self, mut value: ast::RValue) -> ast::RValue {
+        for _ in 0..self.moves.as_ref().map_or(0, |moves| moves.taken) { value = value.reduce(); }
+        value
+    }
+
+    fn leave_open(&mut self) {
+        if let Some(moves) = &mut self.moves {
+            moves.open = (moves.closed && moves.unnamed.is_empty(), moves.depth + 1);
+        }
+    }
+
+    fn assign(&mut self, statements: &mut Vec<ast::Statement>, register: u8, value: ast::RValue) {
+        let target = self.register(register.into());
+        statements.push(ast::Assign::new(vec![target.into()], vec![value]).into());
+    }
+
+    /// Assign `value`, or keep it for the one statement that reads `register`.
+    fn define(&mut self, statements: &mut Vec<ast::Statement>, register: u8, value: ast::RValue, open: bool) {
+        let Some(moves) = self.moves.as_mut().filter(|moves| !open && moves.closed && moves.depth < MAX_MOVED_DEPTH
+            && moves.plan.reader(register).is_some() && !matches!(value, ast::RValue::Literal(_))
+            && !ast::inline_temps::is_service_or_require_handle(&value))
+        else {
+            return self.assign(statements, register, value);
+        };
+        while let Some(local) = moves.unnamed.pop() {
+            moves.versions.push((0, Some(match local.checked_sub(256) {
+                Some(slot) => self.upvalues[usize::from(slot)].clone(),
+                None => self.register_map[usize::from(local)].clone().unwrap(),
+            })));
+            moves.name(local);
+        }
+        moves.versions.push((0, None));
+        if let Some(trace) = &mut moves.origins { trace.writing = Some(register); }
+        moves.deferred = true;
+        moves.pending.push(Pending {
+            register, value, depth: moves.depth + 1, lines: Default::default(), versions: moves.versions.len(),
+        });
+    }
+
+    fn load(&mut self, statements: &mut Vec<ast::Statement>, register: u8, literal: ast::Literal, open: bool) {
+        self.need(register);
+        let instructions = &self.function_list[self.function.id].instructions;
+        if let Some(moves) = self.moves.as_mut().filter(|_| !open && is_inert(&literal))
+            && let Some(reader) = moves.plan.reader(register)
+            // The capture analysis looks for variables declared nil.
+            && !(matches!(literal, ast::Literal::Nil)
+                && matches!(instructions[reader], Instruction::BC { op_code: OpCode::LOP_SETUPVAL, .. }))
+            && moves.plan.may_wait(instructions, register, reader, None, statements.is_empty())
+        {
+            moves.versions.push((0, None));
+            if let Some(trace) = &mut moves.origins { trace.writing = Some(register); }
+            moves.literals.push((register, literal));
+            return;
+        }
+        self.assign(statements, register, literal.into());
+    }
+
+    /// Whether the one reader of the copy `register` will read `source` instead.
+    fn wait_to_copy(&mut self, register: u8, source: u8, first: bool, open: bool) -> bool {
+        let Some(moves) = self.moves.as_mut().filter(|_| !open) else { return false };
+        let instructions = &self.function_list[self.function.id].instructions;
+        if register == source || moves.plan.is_captured(source)
+            || !moves.plan.reader(register)
+                .is_some_and(|reader| moves.plan.may_wait(instructions, register, reader, Some(source), first))
+        {
+            return false;
+        }
+        if !moves.is_named(source.into()) {
+            moves.versions.push((0, self.register_map[usize::from(source)].clone()));
+            moves.name(source.into());
+        }
+        moves.versions.push((0, None));
+        if let Some(trace) = &mut moves.origins { trace.writing = Some(register); }
+        moves.copies.push((register, source));
+        true
+    }
+
     fn register(&mut self, index: usize) -> ast::RcLocal {
         if index >= self.register_map.len() {
             // Keep direct Lifter callers compatible with the old sparse map;
@@ -1898,90 +2226,16 @@ impl<'a> Lifter<'a> {
     }
 
     fn constant(&self, index: usize) -> ast::Literal {
-        // Numeric conversions are copies, and each string use must own its
-        // bytes anyway. Caching a Literal adds a hash lookup and duplicates the
-        // first string allocation without sharing any subsequent AST storage.
-        match self.function_list[self.function.id]
-            .constants
-            .get(index)
-            .unwrap()
-        {
-            BytecodeConstant::Nil => ast::Literal::Nil,
-            BytecodeConstant::Boolean(v) => ast::Literal::Boolean(*v),
-            BytecodeConstant::Number(v) => ast::Literal::Number(*v),
-            BytecodeConstant::String(v) => {
-                // A string-constant index of 0 is the "no string" sentinel (the
-                // same `== 0` convention the function-name path uses). `v - 1` would
-                // underflow and `string_table[usize::MAX]` panic the whole proto
-                // (L6); decode it as the empty string instead.
-                #[cfg(feature = "byte-storage-trace")]
-                {
-                    // GETGLOBAL/SETGLOBAL/GETIMPORT and NAMECALL move this
-                    // buffer into their final name type without another copy.
-                    // Count their initial materialization here exactly once.
-                    let length = if *v == 0 { 0 } else { self.string_table[*v - 1].len() };
-                    ast::telemetry::count("byte_lift_string_copy_calls", 1);
-                    ast::telemetry::count("byte_lift_string_copy_bytes", length as u64);
-                    ast::telemetry::count("byte_lift_string_copy_nonempty", u64::from(length != 0));
-                }
-                if *v == 0 {
-                    ast::Literal::String(Vec::new())
-                } else {
-                    ast::Literal::String(self.string_table[*v - 1].to_vec())
-                }
-            }
-            BytecodeConstant::Vector(x, y, z, _) => ast::Literal::Vector(*x, *y, *z),
-            BytecodeConstant::VectorD(x, y, z, _) => ast::Literal::VectorD(*x, *y, *z),
-            BytecodeConstant::Integer(v) => ast::Literal::Integer(*v),
-            _ => unimplemented!(),
-        }
+        scalar_literal(&self.function_list[self.function.id].constants[index], self.string_table)
+            .expect("validated scalar literal")
     }
 
-    /// The table a DUPTABLE copies, as a constructor. The loader builds
-    /// constants in order, so a template entry reads the constants before it:
-    /// one naming a later constant reads nil, as `{field = nil}` spells (the
-    /// field stays out, as in the source). Luau only ever bakes scalar
-    /// constants into a template; a nested table or a closure would be shared
-    /// by every copy, which no constructor spells, so such bytecode is refused.
-    fn template_to_rvalue(&self, index: usize) -> ast::RValue {
-        let constants = &self.function_list[self.function.id].constants;
-        let scalar = |at: usize| matches!(constants.get(at), Some(BytecodeConstant::Boolean(_)
-            | BytecodeConstant::Number(_) | BytecodeConstant::Integer(_) | BytecodeConstant::String(_)
-            | BytecodeConstant::Vector(..) | BytecodeConstant::VectorD(..)));
-        let key = |at: usize| -> ast::RValue {
-            assert!(at < index && scalar(at), "DUPTABLE template key {at} is not an earlier scalar constant");
-            self.constant(at).into()
-        };
-        let entries: Vec<(Option<ast::RValue>, ast::RValue)> = match constants.get(index) {
-            Some(BytecodeConstant::TableWithConstants(pairs)) => pairs
-                .iter()
-                .map(|&(at, value)| {
-                    let value = match usize::try_from(value) {
-                        Err(_) => ast::Literal::Number(0.0).into(),
-                        Ok(value) if value >= index || matches!(constants.get(value), Some(BytecodeConstant::Nil)) => {
-                            ast::Literal::Nil.into()
-                        }
-                        Ok(value) => {
-                            assert!(scalar(value), "DUPTABLE template value {value} is not a scalar constant");
-                            self.constant(value).into()
-                        }
-                    };
-                    (Some(key(at)), value)
-                })
-                .collect(),
-            Some(BytecodeConstant::Table(keys)) => {
-                keys.iter().map(|&at| (Some(key(at)), ast::Literal::Number(0.0).into())).collect()
-            }
-            _ => panic!("DUPTABLE constant {index} is not a table template"),
-        };
-        let keys = u32::try_from(entries.len()).unwrap_or(u32::MAX);
-        let mut table = ast::Table::new(entries);
-        table.2 = ast::TableShape::Template { keys };
-        table.into()
+    fn start_block(&mut self, insn_index: usize) {
+        if self.blocks[insn_index].is_none() { self.blocks[insn_index] = Some(self.function.new_block()); }
     }
 
     fn block_to_node(&self, insn_index: usize) -> NodeIndex {
-        *self.blocks.get(&insn_index).unwrap()
+        self.blocks[insn_index].unwrap()
     }
 
     fn is_terminator(instruction: Instruction) -> bool {
@@ -2033,6 +2287,16 @@ pub(crate) fn loop_jump_target(instructions: &[Instruction], pc: usize, offset: 
     }
 }
 
+/// Whether the inliner moves a call past `literal`: not one that prints as a
+/// library member (`math.pi`).
+fn is_inert(literal: &ast::Literal) -> bool {
+    match literal {
+        ast::Literal::Number(number) => number.is_finite() && number.abs() != std::f64::consts::PI,
+        ast::Literal::Vector(..) | ast::Literal::VectorD(..) => false,
+        _ => true,
+    }
+}
+
 /// The `encoded - 1` registers from `first`, for an operand that counts one
 /// more than its values (Luau's `B` and `C`). Widened first: `R254` alone is
 /// `254 + 2 - 1`, past `u8` before the subtraction.
@@ -2040,3 +2304,425 @@ fn operand_registers(first: u8, encoded: u8) -> std::ops::Range<usize> {
     usize::from(first)..usize::from(first) + usize::from(encoded) - 1
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{Instruction, Lifter, OpCode};
+
+    fn prototype(parameters: u8, instructions: Vec<Instruction>) -> super::BytecodeFunction {
+        super::BytecodeFunction { max_stack_size: 8, num_parameters: parameters, num_upvalues: 0,
+            is_vararg: false, flags: 0, instructions, constants: vec![], functions: vec![], line_defined: 0,
+            function_name: 0, line_gap_log2: None, line_info_delta: None, abs_line_info_delta: None,
+            has_debug_info: false, debug_locals: vec![], debug_upvalue_name_indices: vec![], type_info: None }
+    }
+
+    fn instruction(op_code: OpCode, a: u8, b: u8, c: u8) -> Instruction {
+        Instruction::BC { op_code, a, b, c, aux: 0 }
+    }
+
+    /// `R254` alone (`A = 254`, `C = 2`) must not overflow while counting.
+    #[test]
+    fn operand_registers_reach_the_last_register() {
+        assert_eq!(super::operand_registers(254, 2), 254..255);
+        assert_eq!(super::operand_registers(0, 1), 0..0);
+    }
+
+    #[test]
+    fn builtin_identity_comes_from_the_matching_fastcall_only() {
+        for opcode in [OpCode::LOP_FASTCALL, OpCode::LOP_FASTCALL1, OpCode::LOP_FASTCALL2,
+            OpCode::LOP_FASTCALL2K, OpCode::LOP_FASTCALL3, OpCode::LOP_FASTPCALL]
+        {
+            for builtin in [40, 44, 54, 55] {
+                let register = if opcode == OpCode::LOP_FASTPCALL { builtin } else { 0 };
+                let mut proto = prototype(64, vec![
+                    instruction(opcode, builtin, 0, 1),
+                    instruction(OpCode::LOP_MOVE, register, register + 1, 0),
+                    instruction(OpCode::LOP_CALL, register, 1, 1),
+                    instruction(OpCode::LOP_CALL, register, 1, 1),
+                    instruction(OpCode::LOP_RETURN, 0, 1, 0),
+                ]);
+                proto.max_stack_size = 64;
+                let function = Lifter::lift(&vec![proto], &[], 14, 0, None, &[], false, None).0;
+                let calls = function.graph().node_weights().flat_map(|block| block.iter())
+                    .filter_map(|statement| statement.as_call()).collect::<Vec<_>>();
+                assert_eq!(calls.len(), 2);
+                assert!(calls[0].callee_after_arguments);
+                assert_eq!(calls[0].builtin_fastcall, (opcode != OpCode::LOP_FASTPCALL).then_some((builtin, 1)));
+                assert!(!calls[1].callee_after_arguments);
+                assert_eq!(calls[1].builtin_fastcall, None);
+            }
+        }
+    }
+
+    #[test]
+    fn register_ids_follow_first_use_in_reverse_block_order() {
+        let ad = |op_code, a, d| Instruction::AD { op_code, a, d, aux: 0 };
+        let mut proto = prototype(1, vec![
+            ad(OpCode::LOP_JUMPIF, 0, 2),
+            ad(OpCode::LOP_LOADN, 254, 1),
+            ad(OpCode::LOP_JUMP, 0, 2),
+            ad(OpCode::LOP_LOADN, 4, 2),
+            ad(OpCode::LOP_LOADN, 4, 3),
+            instruction(OpCode::LOP_RETURN, 0, 2, 0),
+        ]);
+        // Cover both the full declared range and direct callers with an
+        // undersized stack. Neither may eagerly mint IDs for unused slots.
+        for stack_size in [255, 1, 0] {
+            proto.max_stack_size = stack_size;
+            let base = ast::current_local_id();
+            let protos = vec![proto];
+            let (function, _, _) = Lifter::lift(&protos, &vec![], 9, 0,
+                Some("root:p0".into()), &[], true, None);
+            let trace = function.provenance.as_ref().unwrap();
+            let registers = trace.registers.values()
+                .map(|register| (register.slot, register.id - base)).collect::<Vec<_>>();
+            assert_eq!(registers, vec![(0, 0), (4, 1), (254, 2)]);
+            assert_eq!(ast::current_local_id() - base, 3);
+            let mut protos = protos;
+            proto = protos.pop().unwrap();
+        }
+    }
+
+    #[test]
+    fn lifted_string_literals_own_arbitrary_bytes_after_input_is_dropped() {
+        let function = {
+            let input = vec![0, 0xff, 0x80, b'a', b'\n'];
+            let mut proto = prototype(0, vec![
+                Instruction::AD { op_code: OpCode::LOP_LOADK, a: 0, d: 0, aux: 0 },
+                instruction(OpCode::LOP_RETURN, 0, 2, 0),
+            ]);
+            proto.constants = vec![super::BytecodeConstant::String(1)];
+            Lifter::lift(&vec![proto], &[input.as_slice()], 9, 0, None, &[], false, None).0
+        };
+        let literals = function.graph().node_weights().flat_map(|block| block.iter())
+            .filter_map(|statement| statement.as_return())
+            .flat_map(|returned| returned.values.iter())
+            .filter_map(|value| value.as_literal().and_then(ast::Literal::as_string))
+            .collect::<Vec<_>>();
+        assert_eq!(literals, vec![&vec![0, 0xff, 0x80, b'a', b'\n']]);
+    }
+
+    #[test]
+    fn repeated_constants_preserve_bits_and_template_defaults() {
+        use super::BytecodeConstant as C;
+        use ast::Literal as L;
+        let nan = f64::from_bits(0x7ff8_0000_0000_1234);
+        let mut proto = prototype(0, vec![]);
+        proto.constants = vec![
+            C::Nil, C::Boolean(true), C::Number(nan), C::Number(f64::INFINITY),
+            C::Number(f64::NEG_INFINITY), C::Number(-0.0), C::String(0), C::String(1),
+            C::Vector(1.0, 2.0, 3.0, 99.0), C::VectorD(1.0000000000001, 2.0, 3.0, 99.0),
+            C::Integer(i64::MIN), C::Table(vec![7]),
+            // A value the loader has not built yet (itself, past the pool) or
+            // a nil one reads nil.
+            C::TableWithConstants(vec![(7, 2), (6, -1), (1, 99), (8, 0), (5, 12)]),
+        ];
+        // Repeated loads exercise both the former cold-cache and warm-cache
+        // behavior, with every non-table literal and both table encodings.
+        for _ in 0..2 {
+            for index in 0..proto.constants.len() {
+                proto.instructions.push(Instruction::AD {
+                    op_code: if index < 11 { OpCode::LOP_LOADK } else { OpCode::LOP_DUPTABLE },
+                    a: 0, d: index as i16, aux: 0,
+                });
+            }
+        }
+        proto.instructions.push(instruction(OpCode::LOP_RETURN, 0, 2, 0));
+        let (function, _, _) = Lifter::lift(&vec![proto], &[b"value"],
+            13, 0, None, &[], false, None);
+        let values = function.graph().node_weights().flat_map(|block| block.iter())
+            .filter_map(|statement| statement.as_assign().map(|assign| &assign.right[0]))
+            .collect::<Vec<_>>();
+        assert_eq!(values.len(), 26);
+        let expected = [L::Nil, L::Boolean(true), L::Number(nan), L::Number(f64::INFINITY),
+            L::Number(f64::NEG_INFINITY), L::Number(-0.0), L::String(vec![]),
+            L::String(b"value".to_vec()), L::Vector(1.0, 2.0, 3.0),
+            L::VectorD(1.0000000000001, 2.0, 3.0), L::Integer(i64::MIN)];
+        for loaded in values.chunks_exact(13) {
+            for (value, expected) in loaded.iter().zip(&expected) {
+                match (value.as_literal().unwrap(), expected) {
+                    (L::Number(actual), L::Number(expected)) => assert_eq!(actual.to_bits(), expected.to_bits()),
+                    (actual, expected) => assert_eq!(actual, expected),
+                }
+            }
+            let plain = ast::Table(vec![
+                (Some(L::String(b"value".to_vec()).into()), L::Number(0.0).into()),
+            ], Default::default(), ast::TableShape::Template { keys: 1, waiting: 0 });
+            assert_eq!(loaded[11], &ast::RValue::from(plain.clone()));
+            assert_eq!(loaded[12], &ast::RValue::from(ast::Table(vec![
+                (Some(L::String(b"value".to_vec()).into()), L::Number(nan).into()),
+                (Some(L::String(vec![]).into()), L::Number(0.0).into()),
+                (Some(L::Boolean(true).into()), L::Nil.into()),
+                (Some(L::Vector(1.0, 2.0, 3.0).into()), L::Nil.into()),
+                (Some(L::Number(-0.0).into()), L::Nil.into()),
+            ], Default::default(), ast::TableShape::Template { keys: 5, waiting: 0 })));
+        }
+    }
+
+    #[test]
+    fn newtable_keeps_both_initial_allocations() {
+        let proto = prototype(0, vec![
+            Instruction::BC { op_code: OpCode::LOP_NEWTABLE, a: 0, b: 3, c: 0, aux: 7 },
+            instruction(OpCode::LOP_NOP, 0, 0, 0),
+            instruction(OpCode::LOP_RETURN, 0, 2, 0),
+        ]);
+        let (function, _, _) = Lifter::lift(&vec![proto], &[], 9, 0, None, &[], false, None);
+        let table = function.graph().node_weights().flat_map(|block| block.iter())
+            .filter_map(|statement| statement.as_assign())
+            .find_map(|assign| assign.right[0].as_table()).unwrap();
+        assert_eq!(table.2, ast::TableShape::NewTable { hash: 4, array: 7 });
+    }
+
+    /// Every copy of a template shares a table or closure baked into it, and
+    /// a template naming itself as a key has no key yet: no constructor
+    /// spells either, so lifting refuses instead of inventing one.
+    #[test]
+    fn templates_sharing_objects_or_naming_themselves_are_refused() {
+        use super::BytecodeConstant as C;
+        let shapes = [
+            vec![C::String(1), C::Table(vec![0]), C::TableWithConstants(vec![(0, 1)])],
+            vec![C::String(1), C::TableWithConstants(vec![(1, -1)])],
+            vec![C::String(1), C::Closure(0), C::TableWithConstants(vec![(0, 1)])],
+        ];
+        for constants in shapes {
+            let template = constants.len() - 1;
+            let mut proto = prototype(0, vec![
+                Instruction::AD { op_code: OpCode::LOP_DUPTABLE, a: 0, d: template as i16, aux: 0 },
+                instruction(OpCode::LOP_RETURN, 0, 2, 0),
+            ]);
+            proto.constants = constants;
+            let lifted = std::panic::catch_unwind(|| Lifter::lift(&vec![proto], &[b"key"], 9, 0, None, &[], false, None));
+            assert!(lifted.is_err());
+        }
+    }
+
+    #[test]
+    fn indexed_metadata_matches_linear_initializers_and_first_typed_hint() {
+        use crate::deserializer::function::DebugLocal;
+        for seed in 0..12 {
+            let mut instructions = (0..24).map(|pc| Instruction::AD {
+                op_code: OpCode::LOP_LOADN, a: (pc % 3) as u8, d: pc, aux: 0,
+            }).collect::<Vec<_>>();
+            instructions.push(instruction(OpCode::LOP_RETURN, 0, 4, 0));
+            let mut proto = prototype(2, instructions);
+            // Unsorted, overlapping, out-of-bounds and zero-length metadata.
+            proto.debug_locals = (0..20).rev().map(|i| DebugLocal {
+                name_index: 1 + i % 3, register: ((i + seed) % 5) as u8,
+                start_pc: (i * 5 + seed) % 27,
+                end_pc: (i * 5 + seed) % 27 + i % 7,
+            }).collect();
+            let typed = (0..24).rev().map(|i| super::TypedLocalHint {
+                register: (i % 3) as u8, start_pc: i / 2,
+                end_pc: i + 4, name: format!("type{i}"),
+            }).collect::<Vec<_>>();
+            let protos = vec![proto];
+            let strings: Vec<&[u8]> = vec![b"first", b"second", b"for"];
+            let (function, _, _) = Lifter::lift(&protos, &strings, 9, 0, Some("root:p0".into()), &typed, true, None);
+            let trace = function.provenance.as_ref().unwrap();
+            let valid = |debug: &&DebugLocal| debug.start_pc < debug.end_pc
+                && debug.end_pc <= 25 && debug.register < 8 && debug.name_index != 3;
+            for site in trace.lifted.values() {
+                let node = petgraph::stable_graph::NodeIndex::new(site.block);
+                let pc = site.pcs[0];
+                for (write, id) in site.written_registers.iter().enumerate() {
+                    let register = trace.registers[id].slot as u8;
+                    let expected = protos[0].debug_locals.iter().filter(|debug| {
+                        if debug.register != register { return false; }
+                        if debug.start_pc <= pc && pc < debug.end_pc { return true; }
+                        if debug.start_pc > 25 { return false; }
+                        trace.lifted.values().filter(|def| def.block == site.block
+                            && def.pcs[0] < debug.start_pc
+                            && def.written_registers.contains(id)).last()
+                            .is_some_and(|def| def.index == site.index)
+                    }).filter(valid).map(|debug| ast::SourceBinding {
+                        origin: ast::BindingOrigin::DebugLocal { prototype: 0, register,
+                            start_pc: debug.start_pc, end_pc: debug.end_pc },
+                        name: String::from_utf8(strings[debug.name_index - 1].to_vec()).unwrap(),
+                    }).collect::<Vec<_>>();
+                    let actual = function.local_source_bindings.get(&(node, site.index, write));
+                    if expected.len() == 1 { assert_eq!(actual, Some(&expected)); }
+                    else { assert!(actual.is_none(), "ambiguous metadata must not bind"); }
+                    let expected_type = typed.iter().find(|hint| hint.register == register
+                        && hint.start_pc <= pc && pc < hint.end_pc).map(|hint| &hint.name);
+                    assert_eq!(function.local_type_hints.get(&(node, site.index, write)), expected_type);
+                }
+            }
+            for (register, parameter) in function.parameters.iter().enumerate() {
+                let expected = protos[0].debug_locals.iter().filter(|debug|
+                    debug.register as usize == register && debug.start_pc == 0)
+                    .filter(valid).collect::<Vec<_>>();
+                assert_eq!(parameter.0.lock().2.len(), usize::from(expected.len() == 1));
+            }
+        }
+    }
+
+    #[test]
+    fn provenance_moves_instruction_clusters_with_their_single_reader() {
+        let mut proto = prototype(1, vec![
+            Instruction::AD { op_code: OpCode::LOP_LOADN, a: 1, d: 7, aux: 0 },
+            instruction(OpCode::LOP_ADD, 2, 0, 1),
+            instruction(OpCode::LOP_MUL, 3, 2, 0),
+            instruction(OpCode::LOP_RETURN, 3, 2, 0),
+        ]);
+        proto.line_gap_log2 = Some(0);
+        proto.line_info_delta = Some(vec![0; 4]);
+        proto.abs_line_info_delta = Some(vec![9, 0, 0, 0]);
+        let (function, _, _) = Lifter::lift(&vec![proto], &[], 9, 0, Some("root:p0".into()), &[], true, None);
+        let trace = function.provenance.unwrap();
+        let sites: Vec<_> = trace.lifted.values().collect();
+        assert!(sites.len() < 4, "{sites:?}");
+        let mut pcs: Vec<_> = sites.iter().flat_map(|site| site.pcs.iter().copied()).collect();
+        pcs.sort_unstable();
+        assert_eq!(pcs, vec![0, 1, 2, 3]);
+        assert!(sites.iter().all(|s| s.lines == [9]));
+        assert!(sites.iter().any(|s| s.pcs.starts_with(&[0, 1])));
+    }
+
+    #[test]
+    fn provenance_flushes_only_the_values_that_did_not_move() {
+        let mut pcs = super::MovedPcs::default();
+        pcs.values.insert(0, vec![1, 2]);
+        pcs.values.insert(1, vec![4, 5]);
+        pcs.read(1);
+        pcs.flush(0);
+        assert_eq!(pcs.inputs, vec![4, 5]);
+        assert_eq!(pcs.placed, vec![vec![1, 2]]);
+        assert!(pcs.values.is_empty());
+    }
+
+    #[test]
+    fn provenance_keeps_deferred_call_and_vararg_instruction_clusters() {
+        for vararg in [false, true] {
+            let first = if vararg { instruction(OpCode::LOP_GETVARARGS, 1, 0, 0) }
+                else { instruction(OpCode::LOP_CALL, 1, 1, 0) };
+            let mut proto = prototype(if vararg { 1 } else { 2 }, vec![first,
+                instruction(OpCode::LOP_CALL, 0, 0, 0), instruction(OpCode::LOP_RETURN, 0, 0, 0)]);
+            proto.is_vararg = vararg;
+            proto.line_gap_log2 = Some(0);
+            proto.line_info_delta = Some(vec![0, 0, 0]);
+            proto.abs_line_info_delta = Some(vec![9, 1, 1]);
+            let (function, _, _) = Lifter::lift(&vec![proto], &vec![], 9, 0, Some("root:p0".into()), &[], true, None);
+            let trace = function.provenance.unwrap();
+            let sites = trace.lifted.values().collect::<Vec<_>>();
+            assert_eq!(sites.len(), 1);
+            assert_eq!(sites[0].kind, "return");
+            assert_eq!(sites[0].pcs, vec![0, 1, 2]);
+            assert_eq!(sites[0].lines, vec![9, 10, 11]);
+        }
+    }
+
+    #[test]
+    fn provenance_keeps_namecall_pair_but_excludes_auxiliary_slot() {
+        let mut proto = prototype(1, vec![instruction(OpCode::LOP_NAMECALL, 1, 0, 0),
+            instruction(OpCode::LOP_NOP, 0, 0, 0), instruction(OpCode::LOP_CALL, 1, 2, 0),
+            instruction(OpCode::LOP_RETURN, 1, 0, 0)]);
+        proto.constants.push(super::BytecodeConstant::String(1));
+        let (function, _, _) = Lifter::lift(&vec![proto], &[b"method"], 9, 0, Some("root:p0".into()), &[], true, None);
+        let trace = function.provenance.unwrap();
+        assert_eq!(trace.lifted.values().next().unwrap().pcs, vec![0, 2, 3]);
+    }
+
+    #[test]
+    fn provenance_keeps_capture_cluster_and_fixed_return_separate() {
+        let mut root = prototype(1, vec![Instruction::AD { op_code: OpCode::LOP_NEWCLOSURE, a: 1, d: 0, aux: 0 },
+            instruction(OpCode::LOP_CAPTURE, 0, 0, 0), instruction(OpCode::LOP_RETURN, 1, 2, 0)]);
+        root.functions.push(1);
+        let mut child = prototype(0, vec![instruction(OpCode::LOP_GETUPVAL, 0, 0, 0), instruction(OpCode::LOP_RETURN, 0, 2, 0)]);
+        child.num_upvalues = 1;
+        let (function, _, _) = Lifter::lift(&vec![root, child], &vec![], 9, 0, Some("root:p0".into()), &[], true, None);
+        let trace = function.provenance.unwrap();
+        let sites = trace.lifted.values().collect::<Vec<_>>();
+        assert_eq!(sites[0].pcs, vec![0, 1]);
+        assert_eq!(sites[1].pcs, vec![2]);
+    }
+
+    #[test]
+    fn provenance_records_do_not_keep_local_owners_alive() {
+        let mut trace = cfg::provenance::FunctionTrace::new(0, "root:p0".into());
+        let register = ast::RcLocal::default();
+        let version = ast::RcLocal::default();
+        let count = triomphe::Arc::count(&register.0.0);
+        trace.register(&register, 0, "parameter");
+        trace.definition(&version, &register, petgraph::stable_graph::NodeIndex::new(0), Some((0, 0)), vec![]);
+        assert_eq!(triomphe::Arc::count(&register.0.0), count);
+    }
+
+    #[test]
+    fn detects_explicit_nil_padding_through_callfb_nop() {
+        // CALLFB's textual C=1 (one result) is encoded as c=2 and is followed
+        // by an injected NOP before the MOVE into the FORGPREP base register.
+        let instructions = vec![
+            Instruction::BC {
+                op_code: OpCode::LOP_CALLFB,
+                a: 4,
+                b: 1,
+                c: 2,
+                aux: 0,
+            },
+            Instruction::BC {
+                op_code: OpCode::LOP_NOP,
+                a: 0,
+                b: 0,
+                c: 0,
+                aux: 0,
+            },
+            Instruction::BC {
+                op_code: OpCode::LOP_MOVE,
+                a: 1,
+                b: 4,
+                c: 0,
+                aux: 0,
+            },
+            Instruction::BC {
+                op_code: OpCode::LOP_LOADNIL,
+                a: 2,
+                b: 0,
+                c: 0,
+                aux: 0,
+            },
+            Instruction::BC {
+                op_code: OpCode::LOP_LOADNIL,
+                a: 3,
+                b: 0,
+                c: 0,
+                aux: 0,
+            },
+            Instruction::AD {
+                op_code: OpCode::LOP_FORGPREP,
+                a: 1,
+                d: 0,
+                aux: 0,
+            },
+        ];
+
+        assert!(Lifter::has_explicit_nil_args(&instructions, 5, 1));
+        // Short prefixes must fail closed without underflowing while looking
+        // behind the prep instruction.
+        assert!(!Lifter::has_explicit_nil_args(&instructions, 2, 1));
+    }
+
+    #[test]
+    fn local_iterated_after_its_call_has_no_explicit_nil_args() {
+        // `local t = table.clone(x); for k, v in t do`: the call result lives
+        // in a local below the loop base and is copied into it.
+        let bc = |op_code, a, b, c| Instruction::BC {
+            op_code,
+            a,
+            b,
+            c,
+            aux: 0,
+        };
+        let instructions = vec![
+            bc(OpCode::LOP_CALL, 2, 2, 2),
+            bc(OpCode::LOP_MOVE, 3, 2, 0),
+            bc(OpCode::LOP_LOADNIL, 4, 0, 0),
+            bc(OpCode::LOP_LOADNIL, 5, 0, 0),
+            Instruction::AD {
+                op_code: OpCode::LOP_FORGPREP,
+                a: 3,
+                d: 0,
+                aux: 0,
+            },
+        ];
+        assert!(!Lifter::has_explicit_nil_args(&instructions, 4, 3));
+    }
+}

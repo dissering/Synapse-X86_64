@@ -1,7 +1,9 @@
 //! Preserve prospective scalar helper binders before parallel child lifting.
 //! The later AST matcher independently proves every accepted reconstruction.
 use crate::{deserializer::{constant::Constant, function::Function}, instruction::Instruction, op_code::OpCode};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+pub(crate) mod parameters;
 
 /// The last line the tables indexed by line read: past it, line info is
 /// pathological (no source has 4M lines; forged bytecode may name any line
@@ -34,7 +36,8 @@ pub(crate) fn retain(function: &Function, name: Option<&str>) -> bool {
 /// the de-inliner ([`ast::Function::inlined_by_compiler`]); the de-inliner
 /// still proves every call it rebuilds. Without line info nothing is.
 /// O(lines spanned + PCs).
-pub(crate) fn inlined_prototypes(functions: &[Function], lines: &[Vec<Option<u32>>]) -> Vec<bool> {
+/// Also which lines are such a function's, and whose each line is.
+pub(crate) fn inlined_prototypes(functions: &[Function], lines: &[Vec<Option<u32>>]) -> (Vec<bool>, Vec<bool>, Vec<u32>) {
     let mut inlined = vec![false; functions.len()];
     let mut spans: Vec<Option<(u32, u32)>> = functions
         .iter()
@@ -46,11 +49,11 @@ pub(crate) fn inlined_prototypes(functions: &[Function], lines: &[Vec<Option<u32
         })
         .collect();
     enclose_children(functions, &mut spans);
-    let Some(last) = spans.iter().flatten().map(|&(_, end)| end).max() else { return inlined };
+    let Some(last) = spans.iter().flatten().map(|&(_, end)| end).max() else { return (inlined, Vec::new(), Vec::new()) };
     // Pathological line numbers would make the owner table large; such
     // input keeps every binder as before.
     if last as usize > LINE_LIMIT {
-        return inlined;
+        return (inlined, Vec::new(), Vec::new());
     }
     let opcode_of = |instruction: &Instruction| match instruction {
         Instruction::BC { op_code, .. } | Instruction::AD { op_code, .. } | Instruction::E { op_code, .. } => *op_code,
@@ -79,7 +82,23 @@ pub(crate) fn inlined_prototypes(functions: &[Function], lines: &[Vec<Option<u32
         let (start, end) = spans[p].unwrap();
         owner[start as usize..=end as usize].fill(p as u32);
     }
+    let mut aliases = FxHashMap::default();
+    // Only a function some code creates can have been inlined: never the
+    // main chunk, whose span a function written over the whole file shares.
+    let mut created = vec![false; functions.len()];
+    for function in functions {
+        let constants = function.constants.iter().filter_map(|constant| match constant {
+            Constant::Closure(child) => Some(*child),
+            _ => None,
+        });
+        for child in function.functions.iter().copied().chain(constants) {
+            if let Some(created) = created.get_mut(child) {
+                *created = true;
+            }
+        }
+    }
     for (caller, lines) in lines.iter().enumerate() {
+        let mut reversed = None;
         let instructions = &functions[caller].instructions;
         // For each PC, whether the run of consecutive PCs on its line
         // creates a closure: read once, where a first or last line needs it.
@@ -105,11 +124,19 @@ pub(crate) fn inlined_prototypes(functions: &[Function], lines: &[Vec<Option<u32
         for (pc, line) in lines.iter().enumerate() {
             let Some(line) = *line else { continue };
             let Some(&helper) = owner.get(line as usize) else { continue };
-            if helper == u32::MAX || helper as usize == caller || inlined[helper as usize] {
+            if helper == u32::MAX || helper as usize == caller || inlined[helper as usize] || !created[helper as usize] {
                 continue;
             }
             let helper = helper as usize;
             let Some((start, end)) = spans[helper] else { continue };
+            // The line owner may itself contain an earlier helper. Another
+            // interval carrying that earlier formal is ambiguous evidence
+            // for the owner, even when the opcodes coincide.
+            if caller > helper && start == end && aliases.get(&helper).is_some_and(
+                |names: &parameters::SharedLine| names.also_copied(&functions[caller],pc))
+            {
+                continue;
+            }
             let own_code = (start < line && line < end) || {
                 let Some(opcode) = instructions.get(pc).map(opcode_of) else { continue };
                 let bit = opcode as usize & 255;
@@ -124,6 +151,20 @@ pub(crate) fn inlined_prototypes(functions: &[Function], lines: &[Vec<Option<u32
                 let encloses = spans[caller].is_some_and(|(outer_start, outer_end)| outer_start <= start && end <= outer_end);
                 !shared(opcode) && bits[bit / 64] & (1 << (bit % 64)) != 0 && !(encloses && creating_at(pc))
             };
+            // Equal one-line spans give the line to the later prototype.
+            // Its shorter alias can instead name the earlier function's
+            // formal. Do not infer the opposite direction from that line.
+            // There is only one owner of the shared line per caller.
+            if own_code && start == end && spans[caller] == Some((start, end))
+                && caller < helper && !functions[caller].debug_locals.is_empty()
+                && !functions[helper].debug_locals.is_empty()
+                && *reversed.get_or_insert_with(|| {
+                    let nested = aliases.entry(helper).or_insert_with(|| parameters::SharedLine::new(&functions[helper]));
+                    nested.contributes(&functions[caller])
+                })
+            {
+                continue;
+            }
             if own_code {
                 if ast::env_flag!("MEDAL_TRACE_INLINED") {
                     eprintln!("INLINED helper=p{helper} start={start} end={end} caller=p{caller} pc={pc} line={line}");
@@ -132,7 +173,8 @@ pub(crate) fn inlined_prototypes(functions: &[Function], lines: &[Vec<Option<u32
             }
         }
     }
-    inlined
+    let lines = owner.iter().map(|&owner| inlined.get(owner as usize).copied().unwrap_or(false)).collect();
+    (inlined, lines, owner)
 }
 
 /// A function's span holds the functions written inside it: its own code
@@ -192,6 +234,10 @@ pub(crate) fn inlined_copies(functions: &[Function], lines: &[Vec<Option<u32>>],
         /// helper's `RETURN` on its `end` line).
         last: u32,
         single: Option<Vec<u8>>,
+        /// For any other helper, the operations on each line of its code
+        /// returning a value, in order: one such line can be a whole copy
+        /// once constant arguments folded what comes before it.
+        returns: Vec<(u32, Vec<u8>)>,
         /// The operation kinds of the helper's own code on the lines a
         /// caller's code may share with it: its first line (code after
         /// `function f(...)` on that line) and the last line of its span
@@ -228,8 +274,9 @@ pub(crate) fn inlined_copies(functions: &[Function], lines: &[Vec<Option<u32>>],
     // helper's code: pathological lines (forged line info) give no evidence
     // rather than tables as large as the lines they name.
     let mut code_lines = 0usize;
-    for (id, (function, pcs)) in functions.iter().zip(lines).enumerate() {
-        let Some((min, max)) = line_range(pcs) else { continue };
+    let ranges: Vec<Option<(u32, u32)>> = lines.iter().map(|pcs| line_range(pcs)).collect();
+    for (id, (function, range)) in functions.iter().zip(&ranges).enumerate() {
+        let &Some((min, max)) = range else { continue };
         if max as usize > LINE_LIMIT || function.line_defined > LINE_LIMIT {
             return None;
         }
@@ -246,16 +293,17 @@ pub(crate) fn inlined_copies(functions: &[Function], lines: &[Vec<Option<u32>>],
             helpers.push(None);
             continue;
         }
-        let Some(own) = LineSet::new(pcs) else {
+        let Some(range) = ranges[id] else {
             helpers.push(None);
             continue;
         };
+        let own = LineSet::new(pcs, range);
         let start = u32::try_from(function.line_defined).ok()?;
         // A function whose code is all copies of helpers defined before it
         // (`return function(k) return frames(k) end`) has no line of its
         // own at or after its first: its span is that line alone.
-        let own_end = own.max().max(start);
-        let first = (start..=own_end).find(|&line| own.contains(line)).unwrap_or(start);
+        let own_end = range.1.max(start);
+        let first = pcs.iter().flatten().copied().filter(|&line| line >= start).min().unwrap_or(start);
         let last = function
             .instructions
             .iter()
@@ -279,32 +327,33 @@ pub(crate) fn inlined_copies(functions: &[Function], lines: &[Vec<Option<u32>>],
             .max()
             .unwrap_or(last)
             .max(first);
-        let single = (first == end).then(|| {
-            let mut operations = Vec::new();
-            let mut pc = 0;
-            while let Some(instruction) = function.instructions.get(pc) {
-                let opcode = opcode_of(instruction);
-                if pcs.get(pc).copied().flatten() == Some(first) && let Some(kind) = kind(opcode) {
-                    operations.push(kind);
+        let mut edge_kinds = [(first, Vec::new()), (end, Vec::new())];
+        let mut returns: Vec<(u32, Vec<u8>)> = Vec::new();
+        if first != end {
+            for (instruction, line) in function.instructions.iter().zip(pcs) {
+                if let (Instruction::BC { op_code: LOP_RETURN, b, .. }, &Some(line)) = (instruction, line)
+                    && *b != 1
+                    && first <= line
+                    && returns.iter().all(|(seen, _)| *seen != line)
+                {
+                    returns.push((line, Vec::new()));
                 }
-                pc += if opcode.has_aux() { 2 } else { 1 };
             }
-            operations
-        });
-        let kinds_on = |line: u32| {
-            let mut kinds = Vec::new();
-            let mut pc = 0;
-            while let Some(instruction) = function.instructions.get(pc) {
-                let opcode = opcode_of(instruction);
-                if pcs.get(pc).copied().flatten() == Some(line) && let Some(kind) = kind(opcode) {
-                    kinds.push(kind);
+        }
+        let mut pc = 0;
+        while let Some(instruction) = function.instructions.get(pc) {
+            let opcode = opcode_of(instruction);
+            if let Some(line) = pcs.get(pc).copied().flatten()
+                && let Some(kind) = kind(opcode)
+            {
+                for (edge, kinds) in edge_kinds.iter_mut().chain(&mut returns) {
+                    if *edge == line { kinds.push(kind); }
                 }
-                pc += if opcode.has_aux() { 2 } else { 1 };
             }
-            kinds
-        };
-        let edge_kinds = [(first, kinds_on(first)), (end, kinds_on(end))];
-        helpers.push(Some(Helper { span: (start, end), lines: own, first, last, single, edge_kinds }));
+            pc += if opcode.has_aux() { 2 } else { 1 };
+        }
+        let single = (first == end).then(|| edge_kinds[0].1.clone());
+        helpers.push(Some(Helper { span: (start, end), lines: own, first, last, single, returns, edge_kinds }));
     }
     // The helpers whose fully folded copies are counted (plan E2): one line
     // of arithmetic on parameters returning one value, and no constant load
@@ -361,6 +410,24 @@ pub(crate) fn inlined_copies(functions: &[Function], lines: &[Vec<Option<u32>>],
     let definition = |opcode: OpCode| {
         matches!(opcode, LOP_NEWCLOSURE | LOP_DUPCLOSURE | LOP_CAPTURE | LOP_PREPVARARGS | LOP_SETTABLEKS | LOP_SETGLOBAL | LOP_SETUPVAL | LOP_MOVE)
     };
+    // Whether code of a helper on line `to` can run after its code on line
+    // `from` without entering the helper again.
+    let reachable = std::cell::RefCell::new(FxHashMap::<(u32, u32), FxHashSet<u32>>::default());
+    let follows = |helper: u32, from: u32, to: u32| {
+        reachable
+            .borrow_mut()
+            .entry((helper, from))
+            .or_insert_with(|| lines_after(&functions[helper as usize], &lines[helper as usize], from))
+            .contains(&to)
+    };
+    // A helper's copies of `inner` in its own code, when no loop of it could
+    // be unrolled into more of them in a copy.
+    let loops: Vec<bool> = functions
+        .iter()
+        .map(|function| {
+            function.instructions.iter().any(|instruction| matches!(opcode_of(instruction), LOP_JUMPBACK | LOP_FORNLOOP | LOP_FORGLOOP))
+        })
+        .collect();
     let mut copies = ast::deinline::evidence::Copies::new(main);
     // The callers with a fully folded copy or a constant inside a copy,
     // whose constant references are counted once every copy is.
@@ -371,6 +438,27 @@ pub(crate) fn inlined_copies(functions: &[Function], lines: &[Vec<Option<u32>>],
         }
         let caller_id = caller as u32;
         let own = helpers[caller].as_ref().map(|helper| helper.span);
+        // A line holds a copy only where a helper other than the caller and
+        // those around it has code (`innermost` below).
+        let mut previous = None;
+        let holds_copies = pcs.iter().any(|&line| {
+            let line = match line {
+                Some(line) if previous != Some(line) => line,
+                _ => return false,
+            };
+            previous = Some(line);
+            let owners = helper_at(line);
+            !(owners.first() == Some(&caller_id) && own.is_some_and(|(start, end)| start < line && line < end))
+                && owners.iter().any(|&id| {
+                    let (start, end) = spans[id as usize];
+                    id != caller_id
+                        && !own.is_some_and(|(own_start, own_end)| start <= own_start && own_end <= end)
+                        && helpers[id as usize].as_ref().is_some_and(|helper| helper.lines.contains(line))
+                })
+        });
+        if !holds_copies {
+            continue;
+        }
         let instructions = &functions[caller].instructions;
         let constants = &functions[caller].constants;
         // A number constant loaded at `pc` on a line of `owner`, a helper
@@ -577,6 +665,10 @@ pub(crate) fn inlined_copies(functions: &[Function], lines: &[Vec<Option<u32>>],
         // The copy going on is one load of a constant, folded whole: the
         // next operation on the helper's line is another copy.
         let mut complete = false;
+        // The copies of other helpers begun right inside `current`, by
+        // helper, and whether its own code ran since the last one.
+        let mut begun: Vec<(u32, u32)> = Vec::new();
+        let mut own_code = false;
         // The function literals the caller made since its last statement
         // while no copy went on, and those of the copy going on
         // (`copy_literals`), made right before it (its arguments) or in it:
@@ -666,10 +758,21 @@ pub(crate) fn inlined_copies(functions: &[Function], lines: &[Vec<Option<u32>>],
                 && *reached > copy.first
                 && opening.is_some()
                 && instructions.get(pc).and_then(|instruction| kind(opcode_of(instruction))) == opening;
-            let mut restarts = inside && ((*reached == copy.last && line < copy.last) || again);
-            if let Some(single) = &copy.single
-                && line == copy.first
-            {
+            // Running on from the line reached into one the helper's code
+            // cannot reach from there, the copy returned before it (the two
+            // arms of `if raw then return a else return b end`, each the
+            // whole of a copy with a constant `raw`).
+            let returned_before = line != *reached
+                && pcs.get(pc.wrapping_sub(1)).copied().flatten() == Some(*reached)
+                && !instructions.get(pc - 1).is_some_and(|previous| matches!(opcode_of(previous), LOP_JUMP | LOP_JUMPBACK | LOP_JUMPX | LOP_RETURN))
+                && !copy.returns.is_empty()
+                && !follows(*helper, *reached, line);
+            let mut restarts = inside && ((*reached == copy.last && line < copy.last) || again || returned_before);
+            let returns = copy.returns.iter().find(|(at, _)| *at == line).map(|(_, operations)| operations);
+            if returns.is_some() && line != *reached {
+                (*passed, *began) = (0, 0);
+            }
+            if let Some(single) = copy.single.as_ref().filter(|_| line == copy.first).or(returns) {
                 match advance(single, *passed, *began, pc) {
                     Some(_) if complete && instructions.get(pc).is_some_and(|instruction| kind(opcode_of(instruction)).is_some()) => {
                         restarts = true
@@ -703,7 +806,7 @@ pub(crate) fn inlined_copies(functions: &[Function], lines: &[Vec<Option<u32>>],
             let copy = helpers[helper as usize].as_ref().unwrap();
             let passed = match &copy.single {
                 Some(single) if line == copy.first => advance(single, 0, 0, pc).unwrap_or(0),
-                _ => 0,
+                _ => copy.returns.iter().find(|(at, _)| *at == line).and_then(|(_, operations)| advance(operations, 0, 0, pc)).unwrap_or(0),
             };
             (helper, line, passed, passed.saturating_sub(1), false)
         };
@@ -831,9 +934,35 @@ pub(crate) fn inlined_copies(functions: &[Function], lines: &[Vec<Option<u32>>],
                     } else {
                         [innermost(line, opcode, pc).or_else(|| literal_at(&copy_literals, line, opcode, pc)), None]
                     };
+                    let mut another = false;
                     for inner in fresh.into_iter().flatten() {
                         if inner == helper || nested.iter().any(|state| state.0 == inner) {
                             continue;
+                        }
+                        if nested.is_empty() && !through_literal {
+                            let at = begun.iter().position(|&(seen, _)| seen == inner).unwrap_or_else(|| {
+                                begun.push((inner, 0));
+                                begun.len() - 1
+                            });
+                            begun[at].1 += 1;
+                            // One more than the helper's code holds: the copy
+                            // ended, and another follows right after it
+                            // (`range(1, 2), range(3, 4)`, each with its own
+                            // copy of `random`).
+                            let held = copies.copies.get(&(helper, inner)).copied().unwrap_or(0);
+                            let more = held > 0 && begun[at].1 > held && !loops[helper as usize];
+                            // Its first operand is all that shows the next copy
+                            // where the inner one's line goes on after it.
+                            if more && own_code {
+                                *copies.copies.entry((caller_id, helper)).or_default() += 1;
+                                begun.clear();
+                                begun.push((inner, 1));
+                                current = Some(start_copy(helper, helpers[helper as usize].as_ref().unwrap().first, pc));
+                            } else if more {
+                                another = true;
+                                break;
+                            }
+                            own_code = false;
                         }
                         if ast::env_flag!("MEDAL_TRACE_COPIES") {
                             let around = nested.last().map_or(helper, |state| state.0);
@@ -843,6 +972,11 @@ pub(crate) fn inlined_copies(functions: &[Function], lines: &[Vec<Option<u32>>],
                         nested.push(start_copy(inner, line, pc));
                         nested_in = Some(inner);
                     }
+                    if another {
+                        current = None;
+                        last_line = None;
+                        continue;
+                    }
                 } else if nested.is_empty() && fold_copy(&mut copies, helper, helper, pc) {
                     // Another copy, folded whole, right after one on the
                     // helper's line (`f(frames(k), frames(2))`): the helper's
@@ -850,6 +984,7 @@ pub(crate) fn inlined_copies(functions: &[Function], lines: &[Vec<Option<u32>>],
                     *copies.copies.entry((caller_id, helper)).or_default() += 1;
                     complete = true;
                 }
+                own_code |= nested.is_empty();
                 if let Some(inner) = nested_in {
                     copies.present.insert((caller_id, inner));
                     for outer in std::iter::once(helper).chain(nested.iter().map(|state| state.0)).filter(|&outer| outer != inner) {
@@ -875,6 +1010,8 @@ pub(crate) fn inlined_copies(functions: &[Function], lines: &[Vec<Option<u32>>],
                 }
             };
             nested.clear();
+            begun.clear();
+            own_code = false;
             current = found.map(|inner| {
                 let helper = enclosing(inner, pc);
                 if ast::env_flag!("MEDAL_TRACE_COPIES") {
@@ -889,6 +1026,7 @@ pub(crate) fn inlined_copies(functions: &[Function], lines: &[Vec<Option<u32>>],
                     *copies.nested_copies.entry((caller_id, inner)).or_default() += 1;
                     copies.present.insert((caller_id, inner));
                     copies.nested.insert((caller_id, helper, inner));
+                    begun.push((inner, 1));
                     nested.push(start_copy(inner, line, pc));
                 }
                 start_copy(helper, line, pc)
@@ -930,6 +1068,38 @@ pub(crate) fn inlined_copies(functions: &[Function], lines: &[Vec<Option<u32>>],
         });
     }
     Some(copies)
+}
+
+/// The lines of `function`'s code that can run after its code on `from`.
+fn lines_after(function: &Function, lines: &[Option<u32>], from: u32) -> FxHashSet<u32> {
+    use OpCode::*;
+    let mut reached = FxHashSet::default();
+    let mut seen = vec![false; function.instructions.len()];
+    let mut work: Vec<usize> = (0..function.instructions.len()).filter(|&pc| lines.get(pc) == Some(&Some(from))).collect();
+    while let Some(pc) = work.pop() {
+        let Some(instruction) = function.instructions.get(pc) else { continue };
+        if std::mem::replace(&mut seen[pc], true) {
+            continue;
+        }
+        reached.extend(lines.get(pc).copied().flatten());
+        let target = |offset: i64| usize::try_from(pc as i64 + 1 + offset).ok();
+        let (opcode, jump) = match *instruction {
+            Instruction::AD { op_code, d, .. } => (op_code, target(i64::from(d))),
+            Instruction::E { op_code, e } => (op_code, target(i64::from(e))),
+            Instruction::BC { op_code, .. } => (op_code, None),
+        };
+        match opcode {
+            LOP_RETURN => continue,
+            LOP_JUMP | LOP_JUMPBACK | LOP_JUMPX => work.extend(jump),
+            _ => {
+                work.push(pc + if opcode.has_aux() { 2 } else { 1 });
+                // Only a jump reads its operand as one; following another
+                // operand as well only makes more lines reachable.
+                work.extend(jump);
+            }
+        }
+    }
+    reached
 }
 
 /// Whether a helper's copies may fold whole to one constant (plan E2): a
@@ -1039,15 +1209,14 @@ struct LineSet {
 }
 
 impl LineSet {
-    /// `None` without lines.
-    fn new(lines: &[Option<u32>]) -> Option<LineSet> {
-        let (min, max) = line_range(lines)?;
+    /// Of lines in the `line_range`.
+    fn new(lines: &[Option<u32>], (min, max): (u32, u32)) -> LineSet {
         let mut bits = vec![0u64; ((max - min) as usize >> 6) + 1];
         for &line in lines.iter().flatten() {
             let at = (line - min) as usize;
             bits[at >> 6] |= 1 << (at & 63);
         }
-        Some(LineSet { min, bits })
+        LineSet { min, bits }
     }
 
     fn contains(&self, line: u32) -> bool {
@@ -1057,11 +1226,6 @@ impl LineSet {
         })
     }
 
-    /// The last line.
-    fn max(&self) -> u32 {
-        let (word, bits) = self.bits.iter().enumerate().rev().find(|(_, bits)| **bits != 0).expect("a line");
-        self.min + (word as u32) * 64 + (63 - bits.leading_zeros())
-    }
 }
 
 /// Whether the instruction at `pc` reads the register the instruction right
@@ -1145,3 +1309,585 @@ fn scalar_body(instructions: &[Instruction]) -> bool {
     returns > 0 && operations >= 3
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bc(op_code: OpCode, b: u8) -> Instruction {
+        Instruction::BC { op_code, a: 0, b, c: 0, aux: 0 }
+    }
+
+    fn prototype(line_defined: usize, opcodes: &[OpCode]) -> Function {
+        Function { max_stack_size: 8, num_parameters: 1, num_upvalues: 0, is_vararg: false, flags: 0,
+            instructions: opcodes.iter().map(|&op_code| bc(op_code, 0)).collect(), constants: vec![], functions: vec![],
+            line_defined, function_name: 0, line_gap_log2: None, line_info_delta: None, abs_line_info_delta: None,
+            has_debug_info: false, debug_locals: vec![], debug_upvalue_name_indices: vec![], type_info: None }
+    }
+
+    #[test]
+    fn copies_are_counted_per_caller_and_never_in_the_statement_defining_a_helper() {
+        use OpCode::*;
+        // p0, lines 1-3: `local function f(c) if c then c() end end`.
+        let helper = prototype(1, &[LOP_JUMPIFNOT, LOP_CALL, LOP_RETURN]);
+        // p1 at line 5 runs two copies of p0 (line 2), its own lines between.
+        let caller = prototype(5, &[LOP_GETUPVAL, LOP_JUMPIFNOT, LOP_CALL, LOP_GETUPVAL, LOP_JUMPIFNOT, LOP_CALL, LOP_RETURN]);
+        // p2, the chunk, defines p0 on line 1 and p1 on line 5, in runs that
+        // create closures (`t.on = function(c) ... end`).
+        let chunk = prototype(1, &[LOP_GETUPVAL, LOP_NEWCLOSURE, LOP_MOVE, LOP_GETUPVAL, LOP_NEWCLOSURE, LOP_RETURN]);
+        let lines = vec![
+            vec![Some(2), Some(2), Some(3)],
+            vec![Some(6), Some(2), Some(2), Some(7), Some(2), Some(2), Some(8)],
+            vec![Some(1), Some(1), Some(1), Some(5), Some(5), Some(9)],
+        ];
+        let copies = inlined_copies(&[helper, caller, chunk], &lines, 2).unwrap();
+        assert_eq!(copies.copies(Some(1), 0), 2);
+        assert_eq!(copies.copies(None, 0), 0);
+        assert_eq!(copies.copies(None, 1), 0);
+        assert!(copies.present(Some(1), 0) && !copies.present(None, 0));
+        // No line info, no evidence.
+        assert!(inlined_copies(&[prototype(1, &[LOP_RETURN]), prototype(1, &[LOP_RETURN])], &[vec![], vec![]], 1).is_none());
+    }
+
+    /// Caller code may share a line with a helper: after a void helper's
+    /// `end` (`end print("start")`, the `RETURN` on that line), on a
+    /// one-line helper's line (`function inc(x) return x + 1 end print(`), or
+    /// on a line two helpers share. Only an operation the helper itself has
+    /// there starts a copy, and the span ends at the last operation but the
+    /// return (m3-review F2, fr-deinline 2b).
+    #[test]
+    fn code_sharing_a_helper_line_is_no_copy() {
+        use OpCode::*;
+        // p0, lines 1-3: `local function reset(t) t.count = 0 end print(...)`:
+        // the store on line 2, the `RETURN` on line 3, the `end` line.
+        let reset = prototype(1, &[LOP_LOADN, LOP_SETTABLEKS, LOP_RETURN]);
+        // The chunk: defines p0 on line 1, then `print("start")` after the
+        // `end` on line 3 (GETIMPORT, LOADK, CALL), then its own code.
+        let chunk = prototype(1, &[LOP_NEWCLOSURE, LOP_GETIMPORT, LOP_LOADK, LOP_CALL, LOP_GETIMPORT, LOP_RETURN]);
+        let lines = vec![vec![Some(2), Some(2), Some(3)], vec![Some(1), Some(3), Some(3), Some(3), Some(4), Some(5)]];
+        let copies = inlined_copies(&[reset, chunk], &lines, 1).unwrap();
+        assert_eq!(copies.copies(None, 0), 0);
+        assert!(!copies.present(None, 0));
+
+        // p0 `inc` (ADDK) and p1 `dbl` (MULK) on line 1; p2 runs one copy of
+        // dbl there (MULK) and a hand-written `v + 1` on line 4.
+        let inc = prototype(1, &[LOP_ADDK, LOP_RETURN]);
+        let dbl = prototype(1, &[LOP_MULK, LOP_RETURN]);
+        let run = prototype(2, &[LOP_MULK, LOP_ADDK, LOP_RETURN]);
+        let chunk = prototype(1, &[LOP_NEWCLOSURE, LOP_NEWCLOSURE, LOP_NEWCLOSURE, LOP_RETURN]);
+        let lines = vec![vec![Some(1), Some(1)], vec![Some(1), Some(1)], vec![Some(1), Some(4), Some(5)], vec![Some(1), Some(1), Some(2), Some(7)]];
+        let copies = inlined_copies(&[inc, dbl, run, chunk], &lines, 3).unwrap();
+        assert_eq!((copies.copies(Some(2), 0), copies.copies(Some(2), 1)), (0, 1));
+    }
+
+    /// An inlined copy of a function defining a closure makes that closure
+    /// (`local function pair(x) local function f() ... end return x, f end`):
+    /// the NEWCLOSURE of `f` on `f`'s first line is no copy of `f`
+    /// (fr-deinline 2a).
+    #[test]
+    fn making_a_helper_is_no_copy_of_it() {
+        use OpCode::*;
+        // p0 `f`, line 2 (MULK); p1 `pair`, lines 1-4, defines p0 on line 2.
+        let f = prototype(2, &[LOP_MULK, LOP_RETURN]);
+        let mut pair = prototype(1, &[LOP_NEWCLOSURE, LOP_RETURN]);
+        pair.functions = vec![0];
+        // p2 `run`, lines 5-9, runs a copy of p1: the NEWCLOSURE of p0 on
+        // line 2, then its own code.
+        let mut run = prototype(5, &[LOP_NEWCLOSURE, LOP_MULK, LOP_CALL, LOP_RETURN]);
+        run.functions = vec![0];
+        let chunk = prototype(1, &[LOP_NEWCLOSURE, LOP_NEWCLOSURE, LOP_RETURN]);
+        let lines = vec![vec![Some(2), Some(2)], vec![Some(2), Some(4)], vec![Some(2), Some(7), Some(8), Some(9)], vec![Some(1), Some(5), Some(10)]];
+        let copies = inlined_copies(&[f, pair, run, chunk], &lines, 3).unwrap();
+        assert_eq!(copies.copies(Some(2), 0), 0);
+    }
+
+    #[test]
+    fn forged_lines_give_no_evidence_instead_of_tables_as_large_as_the_lines_they_name() {
+        use OpCode::*;
+        let helper = || prototype(1, &[LOP_JUMPIFNOT, LOP_CALL, LOP_RETURN]);
+        let caller = || prototype(5, &[LOP_GETUPVAL, LOP_JUMPIFNOT, LOP_CALL, LOP_RETURN]);
+        let chunk = || prototype(1, &[LOP_NEWCLOSURE, LOP_NEWCLOSURE, LOP_RETURN]);
+        let honest = vec![vec![Some(2), Some(2), Some(3)], vec![Some(6), Some(2), Some(2), Some(7)], vec![Some(1), Some(5), Some(9)]];
+        assert_eq!(inlined_copies(&[helper(), caller(), chunk()], &honest, 2).unwrap().copies(Some(1), 0), 1);
+        // A helper's last line, a caller's line, a definition line: each
+        // forged to 2 billion, which the line tables would have to reach
+        // (8 GB) or the helper's line bits span (250 MB).
+        let mut last = honest.clone();
+        last[0][2] = Some(2_000_000_000);
+        assert!(inlined_copies(&[helper(), caller(), chunk()], &last, 2).is_none());
+        let mut caller_line = honest.clone();
+        caller_line[1][3] = Some(2_000_000_000);
+        assert!(inlined_copies(&[helper(), caller(), chunk()], &caller_line, 2).is_none());
+        assert!(inlined_copies(&[prototype(2_000_000_000, &[LOP_JUMPIFNOT, LOP_CALL, LOP_RETURN]), caller(), chunk()], &honest, 2).is_none());
+        // Lines within the limit whose ranges together exceed it.
+        let wide: Vec<Function> = (0..4).map(|_| helper()).chain([chunk()]).collect();
+        let ranges: Vec<Vec<Option<u32>>> = (0..4).map(|_| vec![Some(1), Some(3_000_000), Some(3_000_001)]).chain([vec![Some(1), Some(1), Some(1)]]).collect();
+        assert!(inlined_copies(&wide, &ranges, 4).is_none());
+        assert!(inlined_prototypes(&[helper(), caller(), chunk()], &last).0.iter().all(|inlined| !inlined));
+    }
+
+    #[test]
+    fn copies_of_a_one_line_helper_back_to_back_are_told_apart_from_the_code_using_them() {
+        use OpCode::*;
+        let op = |op_code, a, b, c| Instruction::BC { op_code, a, b, c, aux: 0 };
+        let with = |line_defined, instructions: Vec<Instruction>| Function { instructions, ..prototype(line_defined, &[]) };
+        let chunk = || prototype(1, &[LOP_NEWCLOSURE, LOP_NEWCLOSURE, LOP_RETURN]);
+        // p0, lines 1-2: `local function lerp(a, b, t) return a + (b - a) * t end`, its code on line 2.
+        let lerp = prototype(1, &[LOP_SUB, LOP_MUL, LOP_ADD, LOP_RETURN]);
+        // p1 at line 4: two copies back to back on line 2 (the second with a
+        // constant folded into its `MULK`), then a test of the value, which
+        // Luau leaves on the helper's line (`if lerp(...) then`).
+        let caller = with(4, vec![
+            op(LOP_SUB, 4, 1, 0), op(LOP_MUL, 4, 4, 2), op(LOP_ADD, 3, 0, 4),
+            op(LOP_SUB, 5, 1, 0), op(LOP_MULK, 5, 5, 0), op(LOP_ADD, 4, 0, 5),
+            op(LOP_JUMPIFNOT, 4, 0, 0), op(LOP_RETURN, 0, 1, 0),
+        ]);
+        let lines = vec![
+            vec![Some(2), Some(2), Some(2), Some(2)],
+            vec![Some(2), Some(2), Some(2), Some(2), Some(2), Some(2), Some(2), Some(6)],
+            vec![Some(1), Some(4), Some(7)],
+        ];
+        let copies = inlined_copies(&[lerp, caller, chunk()], &lines, 2).unwrap();
+        assert_eq!(copies.copies(Some(1), 0), 2);
+        // `(c and ratio(a, b) or ratio(b, a)) + 1`: the caller's `+ 1` is an
+        // `ADDK` on the helper's line, the kind of the helper's first
+        // operation, but on the value the copy before it made.
+        let ratio = prototype(1, &[LOP_ADD, LOP_DIV, LOP_RETURN]);
+        let caller = with(4, vec![
+            op(LOP_JUMPIFNOT, 2, 0, 0), op(LOP_ADD, 5, 1, 0), op(LOP_DIV, 4, 0, 5), op(LOP_JUMPIF, 4, 0, 0),
+            op(LOP_ADD, 5, 0, 1), op(LOP_DIV, 4, 1, 5), op(LOP_ADDK, 3, 4, 0), op(LOP_RETURN, 3, 2, 0),
+        ]);
+        let lines = vec![
+            vec![Some(2), Some(2), Some(2)],
+            vec![Some(5), Some(2), Some(2), Some(2), Some(2), Some(2), Some(2), Some(2)],
+            vec![Some(1), Some(4), Some(7)],
+        ];
+        let copies = inlined_copies(&[ratio, caller, chunk()], &lines, 2).unwrap();
+        assert_eq!(copies.copies(Some(1), 0), 2);
+        // `{ one(n), one(n) }` for `one(x) return x * 2`: a one-operation
+        // helper's copies back to back, each on the argument, split; one
+        // copy on the other's value (`one(one(n))`) does not (it merges,
+        // which only refuses).
+        let one = prototype(1, &[LOP_MULK, LOP_RETURN]);
+        let caller = with(4, vec![op(LOP_MULK, 2, 0, 0), op(LOP_MULK, 3, 0, 0), op(LOP_MULK, 4, 3, 0), op(LOP_RETURN, 2, 3, 0)]);
+        let lines = vec![vec![Some(2), Some(2)], vec![Some(2), Some(2), Some(2), Some(5)], vec![Some(1), Some(4), Some(7)]];
+        let copies = inlined_copies(&[one, caller, chunk()], &lines, 2).unwrap();
+        assert_eq!(copies.copies(Some(1), 0), 2);
+    }
+
+    #[test]
+    fn a_copy_inside_another_copy_goes_with_it() {
+        use OpCode::*;
+        // p0, lines 1-2: `inner`; p1, lines 4-7: `outer`, with a copy of p0
+        // (line 2) in its code; p2 at line 9 runs a copy of p1 holding it.
+        let inner = prototype(1, &[LOP_NOT, LOP_RETURN]);
+        let outer = prototype(4, &[LOP_GETUPVAL, LOP_NOT, LOP_CALL, LOP_RETURN]);
+        let caller = prototype(9, &[LOP_LOADN, LOP_GETUPVAL, LOP_NOT, LOP_CALL, LOP_RETURN]);
+        let chunk = prototype(1, &[LOP_NEWCLOSURE, LOP_NEWCLOSURE, LOP_NEWCLOSURE, LOP_RETURN]);
+        let lines = vec![
+            vec![Some(2), Some(2)],
+            vec![Some(5), Some(2), Some(6), Some(7)],
+            vec![Some(10), Some(5), Some(2), Some(6), Some(11)],
+            vec![Some(1), Some(4), Some(9), Some(12)],
+        ];
+        let copies = inlined_copies(&[inner, outer, caller, chunk], &lines, 3).unwrap();
+        assert_eq!(copies.copies(Some(1), 0), 1);
+        assert_eq!(copies.copies(Some(2), 1), 1);
+        assert_eq!(copies.copies(Some(2), 0), 0);
+        assert!(copies.present(Some(2), 0));
+        assert!(copies.nested(Some(2), 1, 0));
+    }
+
+    #[test]
+    fn a_literal_argument_called_in_a_copy_is_inside_it() {
+        use OpCode::*;
+        let op = |op_code, a, b, c| Instruction::BC { op_code, a, b, c, aux: 0 };
+        let closure = |d| Instruction::AD { op_code: LOP_NEWCLOSURE, a: 1, d, aux: 0 };
+        let with = |line_defined, instructions: Vec<Instruction>, functions: Vec<usize>| Function { instructions, functions, ..prototype(line_defined, &[]) };
+        // p0, lines 1-6: `activate(key, fn)`: `local now = os.clock()`
+        // (line 2), `local ok = fn()` (3), `if ok then` (4), its store (5).
+        let activate = prototype(1, &[LOP_GETIMPORT, LOP_CALL, LOP_CALL, LOP_JUMPIFNOT, LOP_SETTABLEKS, LOP_RETURN]);
+        // p1, lines 8-10: the literal `function() return teleport("Emilia") end`.
+        let literal = prototype(8, &[LOP_GETUPVAL, LOP_LOADK, LOP_CALL, LOP_RETURN]);
+        // p2, lines 7-11: `onShop`, making the literal (line 8), then a copy
+        // of `activate` holding the literal's code (line 9), going on after it.
+        let caller = with(7, vec![
+            closure(0), op(LOP_GETIMPORT, 2, 0, 0), op(LOP_CALL, 2, 1, 2),
+            op(LOP_GETUPVAL, 3, 0, 0), op(LOP_LOADK, 4, 0, 0), op(LOP_CALL, 3, 2, 2),
+            op(LOP_JUMPIFNOT, 3, 1, 0), op(LOP_SETTABLEKS, 2, 0, 0), op(LOP_RETURN, 3, 2, 0),
+        ], vec![1]);
+        let chunk = with(1, vec![closure(0), closure(1), op(LOP_RETURN, 0, 1, 0)], vec![0, 2]);
+        let lines = vec![
+            vec![Some(2), Some(3), Some(3), Some(4), Some(5), Some(6)],
+            vec![Some(9), Some(9), Some(9), Some(9)],
+            vec![Some(8), Some(2), Some(2), Some(9), Some(9), Some(9), Some(4), Some(5), Some(11)],
+            vec![Some(1), Some(7), Some(13)],
+        ];
+        let copies = inlined_copies(&[activate, literal, caller, chunk], &lines, 3).unwrap();
+        assert_eq!(copies.copies(Some(2), 0), 1);
+        assert_eq!(copies.copies(Some(2), 1), 0);
+        assert_eq!(copies.nested_copies.get(&(2, 1)), Some(&1));
+        assert!(copies.present(Some(2), 1));
+        // `finalize(resolve), finalize(reject)` for `finalize(callback)
+        // return function(...) ... end`: two copies back to back, each
+        // opening with the literal it makes, which is no code of the
+        // literal the copy before made.
+        let inner = prototype(2, &[LOP_GETUPVAL, LOP_CALL, LOP_RETURN]);
+        let finalize = with(1, vec![closure(0), op(LOP_CAPTURE, 0, 0, 0), op(LOP_RETURN, 1, 2, 0)], vec![0]);
+        let caller = with(5, vec![
+            closure(0), op(LOP_CAPTURE, 0, 0, 0), closure(0), op(LOP_CAPTURE, 0, 1, 0),
+            op(LOP_CALL, 0, 3, 1), op(LOP_RETURN, 0, 1, 0),
+        ], vec![0]);
+        let chunk = with(1, vec![closure(0), closure(1), op(LOP_RETURN, 0, 1, 0)], vec![1, 2]);
+        let lines = vec![
+            vec![Some(2), Some(2), Some(2)],
+            vec![Some(2), Some(2), Some(2)],
+            vec![Some(2), Some(2), Some(2), Some(2), Some(6), Some(7)],
+            vec![Some(1), Some(5), Some(9)],
+        ];
+        let copies = inlined_copies(&[inner, finalize, caller, chunk], &lines, 3).unwrap();
+        assert_eq!(copies.copies(Some(2), 1), 2);
+    }
+
+    #[test]
+    fn a_copy_opening_with_a_copy_it_inlines_holds_it() {
+        use OpCode::*;
+        let chunk = || prototype(1, &[LOP_NEWCLOSURE, LOP_NEWCLOSURE, LOP_NEWCLOSURE, LOP_RETURN]);
+        // p0, lines 1-2: `trim`; p1, lines 4-7: `parse`, whose first line
+        // (5, `local text = trim(value)`) is all a copy of p0 (line 2), its own
+        // code from line 6.
+        let trim = || prototype(1, &[LOP_NOT, LOP_RETURN]);
+        let parse = || prototype(4, &[LOP_NOT, LOP_ADD, LOP_RETURN]);
+        let parse_lines = vec![Some(2), Some(6), Some(7)];
+        // p2 at line 9 holds one copy of p1, opening with p0's code.
+        let caller = prototype(9, &[LOP_LOADN, LOP_NOT, LOP_ADD, LOP_RETURN]);
+        let lines = vec![vec![Some(2), Some(2)], parse_lines.clone(), vec![Some(10), Some(2), Some(6), Some(11)], vec![Some(1), Some(4), Some(9), Some(12)]];
+        let copies = inlined_copies(&[trim(), parse(), caller, chunk()], &lines, 3).unwrap();
+        assert_eq!(copies.copies(Some(2), 1), 1);
+        assert_eq!(copies.copies(Some(2), 0), 0);
+        assert_eq!(copies.nested_copies.get(&(2, 0)), Some(&1));
+        // `trim(a); parse(b)`: a copy of p0 of its own, then one of p1 with
+        // its own copy of p0.
+        let op = |op_code, a, b, c| Instruction::BC { op_code, a, b, c, aux: 0 };
+        let caller = Function {
+            instructions: vec![op(LOP_LOADN, 1, 0, 0), op(LOP_NOT, 2, 0, 0), op(LOP_NOT, 3, 1, 0), op(LOP_ADD, 4, 3, 3), op(LOP_RETURN, 0, 1, 0)],
+            ..prototype(9, &[])
+        };
+        let lines = vec![vec![Some(2), Some(2)], parse_lines, vec![Some(10), Some(2), Some(2), Some(6), Some(11)], vec![Some(1), Some(4), Some(9), Some(12)]];
+        let copies = inlined_copies(&[trim(), parse(), caller, chunk()], &lines, 3).unwrap();
+        assert_eq!(copies.copies(Some(2), 1), 1);
+        assert_eq!(copies.copies(Some(2), 0), 1);
+    }
+
+    #[test]
+    fn a_literal_s_definition_line_and_a_caller_s_end_are_no_copy() {
+        use OpCode::*;
+        let chunk = || prototype(1, &[LOP_NEWCLOSURE, LOP_NEWCLOSURE, LOP_RETURN]);
+        // p0, lines 3-5: `function() ... end` passed on line 3 by p1
+        // (`promise:andThen(function()`), its code on lines 4-5 only.
+        let literal = prototype(3, &[LOP_GETUPVAL, LOP_CALL, LOP_RETURN]);
+        let caller = prototype(1, &[LOP_GETUPVAL, LOP_NAMECALL, LOP_CALL, LOP_RETURN]);
+        let lines = vec![vec![Some(4), Some(4), Some(5)], vec![Some(2), Some(3), Some(3), Some(6)], vec![Some(1), Some(1), Some(7)]];
+        let copies = inlined_copies(&[literal, caller, chunk()], &lines, 2).unwrap();
+        assert_eq!(copies.copies(Some(1), 0), 0);
+        assert!(!copies.present(Some(1), 0));
+        // p0, lines 1-3, ends `end, function() end)`: p1 on line 3.
+        let caller = prototype(1, &[LOP_GETUPVAL, LOP_CALL, LOP_RETURN]);
+        let sibling = prototype(3, &[LOP_RETURN]);
+        let lines = vec![vec![Some(2), Some(2), Some(3)], vec![Some(3)], vec![Some(1), Some(1), Some(5)]];
+        let copies = inlined_copies(&[caller, sibling, chunk()], &lines, 2).unwrap();
+        assert_eq!(copies.copies(Some(0), 1), 0);
+    }
+
+    #[test]
+    fn line_info_shows_a_function_inlined_into_another() {
+        use OpCode::*;
+        // p0, lines 1-3: `local function f(x) local y = math.pi * x; return y + 1 end`.
+        let helper = || prototype(1, &[LOP_GETIMPORT, LOP_ADDK, LOP_RETURN]);
+        // p1 at line 5 runs p0's lines 2-3 (an inlined copy) between its own.
+        let caller = || prototype(5, &[LOP_GETIMPORT, LOP_GETIMPORT, LOP_ADDK, LOP_RETURN]);
+        // p2, the chunk, creates p0 on line 1, in one run with an import of
+        // its own (`task.spawn(function(x) ... end)`).
+        let chunk = || Function { functions: vec![0], ..prototype(1, &[LOP_GETIMPORT, LOP_NEWCLOSURE, LOP_CALL, LOP_RETURN]) };
+        let lines = vec![
+            vec![Some(1), Some(2), Some(3)],
+            vec![Some(6), Some(2), Some(3), Some(7)],
+            vec![Some(1), Some(1), Some(1), Some(8)],
+        ];
+        assert_eq!(inlined_prototypes(&[helper(), caller(), chunk()], &lines).0, vec![true, false, false]);
+        // Without the copy, the definer's run on line 1 shows nothing.
+        let lines = vec![lines[0].clone(), vec![Some(6), Some(6), Some(7), Some(7)], lines[2].clone()];
+        assert_eq!(inlined_prototypes(&[helper(), caller(), chunk()], &lines).0, vec![false, false, false]);
+        // No line info, no evidence.
+        assert_eq!(inlined_prototypes(&[helper(), chunk()], &[vec![], vec![]]).0, vec![false, false]);
+    }
+
+    /// Plan E2: `frames(n) = n / 60` on line 2. Each load of a number on its
+    /// line in a caller is a whole copy, folded: counted per value, outside
+    /// other copies or inside one (`linear`, lines 4-6, holding a copy), and
+    /// every reference to the value in that caller beside.
+    #[test]
+    fn fully_folded_copies_are_counted_per_value_and_every_reference_beside() {
+        use OpCode::*;
+        let bc = |op_code, a, b, c| Instruction::BC { op_code, a, b, c, aux: 0 };
+        let ad = |op_code, a, d| Instruction::AD { op_code, a, d, aux: 0 };
+        let with = |line_defined, instructions: Vec<Instruction>, constants: Vec<Constant>| Function {
+            instructions,
+            constants,
+            ..prototype(line_defined, &[])
+        };
+        let frames = with(1, vec![bc(LOP_DIVK, 1, 0, 0), bc(LOP_RETURN, 1, 2, 0)], vec![Constant::Number(60.0)]);
+        // (`NEWTABLE` and `SETTABLEKS` have an auxiliary word.)
+        let nop = || bc(LOP_NOP, 0, 0, 0);
+        let linear = with(4, vec![bc(LOP_NEWTABLE, 1, 0, 0), nop(), bc(LOP_DIVK, 2, 0, 0), bc(LOP_SETTABLEKS, 2, 1, 0), nop(), bc(LOP_RETURN, 1, 2, 0)], vec![]);
+        // p2 at line 8: `wait(frames(15))`, `wait(0.25)` by hand, a copy of
+        // `linear(15)` (its `frames` copy folded inside), `wait(frames(30))`
+        // twice back to back, and `x * 0.25` by hand.
+        let caller = with(8, vec![
+            ad(LOP_LOADK, 1, 0),
+            ad(LOP_LOADK, 1, 0),
+            bc(LOP_NEWTABLE, 1, 0, 0), nop(), ad(LOP_LOADK, 2, 0), bc(LOP_SETTABLEKS, 2, 1, 0), nop(), bc(LOP_CALL, 0, 2, 1),
+            ad(LOP_LOADK, 1, 1), ad(LOP_LOADK, 2, 1),
+            bc(LOP_MULK, 3, 0, 0),
+            bc(LOP_RETURN, 0, 1, 0),
+        ], vec![Constant::Number(0.25), Constant::Number(0.5)]);
+        let chunk = prototype(1, &[LOP_NEWCLOSURE, LOP_NEWCLOSURE, LOP_NEWCLOSURE, LOP_RETURN]);
+        let lines = vec![
+            vec![Some(2), Some(2)],
+            vec![Some(5), Some(5), Some(2), Some(5), Some(5), Some(6)],
+            vec![Some(2), Some(9), Some(5), Some(5), Some(2), Some(5), Some(5), Some(9), Some(2), Some(2), Some(10), Some(11)],
+            vec![Some(1), Some(4), Some(8), Some(12)],
+        ];
+        let copies = inlined_copies(&[frames, linear, caller, chunk], &lines, 3).unwrap();
+        let quarter = 0.25f64.to_bits();
+        let half = 0.5f64.to_bits();
+        let counted = |helper: u32, bits: u64| copies.constant_copies.get(&(2, helper, bits)).copied().unwrap_or_default();
+        assert_eq!(counted(0, quarter), ast::deinline::evidence::ConstantCopies { outermost: 1, nested: 1 });
+        assert_eq!(counted(0, half), ast::deinline::evidence::ConstantCopies { outermost: 2, nested: 0 });
+        assert_eq!(copies.constant_refs.get(&(2, quarter)), Some(&4), "two copies, a load and a MULK by hand");
+        assert_eq!(copies.constant_refs.get(&(2, half)), Some(&2));
+        // The two folded copies back to back are two copies of `frames`.
+        assert_eq!(copies.copies(Some(2), 0), 3);
+        assert_eq!(copies.copies(Some(2), 1), 1);
+        // `linear`'s own code loads no constant on `frames`' line: nothing
+        // folded there.
+        assert!(copies.constant_copies.keys().all(|&(caller, ..)| caller == 2));
+    }
+
+    /// A copy of a one-line helper and one folded whole on its line, either
+    /// way round, are two copies; the caller's own `return` after a folded
+    /// copy is no copy. A function whose code is all copies of helpers
+    /// defined before it (`return function(k) return frames(k), frames(90)
+    /// end`) holds them: its span is its first line alone.
+    #[test]
+    fn folded_copies_end_where_they_load_and_functions_made_of_copies_hold_theirs() {
+        use OpCode::*;
+        let bc = |op_code, a, b, c| Instruction::BC { op_code, a, b, c, aux: 0 };
+        let ad = |op_code, a, d| Instruction::AD { op_code, a, d, aux: 0 };
+        let with = |line_defined, instructions: Vec<Instruction>, constants: Vec<Constant>| Function {
+            instructions,
+            constants,
+            ..prototype(line_defined, &[])
+        };
+        let frames = || with(1, vec![bc(LOP_DIVK, 1, 0, 0), bc(LOP_RETURN, 1, 2, 0)], vec![Constant::Number(60.0)]);
+        let chunk = || prototype(1, &[LOP_NEWCLOSURE, LOP_NEWCLOSURE, LOP_RETURN]);
+        // p1 at line 10, every PC on `frames`' line 2.
+        for instructions in [
+            vec![bc(LOP_DIVK, 1, 0, 0), ad(LOP_LOADK, 2, 0), bc(LOP_RETURN, 1, 3, 0)],
+            vec![ad(LOP_LOADK, 2, 0), bc(LOP_DIVK, 1, 0, 0), bc(LOP_RETURN, 1, 3, 0)],
+        ] {
+            let caller = with(10, instructions, vec![Constant::Number(1.5)]);
+            let lines = vec![vec![Some(2), Some(2)], vec![Some(2), Some(2), Some(2)], vec![Some(1), Some(10), Some(12)]];
+            let copies = inlined_copies(&[frames(), caller, chunk()], &lines, 2).unwrap();
+            assert_eq!(copies.copies(Some(1), 0), 2);
+            assert_eq!(copies.constant_copies.get(&(1, 0, 1.5f64.to_bits())).map(|counted| counted.outermost), Some(1));
+        }
+        let caller = with(10, vec![ad(LOP_LOADK, 2, 0), bc(LOP_RETURN, 2, 2, 0)], vec![Constant::Number(1.5)]);
+        let lines = vec![vec![Some(2), Some(2)], vec![Some(2), Some(2)], vec![Some(1), Some(10), Some(12)]];
+        let copies = inlined_copies(&[frames(), caller, chunk()], &lines, 2).unwrap();
+        assert_eq!(copies.copies(Some(1), 0), 1);
+        // A helper with a constant load or a `^` of its own never folds
+        // whole as far as the census tells.
+        let loads = with(1, vec![ad(LOP_LOADN, 1, 2), bc(LOP_DIV, 1, 1, 0), bc(LOP_RETURN, 1, 2, 0)], vec![]);
+        let pow = with(1, vec![bc(LOP_POWK, 1, 0, 0), bc(LOP_RETURN, 1, 2, 0)], vec![Constant::Number(2.0)]);
+        for helper in [loads, pow] {
+            let caller = with(10, vec![ad(LOP_LOADN, 2, 9), bc(LOP_RETURN, 2, 2, 0)], vec![]);
+            let lines = vec![vec![Some(2); helper.instructions.len()], vec![Some(2), Some(11)], vec![Some(1), Some(10), Some(12)]];
+            let copies = inlined_copies(&[helper, caller, chunk()], &lines, 2).unwrap();
+            assert!(copies.constant_copies.is_empty());
+        }
+    }
+
+    /// Copies back to back with no code of the caller between them: a void
+    /// helper's copies end at its last statement (its `RETURN`, alone on its
+    /// `end` line, is never copied), and a one-line helper's copies with
+    /// operations folded away for constant arguments start again where its
+    /// first operation comes with another of its operations after it.
+    #[test]
+    fn copies_back_to_back_split_without_the_return_and_with_folded_operations() {
+        use OpCode::*;
+        let bc = |op_code, a, b, c| Instruction::BC { op_code, a, b, c, aux: 0 };
+        let with = |line_defined, instructions: Vec<Instruction>| Function { instructions, ..prototype(line_defined, &[]) };
+        let chunk = || prototype(1, &[LOP_NEWCLOSURE, LOP_NEWCLOSURE, LOP_RETURN]);
+        // p0, lines 1-4: `local function fade(p, k) p.A = 1 - k; p.B = k * 10 end`,
+        // its statements on lines 2-3 and its RETURN on line 4.
+        let fade = with(1, vec![bc(LOP_SUBRK, 2, 0, 1), bc(LOP_SETTABLE, 2, 0, 0), bc(LOP_MULK, 2, 1, 0), bc(LOP_SETTABLE, 2, 0, 0), bc(LOP_RETURN, 0, 1, 0)]);
+        // p1 at line 6: three copies, two with `k` folded (constant loads).
+        let caller = with(6, vec![
+            Instruction::AD { op_code: LOP_LOADN, a: 3, d: 5, aux: 0 }, bc(LOP_SETTABLE, 3, 0, 0), Instruction::AD { op_code: LOP_LOADN, a: 3, d: 5, aux: 0 }, bc(LOP_SETTABLE, 3, 0, 0),
+            Instruction::AD { op_code: LOP_LOADN, a: 3, d: 5, aux: 0 }, bc(LOP_SETTABLE, 3, 1, 0), Instruction::AD { op_code: LOP_LOADN, a: 3, d: 5, aux: 0 }, bc(LOP_SETTABLE, 3, 1, 0),
+            bc(LOP_SUBRK, 3, 0, 2), bc(LOP_SETTABLE, 3, 2, 0), bc(LOP_MULK, 3, 2, 0), bc(LOP_SETTABLE, 3, 2, 0),
+            bc(LOP_RETURN, 0, 1, 0),
+        ]);
+        let lines = vec![
+            vec![Some(2), Some(2), Some(3), Some(3), Some(4)],
+            vec![Some(2), Some(2), Some(3), Some(3), Some(2), Some(2), Some(3), Some(3), Some(2), Some(2), Some(3), Some(3), Some(7)],
+            vec![Some(1), Some(6), Some(8)],
+        ];
+        let copies = inlined_copies(&[fade, caller, chunk()], &lines, 2).unwrap();
+        assert_eq!(copies.copies(Some(1), 0), 3);
+        // p0, lines 1-2: `map(x, a, b, c, d) return (x - a) * (d - c) / (b - a) + c`;
+        // p1 at line 4: `f(map(y, 100, 350, 0.28, 1), map(y, 50, 100, 0, 1))`,
+        // each copy `SUBK, MULK, DIVK, ADDK` (two subtractions folded).
+        let map = with(1, vec![
+            bc(LOP_SUB, 5, 0, 1), bc(LOP_SUB, 6, 4, 3), bc(LOP_MUL, 5, 5, 6), bc(LOP_SUB, 6, 2, 1), bc(LOP_DIV, 5, 5, 6),
+            bc(LOP_ADD, 5, 5, 3), bc(LOP_RETURN, 5, 2, 0),
+        ]);
+        let caller = with(4, vec![
+            bc(LOP_SUBK, 2, 0, 0), bc(LOP_MULK, 2, 2, 1), bc(LOP_DIVK, 2, 2, 2), bc(LOP_ADDK, 2, 2, 3),
+            bc(LOP_SUBK, 3, 0, 4), bc(LOP_MULK, 3, 3, 5), bc(LOP_DIVK, 3, 3, 4), bc(LOP_ADDK, 3, 3, 6),
+            bc(LOP_RETURN, 2, 3, 0),
+        ]);
+        let lines = vec![vec![Some(2); 7], vec![Some(2), Some(2), Some(2), Some(2), Some(2), Some(2), Some(2), Some(2), Some(5)], vec![Some(1), Some(4), Some(7)]];
+        let copies = inlined_copies(&[map, caller, chunk()], &lines, 2).unwrap();
+        assert_eq!(copies.copies(Some(1), 0), 2);
+    }
+
+    #[test]
+    fn copies_whose_first_or_last_lines_folded_away_are_told_apart() {
+        use OpCode::*;
+        let chunk = || prototype(1, &[LOP_NEWCLOSURE, LOP_NEWCLOSURE, LOP_NEWCLOSURE, LOP_RETURN]);
+        // p0, lines 1-5: `local function add(holder, name, value) local e =
+        // make(); e.Name = name; if value then e.Value = value end end`;
+        // p1 at line 7: two copies with `value` nil, line 4 folded away.
+        // (`SETTABLEKS` takes an auxiliary word.)
+        let add = prototype(1, &[LOP_GETUPVAL, LOP_CALL, LOP_SETTABLEKS, LOP_NOP, LOP_JUMPIFNOT, LOP_SETTABLEKS, LOP_NOP, LOP_RETURN]);
+        let caller = prototype(7, &[LOP_GETUPVAL, LOP_CALL, LOP_SETTABLEKS, LOP_NOP, LOP_GETUPVAL, LOP_CALL, LOP_SETTABLEKS, LOP_NOP, LOP_RETURN]);
+        let lines = vec![
+            vec![Some(2), Some(2), Some(3), Some(3), Some(4), Some(4), Some(4), Some(5)],
+            vec![Some(2), Some(2), Some(3), Some(3), Some(2), Some(2), Some(3), Some(3), Some(8)],
+            vec![Some(1), Some(7), Some(9)],
+        ];
+        let copies = inlined_copies(&[add, caller, prototype(1, &[LOP_NEWCLOSURE, LOP_NEWCLOSURE, LOP_RETURN])], &lines, 2).unwrap();
+        assert_eq!(copies.copies(Some(1), 0), 2);
+        // p0, line 2: `next(a, b)`; p1, lines 4-6: `jitter(v, w) local o =
+        // next(-w, w); return v + o`, holding a copy of p0; p2 at line 8 runs
+        // a copy of p1 with `w` constant: its line 5 folded away, it opens
+        // with p0's code and goes on on p1's line 6.
+        let next = prototype(1, &[LOP_GETUPVAL, LOP_CALL, LOP_RETURN]);
+        let jitter = prototype(4, &[LOP_MINUS, LOP_GETUPVAL, LOP_CALL, LOP_ADD, LOP_RETURN]);
+        let caller = prototype(8, &[LOP_GETUPVAL, LOP_CALL, LOP_ADD, LOP_RETURN]);
+        let lines = vec![
+            vec![Some(2), Some(2), Some(2)],
+            vec![Some(5), Some(2), Some(2), Some(6), Some(6)],
+            vec![Some(2), Some(2), Some(6), Some(9)],
+            vec![Some(1), Some(4), Some(8), Some(10)],
+        ];
+        let copies = inlined_copies(&[next, jitter, caller, chunk()], &lines, 3).unwrap();
+        assert_eq!(copies.copies(Some(2), 1), 1);
+        assert_eq!(copies.copies(Some(2), 0), 0);
+        assert_eq!(copies.nested_copies.get(&(2, 0)), Some(&1));
+        assert!(copies.nested(Some(2), 1, 0));
+    }
+
+    #[test]
+    fn copies_that_are_one_return_each_are_told_apart() {
+        use OpCode::*;
+        // p0: `if raw then return f(x) * 2 else return f(x) end`, with a
+        // value returned on line 3 and on line 5. A constant `raw` leaves
+        // one of them.
+        let helper = || {
+            let mut helper = prototype(1, &[LOP_JUMPIFNOT, LOP_GETUPVAL, LOP_CALL, LOP_MULK, LOP_RETURN, LOP_GETUPVAL, LOP_CALL, LOP_RETURN]);
+            helper.instructions[4] = bc(LOP_RETURN, 2);
+            helper.instructions[7] = bc(LOP_RETURN, 2);
+            helper
+        };
+        let own = vec![Some(2), Some(3), Some(3), Some(3), Some(3), Some(5), Some(5), Some(5)];
+        let main = || prototype(1, &[LOP_NEWCLOSURE, LOP_NEWCLOSURE, LOP_RETURN]);
+        let count = |body: &[OpCode], lines: &[u32]| {
+            let caller = prototype(8, body);
+            let lines = vec![own.clone(), lines.iter().copied().map(Some).collect(), vec![Some(1), Some(8), Some(10)]];
+            inlined_copies(&[helper(), caller, main()], &lines, 2).unwrap().copies(Some(1), 0)
+        };
+        // One arm, then the other: line 5 cannot run after line 3.
+        assert_eq!(count(&[LOP_GETUPVAL, LOP_CALL, LOP_MULK, LOP_GETUPVAL, LOP_CALL, LOP_RETURN], &[3, 3, 3, 5, 5, 9]), 2);
+        // The same arm twice.
+        assert_eq!(count(&[LOP_GETUPVAL, LOP_CALL, LOP_MULK, LOP_GETUPVAL, LOP_CALL, LOP_MULK, LOP_RETURN], &[3, 3, 3, 3, 3, 3, 9]), 2);
+        // Both arms of one copy: a jump leaves the first.
+        assert_eq!(count(&[LOP_JUMPIFNOT, LOP_GETUPVAL, LOP_CALL, LOP_MULK, LOP_JUMP, LOP_GETUPVAL, LOP_CALL, LOP_RETURN],
+            &[2, 3, 3, 3, 3, 5, 5, 9]), 1);
+        // The caller's own use of the value stays on the copy's line.
+        assert_eq!(count(&[LOP_GETUPVAL, LOP_CALL, LOP_MULK, LOP_ADDK, LOP_RETURN], &[3, 3, 3, 3, 9]), 1);
+    }
+
+    #[test]
+    fn copies_are_told_apart_by_the_copies_inside_them() {
+        use OpCode::*;
+        // p0, line 2: `random()`; p1, line 5: `return lo + random() * (hi -
+        // lo)`, holding one copy of p0. Luau leaves the operations after an
+        // inlined call on that call's line.
+        let random = || prototype(1, &[LOP_GETUPVAL, LOP_CALL, LOP_RETURN]);
+        let range = |tail: &[OpCode]| prototype(4, &[&[LOP_GETUPVAL, LOP_CALL, LOP_SUB, LOP_MUL, LOP_ADD], tail, &[LOP_RETURN]].concat());
+        let main = || prototype(1, &[LOP_NEWCLOSURE, LOP_NEWCLOSURE, LOP_NEWCLOSURE, LOP_RETURN]);
+        let copy = [LOP_LOADN, LOP_GETUPVAL, LOP_CALL, LOP_MULK, LOP_ADD];
+        let count = |tail: &[OpCode], body: &[OpCode], own: &[u32]| {
+            let lines = vec![
+                vec![Some(2); 3],
+                [&[Some(2), Some(2), Some(5), Some(5), Some(5)], &vec![Some(5); tail.len()][..], &[Some(5)]].concat(),
+                own.iter().copied().map(Some).collect(),
+                vec![Some(1), Some(4), Some(8), Some(10)],
+            ];
+            let mut caller = prototype(8, body);
+            for instruction in &mut caller.instructions {
+                if matches!(instruction, Instruction::BC { op_code: LOP_LOADN, .. }) {
+                    *instruction = Instruction::AD { op_code: LOP_LOADN, a: 0, d: 3, aux: 0 };
+                }
+            }
+            let copies = inlined_copies(&[random(), range(tail), caller, main()], &lines, 3).unwrap();
+            (copies.copies(Some(2), 1), copies.copies(Some(2), 0))
+        };
+        // `range(1, 2), range(3, 4)`.
+        let pair = [&copy[..], &copy, &[LOP_RETURN]].concat();
+        assert_eq!(count(&[], &pair, &[5, 2, 2, 2, 2, 5, 2, 2, 2, 2, 9]), (2, 0));
+        // `range(1, 2), random()`: none of `range`'s code before the second.
+        let mixed = [&copy[..], &[LOP_GETUPVAL, LOP_CALL, LOP_RETURN]].concat();
+        assert_eq!(count(&[], &mixed, &[5, 2, 2, 2, 2, 2, 2, 9]), (1, 1));
+        // A loop of the helper may have been unrolled: no more than one.
+        assert_eq!(count(&[LOP_FORNLOOP], &pair, &[5, 2, 2, 2, 2, 5, 2, 2, 2, 2, 9]).0, 1);
+    }
+
+    #[test]
+    fn scalar_candidate_requires_cost_and_fixed_return_arity() {
+        use OpCode::*;
+        let mut body = vec![bc(LOP_MULK, 0), bc(LOP_ADDK, 0), bc(LOP_MULK, 0), bc(LOP_RETURN, 2)];
+        assert!(scalar_body(&body));
+        for arity in [0, 1, 3] {
+            body[3] = bc(LOP_RETURN, arity);
+            assert!(!scalar_body(&body));
+        }
+        assert!(!scalar_body(&[bc(LOP_ADDK, 0), bc(LOP_RETURN, 2)]));
+    }
+
+    #[test]
+    fn calls_captures_storage_loops_and_budget_refuse() {
+        use OpCode::*;
+        let base = vec![bc(LOP_MULK, 0), bc(LOP_ADDK, 0), bc(LOP_MULK, 0), bc(LOP_RETURN, 2)];
+        for opcode in [LOP_CALL, LOP_GETUPVAL, LOP_GETTABLE, LOP_SETGLOBAL, LOP_NEWCLOSURE, LOP_FORNLOOP, LOP_JUMPBACK] {
+            let mut body = base.clone();
+            body.insert(0, bc(opcode, 0));
+            assert!(!scalar_body(&body), "{opcode:?}");
+        }
+        let mut body = base;
+        body.resize(129, bc(LOP_NOP, 0));
+        assert!(!scalar_body(&body));
+    }
+}

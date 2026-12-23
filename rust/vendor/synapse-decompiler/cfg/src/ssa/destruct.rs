@@ -1,11 +1,11 @@
-use std::{cell::{OnceCell, RefCell}, collections::BTreeMap, ops::Deref, rc::Rc};
+use std::cell::OnceCell;
 
-use ast::{LocalRw, RcLocal, Traverse};
+use ast::{LocalRw, RcLocal, SideEffects, Traverse};
 use ast::FxIndexMap as IndexMap;
 use itertools::Itertools;
 use petgraph::{
-    stable_graph::NodeIndex,
-    visit::{Dfs, DfsPostOrder, EdgeRef, NodeIndexable},
+    stable_graph::{EdgeIndex, NodeIndex},
+    visit::{Dfs, EdgeRef, NodeIndexable, Walker},
     Direction,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -13,53 +13,226 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     block::{BlockEdge, BranchType},
     function::Function,
+    ssa::construct::RegisterGroups,
 };
 
 mod liveness;
 mod bindings;
+mod values;
 
 use bindings::BindingSummary;
-use self::liveness::Liveness;
+use values::Values;
+use self::liveness::{Facts, Liveness, Uses};
 
-#[derive(PartialOrd, Ord, PartialEq, Eq, Clone, Copy, Debug)]
-enum ParamOrStatIndex {
-    Param(usize),
-    Stat(usize),
+/// A local's number: its place in [`Locals`].
+type Id = u32;
+const NONE: u32 = u32::MAX;
+/// The value class of a local alone in it.
+const ALONE: u32 = NONE - 1;
+
+/// A block is lifted once. The destination number tags each predecessor
+/// visited while splitting its edges, so parallel edges stay one group.
+#[derive(Default)]
+struct Transfers {
+    visited_for: Vec<u32>,
+    edges: Vec<EdgeIndex>,
+    origins: Vec<(u64, u64)>,
 }
 
-/// A local's final read in each block. `build_def_use` visits blocks once in
-/// increasing dominator preorder, so repeated reads update the final entry
-/// and each new block appends. No per-local block hash table is necessary.
-#[derive(Default, Debug)]
-struct LastUses(Vec<(usize, usize)>);
-
-impl LastUses {
-    fn record(&mut self, block_order: usize, statement: usize) {
-        if let Some((last_block, last_statement)) = self.0.last_mut() {
-            if *last_block == block_order {
-                *last_statement = statement;
-                return;
-            }
-            debug_assert!(*last_block < block_order);
+impl Transfers {
+    fn visit(&mut self, predecessor: NodeIndex, target: NodeIndex) -> bool {
+        let index = predecessor.index();
+        if self.visited_for.len() <= index {
+            self.visited_for.resize(index + 1, NONE);
         }
-        self.0.push((block_order, statement));
-    }
-
-    fn get(&self, block_order: usize) -> Option<usize> {
-        self.0.binary_search_by_key(&block_order, |&(block, _)| block)
-            .ok().map(|index| self.0[index].1)
+        let tag = target.index() as u32;
+        std::mem::replace(&mut self.visited_for[index], tag) != tag
     }
 }
 
-/// Whether two congruence classes have members defined at the same point.
+/// Remove the same ordered positions from both sides of a parallel copy.
+fn remove_positions<T>(operands: &mut Vec<T>, copies: &[(usize, Id, Id)]) {
+    if let [(index, _, _)] = copies {
+        operands.remove(*index);
+        return;
+    }
+    let mut removed = copies.iter().map(|c| c.0).peekable();
+    let mut index = 0;
+    operands.retain(|_| {
+        let keep = removed.next_if_eq(&index).is_none();
+        index += 1;
+        keep
+    });
+}
+
+/// Where a value comes to be: its block's place in dominator preorder, then
+/// its place in the block, parameters before statements.
+#[derive(PartialOrd, Ord, PartialEq, Eq, Clone, Copy, Debug)]
+struct Point(u64);
+
+impl Point {
+    const NOWHERE: Self = Self(u64::MAX);
+    const STATEMENT: u64 = 1 << 31;
+
+    fn block(order: u32) -> Self {
+        Self(u64::from(order) << 32)
+    }
+
+    fn param(order: u32, index: usize) -> Self {
+        Self(Self::block(order).0 | index as u64)
+    }
+
+    fn statement(order: u32, index: usize) -> Self {
+        Self(Self::block(order).0 | Self::STATEMENT | index as u64)
+    }
+
+    fn order(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+
+    fn is_param(self) -> bool {
+        self.0 & Self::STATEMENT == 0
+    }
+}
+
+/// Version IDs use disjoint 64-bit segments. An incoming cell or a
+/// sibling's local can have the same low 32 bits as a version here.
+/// Validate the difference before using it to index any dense table.
+fn version_index(id: u64, base: u64) -> Option<usize> {
+    usize::try_from(id.checked_sub(base)?).ok()
+}
+
+/// The locals of a function, numbered as the destructor meets them, and what
+/// it knows of each.
+#[derive(Default)]
+struct Locals {
+    /// The numbers of the function's own versions, from the stable id
+    /// `minted`, and of the other locals, by stable id.
+    minted: u64,
+    numbers: Vec<Id>,
+    others: FxHashMap<u64, Id>,
+    names: Vec<RcLocal>,
+    infos: Vec<Info>,
+    /// `(local, block, last statement there reading it)`, blocks ascending.
+    reads: Vec<(Id, u32, u32)>,
+}
+
+struct Info {
+    definition: Point,
+    /// Its congruence class; `NONE` for one of its own not made yet.
+    class: u32,
+    /// Its value class, or [`ALONE`]; `NONE` for none yet.
+    value: u32,
+    /// The dominating member holding its value closest to it, if any.
+    equal_ancestor_in: Id,
+    reads: u32,
+    /// Its last entry of [`Locals::reads`].
+    last_read: u32,
+    /// Incoming upvalues, parameters, versions of captured cells, and those
+    /// of unstable cells.
+    incoming: bool,
+    parameter: bool,
+    cell: bool,
+    unstable: bool,
+}
+
+impl Locals {
+    fn new(function: &Function) -> Self {
+        let minted = ast::current_local_id().saturating_sub(function.minted_ids);
+        let statements = function.blocks().map(|(_, block)| block.len()).sum();
+        Self {
+            minted: function.minted_ids,
+            numbers: vec![NONE; minted as usize],
+            names: Vec::with_capacity(statements),
+            infos: Vec::with_capacity(statements),
+            ..Default::default()
+        }
+    }
+
+    fn find(&self, local: &RcLocal) -> Option<Id> {
+        let id = local.stable_id();
+        match version_index(id, self.minted).and_then(|at| self.numbers.get(at)) {
+            Some(&number) => (number != NONE).then_some(number),
+            None => self.others.get(&id).copied(),
+        }
+    }
+
+    fn number(&mut self, local: &RcLocal) -> Id {
+        let id = local.stable_id();
+        let number = match version_index(id, self.minted).and_then(|at| self.numbers.get_mut(at)) {
+            Some(number) => number,
+            None => self.others.entry(id).or_insert(NONE),
+        };
+        if *number == NONE {
+            *number = self.infos.len() as Id;
+            self.names.push(local.clone());
+            self.infos.push(Info {
+                definition: Point::NOWHERE, class: NONE, value: NONE, equal_ancestor_in: NONE,
+                reads: 0, last_read: NONE,
+                incoming: false, parameter: false, cell: false, unstable: false,
+            });
+        }
+        *number
+    }
+
+    fn read(&mut self, local: &RcLocal, block: u32, statement: usize) {
+        let number = self.number(local);
+        let info = &mut self.infos[number as usize];
+        info.reads += 1;
+        match self.reads.get_mut(info.last_read as usize) {
+            Some(last) if last.1 == block => last.2 = statement as u32,
+            _ => {
+                info.last_read = self.reads.len() as u32;
+                self.reads.push((number, block, statement as u32));
+            }
+        }
+    }
+
+    fn name(&self, local: Id) -> &RcLocal {
+        &self.names[local as usize]
+    }
+}
+
+impl std::ops::Index<Id> for Locals {
+    type Output = Info;
+
+    fn index(&self, local: Id) -> &Info {
+        &self.infos[local as usize]
+    }
+}
+
+impl std::ops::IndexMut<Id> for Locals {
+    fn index_mut(&mut self, local: Id) -> &mut Info {
+        &mut self.infos[local as usize]
+    }
+}
+
+fn local_copies(assign: &ast::Assign) -> impl Iterator<Item = (usize, &RcLocal, &RcLocal)> {
+    assign.left.iter().zip(&assign.right).enumerate().filter_map(|(i, (left, right))| {
+        Some((i, left.as_local()?, right.as_local()?))
+    })
+}
+
+/// Whether `statement` copies a local to a local, or is an empty one such a
+/// copy may leave: what coalescing copies changes.
+fn copies(statement: &ast::Statement) -> bool {
+    match statement {
+        ast::Statement::Assign(assign) => local_copies(assign).next().is_some(),
+        ast::Statement::Empty(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether some statement defines a member of each class.
 fn share_definition_point(a: &CongruenceClass, b: &CongruenceClass) -> bool {
     let (small, large) = if a.members.len() <= b.members.len() { (a, b) } else { (b, a) };
-    small.members.keys().any(|key| large.members.contains_key(key))
+    small.members.iter().any(|&(point, _)| large.find(point).is_ok())
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct CongruenceClass {
-    members: BTreeMap<(usize, ParamOrStatIndex), RcLocal>,
+    /// One local per definition point, in their order.
+    members: Vec<(Point, Id)>,
     bindings: OnceCell<BindingSummary>,
     /// Holds the versions of a captured cell (`coalesce_upvalues`), joined
     /// without an interference walk: [`Destructor::check_interfere`] then
@@ -68,88 +241,311 @@ struct CongruenceClass {
 }
 
 impl CongruenceClass {
-    fn insert(&mut self, key: (usize, ParamOrStatIndex), local: RcLocal) {
-        match self.members.entry(key) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
+    fn locals(&self) -> impl Iterator<Item = Id> + '_ {
+        self.members.iter().map(|&(_, local)| local)
+    }
+
+    fn find(&self, point: Point) -> Result<usize, usize> {
+        self.members.binary_search_by_key(&point, |member| member.0)
+    }
+
+    /// The last member before `point`.
+    fn before(&self, point: Point) -> Option<(Point, Id)> {
+        self.members[..self.members.partition_point(|member| member.0 < point)].last().copied()
+    }
+
+    fn insert(&mut self, point: Point, local: Id, names: &[RcLocal]) {
+        match self.find(point) {
+            Err(at) => {
                 if let Some(summary) = self.bindings.get_mut() {
-                    summary.add_local(&local);
+                    summary.add_local(&names[local as usize]);
                     ast::telemetry::count("destruct_binding_summary_incremental_members", 1);
                 }
-                entry.insert(local);
+                self.members.insert(at, (point, local));
             }
-            std::collections::btree_map::Entry::Occupied(mut entry) => {
-                entry.insert(local);
-                // A same-key replacement can remove the only restrictive
-                // member. Aggregate union cannot subtract its old facts.
+            Ok(at) => {
+                self.members[at].1 = local;
+                // Replacement can remove the only witness for a role or debug
+                // binding, so rebuild instead of retaining stale evidence.
                 self.bindings.take();
                 ast::telemetry::count("destruct_binding_summary_replacement_invalidations", 1);
             }
         }
     }
 
-    fn extend(&mut self, other: Self) {
+    /// Takes `other`'s members, in place of its own where they share a point.
+    fn extend(&mut self, other: Self, names: &[RcLocal]) {
         self.holds_cell |= other.holds_cell;
         let was_empty = self.members.is_empty();
         let incoming = other.bindings.into_inner();
-        let mut overlap = false;
-        let mut incremental_members = 0;
-        // Detect replacement during the mandatory inserts, with no extra
-        // disjointness scan of either class. Preserve right-hand replacement
-        // semantics and the existing ordered member keys.
-        for (key, local) in other.members {
-            match self.members.entry(key) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    if incoming.is_none() && let Some(summary) = self.bindings.get_mut() {
-                        summary.add_local(&local);
-                        incremental_members += 1;
-                    }
-                    entry.insert(local);
+        if incoming.is_none() && let Some(summary) = self.bindings.get_mut() {
+            other.members.iter().for_each(|&(_, local)| summary.add_local(&names[local as usize]));
+            ast::telemetry::count("destruct_binding_summary_incremental_members", other.members.len() as u64);
+        }
+        let expected = self.members.len() + other.members.len();
+        if self.members.last().zip(other.members.first()).is_none_or(|(last, first)| last.0 < first.0) {
+            self.members.extend(other.members);
+        } else if let [member] = other.members[..] {
+            match self.find(member.0) {
+                Err(at) => self.members.insert(at, member),
+                Ok(at) => self.members[at] = member,
+            }
+        } else {
+            // Read the original prefix and fill the union from the back.
+            // The gap holds the unconsumed donor plus one space per overlap.
+            let mut read = self.members.len();
+            let mut write = expected;
+            self.members.resize(expected, (Point::NOWHERE, NONE));
+            for member in other.members.into_iter().rev() {
+                while read != 0 && self.members[read - 1].0 > member.0 {
+                    read -= 1;
+                    write -= 1;
+                    self.members[write] = self.members[read];
                 }
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    entry.insert(local);
-                    overlap = true;
-                    self.bindings.take();
+                if read != 0 && self.members[read - 1].0 == member.0 {
+                    read -= 1;
                 }
+                write -= 1;
+                self.members[write] = member;
+            }
+            if read != write {
+                self.members.copy_within(write.., read);
+                self.members.truncate(expected - (write - read));
             }
         }
-        if incremental_members != 0 {
-            ast::telemetry::count("destruct_binding_summary_incremental_members", incremental_members);
-        }
-        if overlap {
+        if self.members.len() < expected {
+            self.bindings.take();
             ast::telemetry::count("destruct_binding_summary_replacement_invalidations", 1);
         } else if let Some(incoming) = incoming {
             if let Some(summary) = self.bindings.get_mut() {
                 summary.merge(incoming);
                 ast::telemetry::count("destruct_binding_summary_merges", 1);
             } else if was_empty {
-                // Transfer a donor's existing cache; never eagerly build an
-                // uncached receiver merely because a donor was queried.
+                // `take(con_class_b)` leaves an empty class. Moving a complete
+                // summary into it needs no member traversal.
                 self.bindings.set(incoming).ok().unwrap();
                 ast::telemetry::count("destruct_binding_summary_cache_transfers", 1);
             }
         }
     }
 
-    fn bindings(&self) -> &BindingSummary {
+    fn bindings(&self, names: &[RcLocal]) -> &BindingSummary {
         self.bindings.get_or_init(|| {
             ast::telemetry::count("destruct_binding_summary_builds", 1);
             ast::telemetry::count("destruct_binding_summary_full_rebuilds", 1);
             ast::telemetry::count("destruct_binding_summary_members", self.members.len() as u64);
-            BindingSummary::from_locals(self.members.values())
+            BindingSummary::from_locals(self.locals().map(|local| &names[local as usize]))
         })
     }
 }
 
-impl Deref for CongruenceClass {
-    type Target = BTreeMap<(usize, ParamOrStatIndex), RcLocal>;
-    fn deref(&self) -> &Self::Target { &self.members }
-}
+#[cfg(test)]
+mod class_cache_tests {
+    use std::collections::BTreeMap;
+    use super::*;
 
-impl PartialEq for CongruenceClass {
-    fn eq(&self, other: &Self) -> bool { self.members == other.members }
-}
-impl Eq for CongruenceClass {}
+    #[test]
+    fn matching_low_words_do_not_merge_cells_across_function_segments() {
+        let base = 3u64 << 40;
+        let mut locals = Locals { minted: base, numbers: vec![NONE; 10], ..Default::default() };
+        let incoming = RcLocal::with_id(7);
+        let version = RcLocal::with_id(base + 7);
+        let sibling = RcLocal::with_id(base + (1u64 << 40) + 7);
+        assert_eq!(version_index(incoming.stable_id(), base), None);
+        assert_eq!(version_index(version.stable_id(), base), Some(7));
+        let ids = [&incoming, &version, &sibling].map(|local| locals.number(local));
+        assert_eq!(ids, [0, 1, 2]);
+        for (expected, local) in ids.into_iter().zip([&incoming, &version, &sibling]) {
+            assert_eq!(locals.find(local), Some(expected));
+            assert_eq!(locals.name(expected), local);
+        }
+    }
 
+    fn summary(locals: &[&RcLocal]) -> BindingSummary {
+        BindingSummary::from_locals(locals.iter().copied())
+    }
+
+    fn own_summary(class: &CongruenceClass, names: &[RcLocal]) -> BindingSummary {
+        BindingSummary::from_locals(class.locals().map(|local| &names[local as usize]))
+    }
+
+    #[test]
+    fn membership_changes_invalidate_binding_summary() {
+        let names = [RcLocal::default(), RcLocal::default(), RcLocal::default()];
+        let [parameter, separate, neutral] = [0, 1, 2];
+        names[0].0.lock().4.parameter = true;
+        names[1].0.lock().4.separate_from_parameter = true;
+        let with_parameter = summary(&[&names[0]]);
+        let key = Point::statement(0, 0);
+        let mut class = CongruenceClass::default();
+        class.insert(key, parameter, &names);
+        assert!(class.bindings(&names).compatible(class.bindings(&names)));
+        // A replacement can change constraints without changing class length.
+        class.insert(key, separate, &names);
+        assert!(!class.bindings(&names).compatible(&with_parameter));
+        class.insert(key, neutral, &names);
+        assert!(class.bindings(&names).compatible(&with_parameter));
+        let mut other = CongruenceClass::default();
+        other.insert(Point::statement(1, 0), separate, &names);
+        class.extend(other, &names);
+        assert!(!class.bindings(&names).compatible(&with_parameter));
+        class.insert(Point::statement(2, 0), parameter, &names);
+        assert!(!class.bindings(&names).compatible(class.bindings(&names)));
+    }
+
+    #[test]
+    fn cached_class_unions_reuse_summaries_without_rescanning_members() {
+        for count in [64, 256, 1024] {
+            let names: Vec<_> = (0..count).map(|_| RcLocal::default()).collect();
+            let mut class = CongruenceClass::default();
+            class.bindings(&names);
+            bindings::SUMMARY_LOCAL_VISITS.with(|visits| visits.set(0));
+            for index in 0..count {
+                let mut donor = CongruenceClass::default();
+                donor.insert(Point::statement(index as u32, 0), index as Id, &names);
+                donor.bindings(&names);
+                class.extend(donor, &names);
+                assert!(class.bindings.get().is_some());
+                class.bindings(&names);
+            }
+            assert_eq!(bindings::SUMMARY_LOCAL_VISITS.with(|visits| visits.get()), count);
+            assert_eq!(*class.bindings(&names), own_summary(&class, &names));
+        }
+    }
+
+    #[test]
+    fn initial_summary_builds_remain_lazy_and_cached_insertions_are_incremental() {
+        let names: Vec<_> = (0..5).map(|_| RcLocal::default()).collect();
+        names[0].0.lock().4.parameter = true;
+        names[2].0.lock().4.separate_from_parameter = true;
+        bindings::SUMMARY_LOCAL_VISITS.with(|visits| visits.set(0));
+        let mut class = CongruenceClass::default();
+        class.insert(Point::param(0, 0), 0, &names);
+        class.insert(Point::statement(0, 0), 1, &names);
+        let mut donor = CongruenceClass::default();
+        donor.insert(Point::statement(1, 0), 2, &names);
+        donor.bindings(&names);
+        class.extend(donor, &names);
+        assert!(class.bindings.get().is_none());
+        assert_eq!(bindings::SUMMARY_LOCAL_VISITS.with(|visits| visits.get()), 1);
+        class.bindings(&names);
+        assert_eq!(bindings::SUMMARY_LOCAL_VISITS.with(|visits| visits.get()), 4);
+        class.insert(Point::statement(2, 0), 3, &names);
+        class.bindings(&names);
+        assert_eq!(bindings::SUMMARY_LOCAL_VISITS.with(|visits| visits.get()), 5);
+        let mut uncached = CongruenceClass::default();
+        uncached.insert(Point::statement(3, 0), 4, &names);
+        class.extend(uncached, &names);
+        assert_eq!(bindings::SUMMARY_LOCAL_VISITS.with(|visits| visits.get()), 6);
+        assert_eq!(*class.bindings(&names), own_summary(&class, &names));
+
+        let mut empty = CongruenceClass::default();
+        let before = bindings::SUMMARY_LOCAL_VISITS.with(|visits| visits.get());
+        empty.extend(class, &names);
+        assert!(empty.bindings.get().is_some());
+        empty.bindings(&names);
+        assert_eq!(bindings::SUMMARY_LOCAL_VISITS.with(|visits| visits.get()), before);
+    }
+
+    #[test]
+    fn overlapping_member_keys_replace_and_invalidate_even_with_cached_donors() {
+        let names = [RcLocal::default(), RcLocal::default(), RcLocal::default()];
+        let [parameter, separate, neutral] = [0, 1, 2];
+        names[0].0.lock().4.parameter = true;
+        names[1].0.lock().4.separate_from_parameter = true;
+        let key = Point::statement(0, 0);
+        for cached_donor in [false, true] {
+            let mut class = CongruenceClass::default();
+            class.insert(key, parameter, &names);
+            class.bindings(&names);
+            let mut donor = CongruenceClass::default();
+            // Include disjoint entries on either side of the overlapping key.
+            donor.insert(Point::param(0, 0), separate, &names);
+            donor.insert(key, neutral, &names);
+            donor.insert(Point::statement(1, 0), neutral, &names);
+            if cached_donor { donor.bindings(&names); }
+            let expected = donor.members.clone();
+            class.extend(donor, &names);
+            assert_eq!(class.members, expected);
+            assert!(class.bindings.get().is_none(), "replacement must discard stale role facts");
+            assert_eq!(*class.bindings(&names), own_summary(&class, &names));
+            assert!(class.bindings(&names).compatible(&summary(&[&names[1]])));
+            // Replacing with the same identity must still take the invalidation
+            // path; no hidden assumption about metadata changes is introduced.
+            class.insert(key, neutral, &names);
+            assert!(class.bindings.get().is_none());
+        }
+    }
+
+    #[test]
+    fn descending_merge_matches_right_biased_union_for_every_overlap() {
+        let names: Vec<_> = (0..12).map(|_| RcLocal::default()).collect();
+        for mask in 0..64 {
+            for supplied in 0..64 {
+                let mut classes = [CongruenceClass::default(), CongruenceClass::default()];
+                let mut expected = BTreeMap::new();
+                for (side, bits) in [mask, supplied].into_iter().enumerate() {
+                    for i in 0..6 {
+                        if bits & (1 << i) != 0 {
+                            let key = Point::statement(0, i);
+                            let value = (side * 6 + i) as Id;
+                            classes[side].insert(key, value, &names);
+                            expected.insert(key, value);
+                        }
+                    }
+                }
+                let [mut class, donor] = classes;
+                class.members.reserve(12);
+                let storage = class.members.as_ptr();
+                class.bindings(&names);
+                donor.bindings(&names);
+                class.extend(donor, &names);
+                assert_eq!(class.members.as_ptr(), storage);
+                assert_eq!(class.members, expected.into_iter().collect::<Vec<_>>());
+                assert_eq!(class.bindings.get().is_none(), mask & supplied != 0);
+            }
+        }
+    }
+
+    #[test]
+    fn cached_mutation_sequence_matches_ordered_members_and_pairwise_evidence() {
+        let pool: Vec<_> = (0..12).map(|index| {
+            let local = RcLocal::default();
+            let mut metadata = local.0.lock();
+            metadata.4.parameter = index & 1 != 0;
+            metadata.4.separate_from_parameter = index & 2 != 0;
+            let origin = if index < 4 { ast::BindingOrigin::Function { prototype: index } }
+                else { ast::BindingOrigin::DebugLocal { prototype: 0, register: 0, start_pc: index / 4, end_pc: 3 } };
+            metadata.add_source_binding(ast::SourceBinding { origin, name: "sameSpelling".into() });
+            drop(metadata);
+            local
+        }).collect();
+        let mut class = CongruenceClass::default();
+        let mut expected = BTreeMap::new();
+        let mut state = 1u64;
+        let mut next = || { state = state.wrapping_mul(6364136223846793005).wrapping_add(1); (state >> 32) as usize };
+        for step in 0..256 {
+            let mut donor = CongruenceClass::default();
+            let width = if step < pool.len() { 1 } else { 1 + next() % 4 };
+            for slot in 0..width {
+                let key = if step < pool.len() { Point::statement(0, 0) }
+                    else if slot % 2 == 0 { Point::param(next() as u32 % 3, next() % 5) }
+                    else { Point::statement(next() as u32 % 3, next() % 5) };
+                let local = if step < pool.len() { step } else { next() % pool.len() } as Id;
+                expected.insert(key, local);
+                donor.insert(key, local, &pool);
+            }
+            if step % 2 == 0 { donor.bindings(&pool); }
+            class.extend(donor, &pool);
+            assert_eq!(class.members, expected.iter().map(|(&key, &local)| (key, local)).collect::<Vec<_>>(), "step {step}");
+            assert_eq!(*class.bindings(&pool), own_summary(&class, &pool), "step {step}");
+            for probe in &pool {
+                let compatible = expected.values().all(|&local| pool[local as usize].source_bindings_compatible(probe));
+                assert_eq!(class.bindings(&pool).compatible(&summary(&[probe])), compatible);
+            }
+        }
+    }
+}
 
 // Benoit Boissinot, Alain Darte, Fabrice Rastello, Benoît Dupont de Dinechin, Christophe Guillon.
 // Revisiting Out-of-SSA Translation for Correctness, Code Quality, and Efficiency. [Research Report]
@@ -161,54 +557,70 @@ pub struct Destructor<'a> {
     function: &'a mut Function,
     upvalue_to_group: IndexMap<RcLocal, RcLocal>,
     upvalues_in: FxHashSet<RcLocal>,
-    values: FxHashMap<RcLocal, Rc<RefCell<FxHashSet<RcLocal>>>>,
-    // map( local -> rc_map( local -> (pre-order block index, param index) ) )
-    // TODO: hash map?
-    congruence_classes: FxHashMap<RcLocal, Rc<RefCell<CongruenceClass>>>,
-    equal_ancestor_in: FxHashMap<RcLocal, RcLocal>,
-    equal_ancestor_out: FxHashMap<RcLocal, RcLocal>,
-    local_defs: FxHashMap<RcLocal, (usize, NodeIndex, ParamOrStatIndex)>,
-    local_last_use: FxHashMap<RcLocal, LastUses>,
-    /// Dominator-tree children per node index, in CFG node order.
-    dominator_children: Vec<Vec<NodeIndex>>,
-    dominator_parent: Vec<Option<NodeIndex>>,
-    // Half-open DFS intervals provide ancestor queries in O(1), with O(V)
-    // storage instead of copying every ancestor on a deep dominator chain.
-    /// Dominator-tree preorder interval per node index.
-    dominators: Vec<(usize, usize)>,
+    locals: Locals,
+    classes: Vec<CongruenceClass>,
+    /// Value classes of several locals, by number.
+    values: Values,
+    /// Dominating (local, side of the comparison) pairs for one walk.
+    interference_stack: Vec<(Id, usize)>,
+    equal_ancestor_out: FxHashMap<Id, Id>,
+    /// The reachable blocks in dominator preorder, and each one's place in it
+    /// by node index.
+    blocks: Vec<NodeIndex>,
+    order: Vec<u32>,
+    /// Per place in `blocks`, the immediate dominator's place. Empty for a
+    /// terminal function, as is `subtree_end`.
+    dominator_parent: Vec<u32>,
+    /// Per place in `blocks`, the place after the last block it dominates:
+    /// half-open preorder intervals answer ancestor queries in O(1) with O(V)
+    /// storage, where a deep dominator chain has quadratically many ancestors.
+    subtree_end: Vec<u32>,
+    /// Empty for a terminal function.
     liveness: Liveness,
+    /// The reachable blocks that copy a local to a local or hold an empty
+    /// statement: coalescing copies changes no other.
+    /// Indexed in dominator preorder, empty if there are no such blocks.
+    copying: Vec<bool>,
     undesirable_blocks: FxHashSet<NodeIndex>,
     terminal_block: Option<NodeIndex>,
     /// Bytecode register (lifter local) of each SSA version, when known.
-    register_groups: Option<&'a FxHashMap<RcLocal, usize>>,
+    register_groups: Option<&'a RegisterGroups>,
     /// [`Self::coalesce_live_self_updates`] runs: off for a function Luau
     /// inlined elsewhere, whose body must keep the shape of its copies.
     live_self_updates: bool,
     /// Roots of the captured cells no closure writes.
     unwritten_cells: Option<&'a FxHashSet<RcLocal>>,
-    /// Registers of the phi transports this destructor creates.
-    transport_groups: FxHashMap<RcLocal, usize>,
-    /// Locals a phi transport carries (`temp = local` on an edge).
+    /// Registers of the phi transports this destructor creates, by stable id
+    /// (ascending, as they are minted).
+    transport_groups: Vec<(u64, usize)>,
+    /// Locals a phi transport carries (`temp = local` on an edge), when some
+    /// cell is unwritten ([`Self::coalesce_unwritten_cell_copy`]).
     transported: FxHashSet<RcLocal>,
     /// Locals closures of this function capture, collected on first use.
     captured: Option<FxHashSet<RcLocal>>,
     /// Roots of the cells whose value may change after a copy of it is
     /// taken ([`Self::find_unstable_cells`]).
     unstable_cells: FxHashSet<RcLocal>,
-    /// `(value's stable id, dominator order, statement)` for every by-value
-    /// capture made by a statement that also writes a local. A closure reads
-    /// its captures whenever it runs, so after that statement has written its
-    /// targets. Recorded in [`Self::build_def_use`]: coalescing removes
-    /// emptied statements, so positions looked up later would be stale.
-    value_captures: FxHashSet<(u64, usize, usize)>,
+    /// `(value, dominator order, statement)` for every by-value capture made
+    /// by a statement that also writes a local. A closure reads its captures
+    /// whenever it runs, so after that statement has written its targets.
+    /// Recorded in [`Self::build_def_use`]: coalescing removes emptied
+    /// statements, so positions looked up later would be stale.
+    value_captures: FxHashSet<(Id, u32, u32)>,
     /// Where closures copy each local: block and statement, recorded with
-    /// `local_defs` so positions compare ([`Self::breaks_copy_capture`]).
-    copy_captures: FxHashMap<RcLocal, Vec<(NodeIndex, usize)>>,
+    /// the definitions so positions compare ([`Self::breaks_copy_capture`]).
+    copy_captures: FxHashMap<Id, Vec<(NodeIndex, usize)>>,
     /// The blocks reachable from a block, filled as copies need them.
     reach: FxHashMap<NodeIndex, FxHashSet<NodeIndex>>,
     /// Value classes a trivial block parameter shares with its one incoming
-    /// value ([`Self::alias_trivial_param_values`]), by class address.
-    value_alias: FxHashMap<usize, usize>,
+    /// value ([`Self::alias_trivial_param_values`]), by [`Self::copy_value`].
+    value_alias: FxHashMap<u64, u64>,
+    /// Edge-split blocks minted by [`Self::lift_block_params`] or
+    /// [`Self::sink_for_step_copies`] solely to hold parallel phi copies.
+    /// Any that become empty once coalescing and sequentialization drop
+    /// redundant self-copies are collapsed back into direct edges so they
+    /// never fragment loop exits for the structurer.
+    split_blocks: Vec<NodeIndex>,
 }
 
 /// Terminal SSA still needs copy/capture coalescing and sequentialization,
@@ -236,7 +648,17 @@ thread_local! {
     static REFERENCE_TERMINAL_DESTRUCTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Analyses a function as if anything in it could coalesce.
+    static FULL_ANALYSIS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
+#[cfg(test)]
+mod terminal_tests;
+
+#[cfg(test)]
+mod capture_tests;
 
 /// Visit the by-value captures of the closures in `statement`, at any depth
 /// of its values (index targets included; nested function bodies aside).
@@ -329,32 +751,29 @@ impl<'a> Destructor<'a> {
         function: &'a mut Function,
         upvalue_to_group: IndexMap<RcLocal, RcLocal>,
         upvalues_in: FxHashSet<RcLocal>,
-        local_count: usize,
     ) -> Self {
         let terminal_block = terminal_destruction_block(function);
         Self {
             function,
             upvalue_to_group,
             upvalues_in,
-            values: FxHashMap::with_capacity_and_hasher(local_count, Default::default()),
-            congruence_classes: FxHashMap::with_capacity_and_hasher(
-                local_count,
-                Default::default(),
-            ),
-            equal_ancestor_in: FxHashMap::default(),
+            locals: Locals::default(),
+            classes: Vec::new(),
+            values: Values::default(),
+            interference_stack: Vec::new(),
             equal_ancestor_out: FxHashMap::default(),
-            local_defs: FxHashMap::with_capacity_and_hasher(local_count, Default::default()),
-            local_last_use: FxHashMap::default(),
-            dominator_children: Vec::new(),
+            blocks: Vec::new(),
+            order: Vec::new(),
             dominator_parent: Vec::new(),
-            dominators: Vec::new(),
+            subtree_end: Vec::new(),
             liveness: Liveness::default(),
+            copying: Vec::new(),
             undesirable_blocks: FxHashSet::default(),
             terminal_block,
             register_groups: None,
             live_self_updates: false,
             unwritten_cells: None,
-            transport_groups: FxHashMap::default(),
+            transport_groups: Vec::new(),
             transported: FxHashSet::default(),
             captured: None,
             unstable_cells: FxHashSet::default(),
@@ -362,6 +781,7 @@ impl<'a> Destructor<'a> {
             copy_captures: FxHashMap::default(),
             reach: FxHashMap::default(),
             value_alias: FxHashMap::default(),
+            split_blocks: Vec::new(),
         }
     }
 
@@ -369,7 +789,7 @@ impl<'a> Destructor<'a> {
     /// registers. `register_groups` maps SSA versions to the lifter local
     /// (register) they came from; versions it does not know keep the legacy
     /// order. See [`Self::coalesce_copies`].
-    pub fn with_register_groups(mut self, register_groups: &'a FxHashMap<RcLocal, usize>) -> Self {
+    pub fn with_register_groups(mut self, register_groups: &'a RegisterGroups) -> Self {
         self.register_groups = Some(register_groups);
         self
     }
@@ -416,45 +836,44 @@ impl<'a> Destructor<'a> {
         })
     }
 
-    fn coalesce_unwritten_cell_copy(&mut self, left: &RcLocal, right: &RcLocal) -> bool {
-        if self.upvalue_to_group.contains_key(left)
-            || self.transported.contains(left)
-            || !self.upvalue_to_group.get(right)
+    fn coalesce_unwritten_cell_copy(&mut self, left: Id, right: Id) -> bool {
+        let [left_name, right_name] = [left, right].map(|local| self.locals.name(local).clone());
+        if self.locals[left].cell
+            || self.transported.contains(&left_name)
+            || !self.upvalue_to_group.get(&right_name)
                 .is_some_and(|cell| self.unwritten_cells.is_some_and(|cells| cells.contains(cell)))
-            || self.captured_locals().contains(left)
+            || self.captured_locals().contains(&left_name)
         {
             return false;
         }
         // A copy keeping a source local of its own (`local second = value`)
         // stays that local, as any copy does.
-        if !left.source_bindings_compatible(right) {
+        if !left_name.source_bindings_compatible(&right_name) {
             return false;
         }
-        let copy = self.get_congruence_class(left.clone()).clone();
-        let cell = self.get_congruence_class(right.clone()).clone();
-        if copy.borrow().len() != 1
-            || Rc::ptr_eq(&copy, &cell)
-            || !cell.borrow().bindings().compatible(copy.borrow().bindings())
-        {
+        let copy = self.class_of(left);
+        let cell = self.class_of(right);
+        if self.class(copy).members.len() != 1 || copy == cell || !self.bindings_compatible(cell, copy) {
             return false;
         }
-        let written_while_live = cell.borrow().values().any(|version| {
+        let written_while_live = self.class(cell).locals().any(|version| {
             version != left && self.dominates(left, version) && self.intersect(version, left)
         });
         if written_while_live {
             return false;
         }
-        self.merge_congruence_classes(&cell, &copy);
+        self.merge_congruence_classes(cell, copy);
         // The class joined without an interference walk, so `left` has no
         // equal ancestor recorded. Later walks only test a candidate against
         // the closest dominating member and that member's equal ancestors:
         // through `left` they must still reach the version it copies, which
         // may outlive it (`tmp = b; b = a; a = tmp` with `a` copied before).
-        self.equal_ancestor_in.insert(left.clone(), right.clone());
+        self.locals[left].equal_ancestor_in = right;
         // `left` is the cell now: no later copy may join another definition
         // to it, which would become a write closures observe.
-        let root = self.upvalue_to_group[right].clone();
-        self.upvalue_to_group.insert(left.clone(), root);
+        let root = self.upvalue_to_group[&right_name].clone();
+        self.upvalue_to_group.insert(left_name, root);
+        self.locals[left].cell = true;
         true
     }
 
@@ -465,6 +884,11 @@ impl<'a> Destructor<'a> {
     /// values and liveness do not show such a change. Found before
     /// `lift_params` adds transports, while phis are still edge arguments.
     fn find_unstable_cells(&self) -> FxHashSet<RcLocal> {
+        let Some(unwritten) = self.unwritten_cells
+            .filter(|unwritten| self.upvalue_to_group.values().any(|cell| unwritten.contains(cell)))
+        else {
+            return self.upvalue_to_group.values().cloned().collect();
+        };
         let mut definitions = FxHashMap::<&RcLocal, usize>::default();
         // A version entering as a parameter or a phi is a definition too
         // (`local b = if c then 1 else -1`, then `b = a`): one per version,
@@ -489,18 +913,128 @@ impl<'a> Destructor<'a> {
             }
         }
         self.upvalue_to_group.values()
-            .filter(|cell| definitions.get(cell).is_some_and(|&count| count > 1)
-                || !self.unwritten_cells.is_some_and(|cells| cells.contains(*cell)))
+            .filter(|cell| definitions.get(cell).is_some_and(|&count| count > 1) || !unwritten.contains(*cell))
             .cloned()
             .collect()
     }
 
-    fn in_unstable_cell(&self, local: &RcLocal) -> bool {
-        self.upvalue_to_group.get(local).is_some_and(|cell| self.unstable_cells.contains(cell))
+    fn register_group(&self, local: &RcLocal) -> Option<usize> {
+        self.register_groups?.get(local).copied().or_else(|| {
+            let at = self.transport_groups.binary_search_by_key(&local.stable_id(), |&(id, _)| id).ok()?;
+            Some(self.transport_groups[at].1)
+        })
     }
 
-    fn register_group(&self, local: &RcLocal) -> Option<usize> {
-        self.register_groups?.get(local).or_else(|| self.transport_groups.get(local)).copied()
+    fn group(&self, local: Id) -> Option<usize> {
+        self.register_group(self.locals.name(local))
+    }
+
+    fn class(&self, class: u32) -> &CongruenceClass {
+        &self.classes[class as usize]
+    }
+
+    /// Whether more than the versions of captured cells may become one
+    /// variable, or a phi or parallel assignment needs lowering.
+    fn may_coalesce(&self) -> bool {
+        let statements = || self.function.blocks().flat_map(|(_, block)| block.iter());
+        if self.function.graph().edge_weights().any(|edge| !edge.arguments.is_empty())
+            || statements().any(|statement| copies(statement) || matches!(statement, ast::Statement::Assign(assign) if assign.parallel))
+        {
+            return true;
+        }
+        let Some(groups) = self.register_groups else { return false };
+        // Variables assigned again.
+        if !groups.assignments.is_empty() {
+            return true;
+        }
+        // What is left are updates of one register in place: the result of
+        // a live one has a simple shape, of a dead one no read (in the
+        // reachable blocks, normally all there are).
+        let graph = self.function.graph();
+        if self.terminal_block.is_none()
+            && Dfs::new(graph, self.function.entry().unwrap()).iter(graph).count() != graph.node_count()
+        {
+            return true;
+        }
+        let minted = self.function.minted_ids;
+        let settled = self.function.settled.as_ref();
+        let mut read = vec![false; if settled.is_some() { 0 } else { ast::current_local_id().saturating_sub(minted) as usize }];
+        for statement in statements().filter(|_| settled.is_none()) {
+            statement.visit_local_reads(&mut |local| {
+                if let Some(read) = version_index(local.stable_id(), minted).and_then(|at| read.get_mut(at)) { *read = true; }
+                true
+            });
+        }
+        statements().any(|statement| {
+            let ast::Statement::Assign(assign) = statement else { return false };
+            let [ast::LValue::Local(dst)] = &assign.left[..] else { return false };
+            !match settled {
+                Some(usages) => usages.reads(dst) != 0,
+                None => version_index(dst.stable_id(), minted).and_then(|at| read.get(at)).is_some_and(|&read| read),
+            }
+                || self.live_self_updates && matches!(&assign.right[..], [value] if update_operand(value).is_some())
+        })
+    }
+
+    /// `first, second = second, first + second` is two statements once the
+    /// temporaries of its values are gone, each into a variable with a name of
+    /// its own (`first = second`, `second = first + second`). The second reads
+    /// what the first one's variable held before: as one statement, which
+    /// gives both as the source did, neither needs a variable beside its own
+    /// to keep that. Only among variables no closure shares.
+    fn join_assignments(&mut self) {
+        let Some(groups) = self.register_groups else { return };
+        let cells = &self.upvalue_to_group;
+        let single = |statement: &ast::Statement| match statement {
+            ast::Statement::Assign(assign) if !assign.parallel && !assign.prefix && !assign.compound => {
+                match (&assign.left[..], &assign.right[..]) {
+                    ([ast::LValue::Local(to)], [value]) if groups.get(to).is_some()
+                        && !matches!(value, ast::RValue::Closure(_) | ast::RValue::VarArg(_))
+                        && !matches!(value, ast::RValue::Call(_) | ast::RValue::MethodCall(_)) =>
+                        Some((to.clone(), assign.node_origin.1.first())),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        for node in self.function.graph().node_indices().collect::<Vec<_>>() {
+            let block = self.function.block_mut(node).unwrap();
+            let mut index = 0;
+            while index + 1 < block.len() {
+                // The targets of the run.
+                let mut run: Vec<RcLocal> = Vec::new();
+                let (mut old, mut line) = (false, None);
+                while let Some((to, at)) = block.get(index + run.len()).and_then(single) {
+                    let value = &block[index + run.len()].as_assign().unwrap().right[0];
+                    // Nothing in one statement reads what it gives, no variable
+                    // takes two values, and all of it stood on one line. A
+                    // variable closures share keeps its statement: whether a
+                    // copy of it may be the variable depends on what is
+                    // stored after the copy, which one statement does not say.
+                    if value.any_local_read(&mut |read| run.contains(read) || cells.contains_key(read))
+                        || run.iter().any(|earlier| groups.get(earlier) == groups.get(&to))
+                        || cells.contains_key(&to)
+                        || !run.is_empty() && line != at
+                    {
+                        break;
+                    }
+                    old |= value.any_local_read(&mut |read| run.iter().any(|earlier| groups.get(earlier) == groups.get(read)));
+                    line = at;
+                    run.push(to);
+                }
+                if run.len() > 1 && old {
+                    let node_origin = block[index].as_assign().unwrap().node_origin.clone();
+                    let right = block.0.drain(index + 1..index + run.len())
+                        .map(|statement| statement.into_assign().unwrap().right.pop().unwrap()).collect::<Vec<_>>();
+                    let first = block.0[index].as_assign_mut().unwrap();
+                    first.left = run.iter().map(|to| to.clone().into()).collect();
+                    first.right.extend(right);
+                    first.parallel = true;
+                    first.node_origin = node_origin;
+                }
+                index += run.len().max(1);
+            }
+        }
     }
 
     pub fn destruct(mut self) {
@@ -508,70 +1042,115 @@ impl<'a> Destructor<'a> {
             ast::telemetry::count("ssa_destruct_terminal_admitted", 1);
             ast::telemetry::count("ssa_destruct_terminal_statements", self.function.block(node).unwrap().len() as u64);
         }
-        self.unstable_cells = self.find_unstable_cells();
-        let timer = ast::prof::Timer::new(&ast::prof::D_LIFT_PARAMS);
+        self.join_assignments();
+        let coalesces = self.may_coalesce();
+        #[cfg(test)]
+        let coalesces = coalesces || FULL_ANALYSIS.get();
+        if coalesces {
+            self.unstable_cells = self.find_unstable_cells();
+        }
         let phase = ast::telemetry::Span::new("SSA_LIFT_PARAMS");
         if self.terminal_block.is_none() {
             self.lift_params();
             self.sort_params();
         }
         drop(phase);
-        drop(timer);
-
-        let timer = ast::prof::Timer::new(&ast::prof::D_LIVENESS);
-        let phase = ast::telemetry::Span::new("SSA_LIVENESS");
-        if self.terminal_block.is_none() {
-            self.liveness = Liveness::calculate(self.function);
-        }
-        drop(phase);
-        drop(timer);
         // this is for debugging :)
         //crate::dot::render_to(self.function, &mut std::io::stdout()).unwrap();
 
-        let timer = ast::prof::Timer::new(&ast::prof::D_DEF_USE);
+        if !coalesces && self.upvalue_to_group.is_empty() {
+            return;
+        }
         let phase = ast::telemetry::Span::new("SSA_DEF_USE");
-        self.build_def_use();
+        self.build_def_use(coalesces);
         drop(phase);
-        drop(timer);
 
-        let timer = ast::prof::Timer::new(&ast::prof::D_VALUE_INTERFERENCE);
         let phase = ast::telemetry::Span::new("SSA_VALUE_INTERFERENCE");
-        self.compute_value_interference();
         if !self.copy_captures.is_empty() {
             self.alias_trivial_param_values();
         }
         drop(phase);
-        drop(timer);
 
-        let timer = ast::prof::Timer::new(&ast::prof::D_COALESCE_MANDATORY);
         let phase = ast::telemetry::Span::new("SSA_COALESCE_MANDATORY");
         self.coalesce_upvalues();
         if self.terminal_block.is_none() { self.coalesce_params(); }
         drop(phase);
-        drop(timer);
-        let timer = ast::prof::Timer::new(&ast::prof::D_COALESCE_COPIES);
         let phase = ast::telemetry::Span::new("SSA_COALESCE_COPIES");
         self.coalesce_copies();
-        self.coalesce_dead_self_updates();
-        self.coalesce_live_self_updates();
+        if coalesces {
+            self.coalesce_dead_self_updates();
+            self.coalesce_live_self_updates();
+        }
         drop(phase);
-        drop(timer);
         #[cfg(any(test, debug_assertions))]
         self.assert_captures_keep_their_values();
 
-        let timer = ast::prof::Timer::new(&ast::prof::D_APPLY_MAP);
         let phase = ast::telemetry::Span::new("SSA_APPLY_LOCAL_MAP");
-        super::construct::apply_local_map(self.function, self.build_local_map());
+        self.apply_classes();
         drop(phase);
-        drop(timer);
 
         //crate::dot::render_to(self.function, &mut std::io::stdout()).unwrap();
 
         self.sink_for_step_copies();
-        let timer = ast::prof::Timer::new(&ast::prof::D_SEQUENTIALIZE);
         let _phase = ast::telemetry::Span::new("SSA_SEQUENTIALIZE");
         self.sequentialize();
-        drop(timer);
+        self.collapse_empty_split_blocks();
+    }
+
+    /// Collapse edge-split blocks minted during SSA destruction whose copies
+    /// all coalesced away into redundant self-assignments, restoring the direct
+    /// edge `pred -> succ` without introducing parallel edges.
+    fn collapse_empty_split_blocks(&mut self) {
+        let splits = std::mem::take(&mut self.split_blocks);
+        for split in splits {
+            if *self.function.entry() == Some(split) {
+                continue;
+            }
+            let Some(block) = self.function.block(split) else {
+                continue;
+            };
+            if !block.iter().all(|s| matches!(s, ast::Statement::Empty(_))) {
+                continue;
+            }
+            let mut incoming = self
+                .function
+                .graph()
+                .edges_directed(split, Direction::Incoming);
+            let (Some(in_edge), None) = (incoming.next(), incoming.next()) else {
+                continue;
+            };
+            let pred = in_edge.source();
+            let in_weight = in_edge.weight().clone();
+            let mut outgoing = self
+                .function
+                .graph()
+                .edges_directed(split, Direction::Outgoing);
+            let (Some(out_edge), None) = (outgoing.next(), outgoing.next()) else {
+                continue;
+            };
+            let succ = out_edge.target();
+            let out_weight = out_edge.weight().clone();
+            if pred == split
+                || succ == split
+                || !in_weight.arguments.is_empty()
+                || out_weight.branch_type != BranchType::Unconditional
+                || !out_weight.arguments.is_empty()
+            {
+                continue;
+            }
+            if self
+                .function
+                .graph()
+                .edges_directed(pred, Direction::Outgoing)
+                .any(|e| e.target() == succ)
+            {
+                continue;
+            }
+            self.function.remove_block(split);
+            self.function
+                .graph_mut()
+                .add_edge(pred, succ, BlockEdge::new(in_weight.branch_type));
+        }
     }
 
     /// A `for` step opens its block: no source runs code between the end of
@@ -633,6 +1212,7 @@ impl<'a> Destructor<'a> {
                 } else {
                     let weight = self.function.graph_mut().remove_edge(edge).unwrap();
                     let split = self.function.new_block();
+                    self.split_blocks.push(split);
                     self.function.set_edges(split, vec![(
                         node,
                         BlockEdge { branch_type: BranchType::Unconditional, arguments: weight.arguments },
@@ -657,23 +1237,21 @@ impl<'a> Destructor<'a> {
     }
 
     fn coalesce_upvalues(&mut self) {
-        for (upvalue, group) in self
-            .upvalue_to_group
-            .iter()
-            .map(|(u, g)| (u.clone(), g.clone()))
-            .collect::<Vec<_>>()
-        {
-            let con_class = self.get_congruence_class(group.clone()).clone();
-            let (upval_dom_index, _, upval_stat_index) = self.local_defs[&upvalue];
-            con_class.borrow_mut().holds_cell = true;
-            con_class
-                .borrow_mut()
-                .insert((upval_dom_index, upval_stat_index), upvalue.clone());
-            self.congruence_classes.insert(upvalue.clone(), con_class);
+        for index in 0..self.upvalue_to_group.len() {
+            let (upvalue, group) = self.upvalue_to_group.get_index(index).unwrap();
+            let [upvalue, group] = [upvalue, group].map(|local| self.locals.find(local).unwrap());
+            let class = self.class_of(group);
+            let point = self.definition(upvalue);
+            self.classes[class as usize].holds_cell = true;
+            self.classes[class as usize].insert(point, upvalue, &self.locals.names);
+            self.locals[upvalue].class = class;
         }
     }
 
     fn sequentialize(&mut self) {
+        // Variables are declared in the order of their registers.
+        let numbers = self.register_groups.map_or_else(FxHashMap::default, |groups| self.transport_groups.iter()
+            .filter_map(|&(local, group)| Some((local, *groups.numbers.get(group)?))).collect());
         for node in self.function.graph().node_indices().collect::<Vec<_>>() {
             let mut replace_map = Vec::new();
             for (stat_index, stat) in self
@@ -768,6 +1346,21 @@ impl<'a> Destructor<'a> {
                                 }
                             }
 
+                            // `"" .. "text"`: constants Luau concatenates, never
+                            // folds; `{ 1, 2 }`: a table of constants.
+                            fn constant(value: &ast::RValue) -> bool {
+                                match value {
+                                    ast::RValue::Literal(_) => true,
+                                    ast::RValue::Binary(binary) => binary.operation == ast::BinaryOperation::Concat && constant(&binary.left) && constant(&binary.right),
+                                    ast::RValue::Table(table) => table.0.iter().all(|(key, item)| key.as_ref().is_none_or(constant) && constant(item)),
+                                    _ => false,
+                                }
+                            }
+                            let number = |assign: &ast::Assign| match (&assign.left[..], &assign.right[..]) {
+                                ([ast::LValue::Local(local)], [value]) if constant(value) => numbers.get(&local.stable_id()).copied(),
+                                _ => None,
+                            };
+                            if result_end.iter().all(|assign| number(assign).is_some()) { result_end.sort_by_key(number); }
                             let mut spill = None;
                             // Head spills (pre-evaluated destination-reading rvalues)
                             // run BEFORE the local-to-local copy resolution; the tail
@@ -806,29 +1399,163 @@ impl<'a> Destructor<'a> {
                 }
             }
 
-            let block = self.function.block_mut(node).unwrap();
-            for (stat_index, assigns) in replace_map.into_iter().rev() {
+            for (stat_index, mut assigns) in replace_map.into_iter().rev() {
+                // A constant in a register below was loaded before.
+                let mut loaded = Vec::new();
+                for index in (0..assigns.len()).rev() {
+                    if let Some(place) = self.loaded_at(node, stat_index, &assigns[..index], &assigns[index], &numbers) {
+                        loaded.push((place, assigns.remove(index)));
+                    }
+                }
+                loaded.reverse();
+                let block = self.function.block_mut(node).unwrap();
                 block.splice(
                     stat_index..stat_index + 1,
                     // TODO: pad with ast::Empty and then use retain
                     assigns.into_iter().map(|a| a.into()),
                 );
+                loaded.sort_by_key(|&(place, _)| place);
+                for (place, assign) in loaded.into_iter().rev() { block.insert(place, assign.into()); }
             }
         }
     }
 
-    fn build_local_map(&self) -> FxHashMap<RcLocal, RcLocal> {
-        let mut map = FxHashMap::default();
-        for (local, con_class) in &self.congruence_classes {
-            let con_class = con_class.borrow();
-            let new_local = con_class.iter().next().unwrap().1;
-            // TODO: see apply_local_map TODO,
-            // we dont want to handle this here
-            if local != new_local {
-                map.insert(local.clone(), new_local.clone());
+    /// Where the constant `assign` stores before the statement at `index` was
+    /// loaded: above what went into registers above its own, which it is no
+    /// operand of. One of the copies `before` it may still move the value the
+    /// constant replaces (`b = c; c = 3`). A parallel copy above still waits to
+    /// be replaced where it stands: nothing goes over it.
+    fn loaded_at(&self, node: NodeIndex, index: usize, before: &[ast::Assign], assign: &ast::Assign, numbers: &FxHashMap<u64, u8>) -> Option<usize> {
+        let ([ast::LValue::Local(target)], [ast::RValue::Literal(_)]) = (&assign.left[..], &assign.right[..]) else { return None };
+        if before.iter().any(|copy| copy.values_read().contains(&target)) { return None; }
+        let number = numbers.get(&target.stable_id())?;
+        let block = self.function.block(node).unwrap();
+        let above = block[..index].iter().rev().take_while(|statement| matches!(statement, ast::Statement::Assign(before)
+            if !before.parallel && !matches!(before.right[..], [ast::RValue::Closure(_)]) && matches!(&before.left[..], [ast::LValue::Local(local)] if local != target
+                && self.register_group(local).and_then(|group| self.register_groups?.numbers.get(group)).is_some_and(|other| other > number))
+                && !statement.any_local_read(&mut |read| read == target)))
+            .count();
+        (above != 0).then_some(index - above)
+    }
+
+    /// [`Self::apply_classes`] when the only classes are the incoming cells:
+    /// the cell comes into the function before any of its versions.
+    fn name_incoming_cells(&mut self) {
+        let captures = self.function.iteration_capture_proofs.keys().chain(self.function.iteration_capture_obligations.keys())
+            .filter_map(|version| Some((version.clone(), self.upvalue_to_group.get(version)?.clone())))
+            .collect();
+        super::close_provenance::apply_local_map(self.function, &captures);
+        let minted = self.function.minted_ids;
+        let mut cells = vec![None; ast::current_local_id().saturating_sub(minted) as usize];
+        for (version, cell) in &self.upvalue_to_group {
+            cell.inherit_source_bindings(version);
+            let hint = version.0.lock().1.clone();
+            if let Some(hint) = hint {
+                cell.0.lock().1.get_or_insert(hint);
+            }
+            if let Some(slot) = version_index(version.stable_id(), minted).and_then(|at| cells.get_mut(at)) { *slot = Some(cell); }
+        }
+        let mut rename = |local: &mut RcLocal| {
+            let cell = match version_index(local.stable_id(), minted).and_then(|at| cells.get(at)) {
+                Some(cell) => *cell,
+                None => self.upvalue_to_group.get(local),
+            };
+            if let Some(cell) = cell { *local = cell.clone(); }
+            true
+        };
+        self.function.parameters.iter_mut().for_each(|local| { rename(local); });
+        for (_, closure) in &mut self.function.orphans {
+            for capture in &mut closure.upvalues {
+                let (ast::Upvalue::Copy(local) | ast::Upvalue::Ref(local)) = capture;
+                rename(local);
             }
         }
-        map
+        for block in self.function.blocks_mut() {
+            for statement in block.iter_mut() {
+                statement.visit_local_writes_mut(&mut rename);
+                statement.visit_local_reads_mut(&mut rename);
+            }
+        }
+    }
+
+    /// Renames every local to the first member of its class.
+    fn apply_classes(&mut self) {
+        let mut targets = vec![NONE; self.locals.infos.len()];
+        let mut renames = false;
+        for (local, info) in self.locals.infos.iter().enumerate() {
+            if info.class != NONE {
+                let first = self.class(info.class).members.first().unwrap().1;
+                // TODO: this shouldnt be necessary, why is it here?
+                if first != local as Id {
+                    targets[local] = first;
+                    renames = true;
+                }
+            }
+        }
+        if !renames {
+            return;
+        }
+        if let Some(trace) = &mut self.function.provenance {
+            let mut entries = targets.iter().enumerate().filter(|&(_, &target)| target != NONE)
+                .map(|(local, &target)| (&self.locals.names[local], self.locals.name(target)))
+                .collect::<Vec<_>>();
+            entries.sort_by_key(|(from, to)| (from.stable_id(), to.stable_id()));
+            for (from, to) in entries { trace.local_map(trace.phase, from, to); }
+        }
+        let mut captures = FxHashMap::default();
+        for capture in self.function.iteration_capture_proofs.keys().chain(self.function.iteration_capture_obligations.keys()) {
+            let mut local = self.locals.find(capture);
+            while let Some(from) = local && targets[from as usize] != NONE {
+                let to = targets[from as usize];
+                captures.insert(self.locals.name(from).clone(), self.locals.name(to).clone());
+                local = Some(to);
+            }
+        }
+        super::close_provenance::apply_local_map(self.function, &captures);
+        for local in 0..targets.len() {
+            if targets[local] == NONE {
+                continue;
+            }
+            let mut target = targets[local];
+            while targets[target as usize] != NONE {
+                target = targets[target as usize];
+            }
+            let (from, to) = (&self.locals.names[local], self.locals.name(target));
+            to.inherit_source_bindings(from);
+            // A coalesced local inherits the bytecode-type naming hint of the
+            // versions it absorbs (the hints of one source local agree).
+            let hint = from.0.lock().1.clone();
+            if let Some(hint) = hint {
+                to.0.lock().1.get_or_insert(hint);
+            }
+        }
+        let locals = &self.locals;
+        let mut rename = |local: &mut RcLocal| {
+            if let Some(number) = locals.find(local)
+                && let mut target = targets[number as usize]
+                && target != NONE
+            {
+                while targets[target as usize] != NONE {
+                    target = targets[target as usize];
+                }
+                *local = locals.name(target).clone();
+            }
+            true
+        };
+        self.function.parameters.iter_mut().for_each(|local| { rename(local); });
+        for (_, closure) in &mut self.function.orphans {
+            for capture in &mut closure.upvalues {
+                let (ast::Upvalue::Copy(local) | ast::Upvalue::Ref(local)) = capture;
+                rename(local);
+            }
+        }
+        debug_assert!(self.function.graph().edge_weights().all(|edge| edge.arguments.is_empty()));
+        for block in self.function.blocks_mut() {
+            for statement in block.iter_mut() {
+                statement.visit_local_writes_mut(&mut rename);
+                statement.visit_local_reads_mut(&mut rename);
+            }
+        }
     }
 
     /// Invariant I1, checked before the local map is applied: a closure made
@@ -839,8 +1566,9 @@ impl<'a> Destructor<'a> {
     /// captures itself, which `materialize_value_captures` relies on.
     #[cfg(any(test, debug_assertions))]
     fn assert_captures_keep_their_values(&self) {
-        let class = |local: &RcLocal| self.congruence_classes.get(local).map(Rc::as_ptr);
-        let value = |local: &RcLocal| self.values.get(local).map(Rc::as_ptr);
+        let info = |local: &RcLocal| self.locals.find(local).map(|local| &self.locals[local]);
+        let class = |local: &RcLocal| info(local).map(|info| info.class).filter(|&class| class != NONE);
+        let value = |local: &RcLocal| info(local).map(|info| info.value).filter(|&value| value < ALONE);
         for (_, block) in self.function.blocks() {
             for statement in block.iter() {
                 let mut captures = Vec::new();
@@ -870,192 +1598,309 @@ impl<'a> Destructor<'a> {
         }
     }
 
-    // TODO: combine with compute value interference
-    fn build_def_use(&mut self) {
-        #[cfg(test)]
-        let mut last_use_reference = FxHashMap::<RcLocal, FxHashMap<NodeIndex, (usize, ParamOrStatIndex)>>::default();
-        if self.terminal_block.is_none() {
-            let dominators = crate::dominators::Dominators::new(self.function.graph(), self.function.entry().unwrap());
-            let bound = self.function.graph().node_bound();
-            self.dominator_children = vec![Vec::new(); bound];
-            self.dominator_parent = vec![None; bound];
-            for node in self.function.graph().node_indices() {
-                if let Some(dominator) = dominators.immediate_dominator(node) {
-                    self.dominator_children[dominator.index()].push(node);
-                    self.dominator_parent[node.index()] = Some(dominator);
-                }
-            }
-            self.dominators = vec![(0, 0); bound];
-            let mut clock = 0;
-            let mut walk = vec![(self.function.entry().unwrap(), false)];
-            while let Some((node, exiting)) = walk.pop() {
-                if exiting {
-                    self.dominators[node.index()].1 = clock;
-                } else {
-                    self.dominators[node.index()] = (clock, 0);
-                    clock += 1;
-                    walk.push((node, true));
-                    walk.extend(self.dominator_children[node.index()].iter().map(|&child| (child, false)));
-                }
+    /// Numbers the reachable blocks in dominator preorder, children of one
+    /// block from the last CFG node to the first.
+    fn order_blocks(&mut self) {
+        let entry = self.function.entry().unwrap();
+        self.order = vec![NONE; self.function.graph().node_bound()];
+        if self.terminal_block.is_some() {
+            self.order[entry.index()] = 0;
+            self.blocks.push(entry);
+            return;
+        }
+        let dominators = crate::dominators::Dominators::new(self.function.graph(), entry);
+        let mut first_child = vec![NONE; self.order.len()];
+        let mut sibling = vec![NONE; self.order.len()];
+        for node in self.function.graph().node_indices() {
+            if let Some(dominator) = dominators.immediate_dominator(node) {
+                sibling[node.index()] = std::mem::replace(&mut first_child[dominator.index()], node.index() as u32);
             }
         }
-
-        let mut dominator_index = 0;
-        // Interference's ancestor stack requires dominator-tree preorder
-        // (children pushed in order, visited last-first).
-        // CFG DFS can visit an exit sibling before a dominated loop branch.
-        let mut preorder = vec![self.function.entry().unwrap()];
-        while let Some(node) = preorder.pop() {
-            if let Some(children) = self.dominator_children.get(node.index()) {
-                preorder.extend(children.iter().copied());
+        let mut node = entry.index() as u32;
+        let mut parent = NONE;
+        loop {
+            let place = self.blocks.len() as u32;
+            self.order[node as usize] = place;
+            self.blocks.push(NodeIndex::new(node as usize));
+            self.dominator_parent.push(parent);
+            self.subtree_end.push(NONE);
+            if first_child[node as usize] != NONE {
+                node = first_child[node as usize];
+                parent = place;
+                continue;
             }
-            if node == self.function.entry().unwrap() {
-                assert!(dominator_index == 0);
-                assert!(!self
-                    .function
-                    .edges_to_block(node)
-                    .any(|(_, e)| !e.arguments.is_empty()));
-                for (i, local) in self
-                    .upvalues_in
-                    .iter()
-                    .chain(self.upvalue_to_group.iter().flat_map(|(u, g)| [u, g]))
-                    .chain(self.function.parameters.iter())
-                    .enumerate()
-                {
-                    if !self.local_defs.contains_key(local) {
-                        self.local_defs.insert(
-                            local.clone(),
-                            (dominator_index, node, ParamOrStatIndex::Param(i)),
-                        );
-                    }
+            loop {
+                let place = self.order[node as usize] as usize;
+                self.subtree_end[place] = self.blocks.len() as u32;
+                parent = self.dominator_parent[place];
+                if parent == NONE {
+                    return;
+                }
+                if sibling[node as usize] != NONE {
+                    node = sibling[node as usize];
+                    break;
+                }
+                node = self.blocks[parent as usize].index() as u32;
+            }
+        }
+    }
+
+    /// Finds every definition and use; without `coalesces`, only the
+    /// definitions of captured cells, all the classes there will be.
+    fn build_def_use(&mut self, coalesces: bool) {
+        self.order_blocks();
+        let function = &*self.function;
+        self.locals = Locals::new(function);
+        let locals = &mut self.locals;
+        let mut facts = Facts::default();
+        let mut rewritten = Vec::new();
+        // A later definition of a local takes the place of an earlier one.
+        let mut define = |locals: &mut Locals, local: &RcLocal, point: Point| {
+            let number = locals.number(local);
+            let previous = std::mem::replace(&mut locals[number].definition, point);
+            if previous != Point::NOWHERE && !previous.is_param()
+                && (point.is_param() || point.order() != previous.order())
+            {
+                rewritten.push((number, previous.order()));
+            }
+            number
+        };
+        assert!(!function.edges_to_block(function.entry().unwrap()).any(|(_, edge)| !edge.arguments.is_empty()));
+        for (index, local) in self.upvalues_in.iter()
+            .chain(self.upvalue_to_group.iter().flat_map(|(upvalue, group)| [upvalue, group]))
+            .chain(function.parameters.iter())
+            .enumerate()
+        {
+            let number = locals.number(local);
+            if locals[number].definition == Point::NOWHERE {
+                locals[number].definition = Point::param(0, index);
+            }
+        }
+        for local in &self.upvalues_in {
+            let number = locals.number(local);
+            locals[number].incoming = true;
+        }
+        for local in &function.parameters {
+            let number = locals.number(local);
+            locals[number].parameter = true;
+        }
+        for (local, group) in &self.upvalue_to_group {
+            let number = locals.number(local);
+            locals[number].cell = true;
+            locals[number].unstable = self.unstable_cells.contains(group);
+        }
+        for (order, &node) in self.blocks.iter().enumerate() {
+            let order = order as u32;
+            if let Some((_, edge)) = function.edges_to_block(node).next() {
+                for (index, (param, _)) in edge.arguments.iter().enumerate() {
+                    let number = define(locals, param, Point::param(order, index));
+                    let value = &mut locals[number].value;
+                    if *value == NONE { *value = ALONE; }
                 }
             }
-
-            if let Some((_, edge)) = self.function.edges_to_block(node).next() {
-                for (param_index, (param, _)) in edge.arguments.iter().enumerate() {
-                    self.local_defs.insert(
-                        param.clone(),
-                        (dominator_index, node, ParamOrStatIndex::Param(param_index)),
-                    );
-                }
-            }
-            for (stat_index, stat) in self.function.block(node).unwrap().0.iter().enumerate() {
+            let mut copying = false;
+            for (index, statement) in function.block(node).unwrap().iter().enumerate() {
                 let mut writes_local = false;
-                stat.visit_local_writes(&mut |local| {
+                statement.visit_local_writes(&mut |local| {
                     writes_local = true;
-                    self.local_defs.insert(
-                        local.clone(),
-                        (dominator_index, node, ParamOrStatIndex::Stat(stat_index)),
-                    );
+                    if coalesces || locals.find(local).is_some() {
+                        define(locals, local, Point::statement(order, index));
+                    }
                     true
                 });
-                // A closure at any depth counts: `x = keep(function() ... end)`
-                // stores the closure before it can run, as `x = function() ...
-                // end` does.
-                if self.function.may_hold_closures {
-                    visit_value_captures(stat, &mut |local| {
+                if !coalesces {
+                    continue;
+                }
+                // Reads of a statement come before its writes; a closure's
+                // by-value captures alone stay live past its statement's.
+                if function.may_hold_closures {
+                    visit_value_captures(statement, &mut |local| {
+                        let number = locals.number(local);
                         if writes_local {
-                            self.value_captures.insert((local.stable_id(), dominator_index, stat_index));
+                            self.value_captures.insert((number, order, index as u32));
                         }
-                        self.copy_captures.entry(local.clone()).or_default().push((node, stat_index));
+                        self.copy_captures.entry(number).or_default().push((node, index));
                     });
                 }
-
-                stat.visit_local_reads(&mut |local| {
-                    self.local_last_use
-                        .entry(local.clone())
-                        .or_default()
-                        .record(dominator_index, stat_index);
-                    #[cfg(test)]
-                    last_use_reference.entry(local.clone()).or_default()
-                        .insert(node, (dominator_index, ParamOrStatIndex::Stat(stat_index)));
+                statement.visit_local_reads(&mut |local| {
+                    locals.read(local, order, index);
+                    true
+                });
+                if let ast::Statement::Assign(assign) = statement {
+                    for (_, left, right) in local_copies(assign) {
+                        copying = true;
+                        let [left, right] = [left, right].map(|local| locals.find(local).unwrap());
+                        self.values.record(locals, left, right);
+                    }
+                } else if statement.as_empty().is_some() {
+                    copying = true;
+                }
+            }
+            if copying {
+                if self.copying.is_empty() {
+                    self.copying.resize(self.blocks.len(), false);
+                }
+                self.copying[order as usize] = true;
+            }
+        }
+        if !coalesces {
+            return;
+        }
+        // Liveness flows from no unreachable block to a reachable one, but
+        // their reads count as reads.
+        if self.blocks.len() != function.graph().node_count() {
+            let unreachable = function.blocks().filter(|(node, _)| self.order[node.index()] == NONE);
+            for statement in unreachable.flat_map(|(_, block)| block.iter()) {
+                statement.visit_local_writes(&mut |local| { locals.number(local); true });
+                statement.visit_local_reads(&mut |local| {
+                    let number = locals.number(local);
+                    locals[number].reads += 1;
                     true
                 });
             }
-            dominator_index += 1;
         }
-        #[cfg(test)]
-        {
-            assert_eq!(self.local_last_use.len(), last_use_reference.len());
-            for (local, expected) in last_use_reference {
-                let actual = &self.local_last_use[&local];
-                assert_eq!(actual.0.len(), expected.len());
-                for (_, (order, position)) in expected {
-                    assert_eq!(actual.get(order).map(ParamOrStatIndex::Stat), Some(position));
+        if self.terminal_block.is_none() {
+            facts.rewritten = rewritten;
+            facts.predecessors = self.blocks.iter().enumerate().map(|(order, &node)| {
+                for (predecessor, edge) in function.edges_to_block(node) {
+                    facts.params.extend(edge.arguments.iter().map(|(param, _)| (locals.number(param), order as u32)));
+                    let predecessor = self.order[predecessor.index()];
+                    if predecessor != NONE {
+                        for (_, argument) in &edge.arguments {
+                            argument.visit_local_reads(&mut |local| {
+                                facts.arguments.push((locals.number(local), predecessor));
+                                true
+                            });
+                        }
+                    }
                 }
-            }
+                function.predecessor_blocks(node).map(|node| self.order[node.index()]).filter(|&place| place != NONE).collect()
+            }).collect();
+            facts.written = locals.infos.iter()
+                .map(|info| if info.definition == Point::NOWHERE || info.definition.is_param() { NONE } else { info.definition.order() })
+                .collect();
+            self.liveness = Liveness::new(Uses::new(locals.infos.len(), &locals.reads), facts);
         }
         if ast::telemetry::enabled() {
-            ast::telemetry::count("destruct_last_use_locals", self.local_last_use.len() as u64);
-            let mut entries = 0;
-            let mut single_block = 0;
-            for uses in self.local_last_use.values() {
-                entries += uses.0.len();
-                single_block += usize::from(uses.0.len() == 1);
-            }
-            ast::telemetry::count("destruct_last_use_block_entries", entries as u64);
-            ast::telemetry::count("destruct_last_use_single_block_locals", single_block as u64);
+            let mut blocks = vec![0u32; locals.infos.len()];
+            locals.reads.iter().for_each(|&(local, ..)| blocks[local as usize] += 1);
+            ast::telemetry::count("destruct_last_use_locals", blocks.iter().filter(|&&count| count != 0).count() as u64);
+            ast::telemetry::count("destruct_last_use_block_entries", locals.reads.len() as u64);
+            ast::telemetry::count("destruct_last_use_single_block_locals", blocks.iter().filter(|&&count| count == 1).count() as u64);
         }
     }
 
-    // a dominates b?
-    // same as dominates if a == b
-    fn check_pre_dom_order(&self, a: &RcLocal, b: &RcLocal) -> bool {
-        let (a_dom_index, _, a_stat_index) = self.local_defs[a];
-        let (b_dom_index, _, b_stat_index) = self.local_defs[b];
-        (a_dom_index, a_stat_index) < (b_dom_index, b_stat_index)
+    fn definition(&self, local: Id) -> Point {
+        let definition = self.locals[local].definition;
+        assert!(definition != Point::NOWHERE, "no entry found for key");
+        definition
     }
 
-    // initialize congruence classes based on block params and remove block params
+    // returns true if a is defined before b in the pre-order dominator tree
+    fn check_pre_dom_order(&self, a: Id, b: Id) -> bool {
+        self.definition(a) < self.definition(b)
+    }
+
+    // Transport classes are joined in node order, then incoming-edge
+    // order. Only argument lists change, never the graph topology here.
     fn coalesce_params(&mut self) {
-        for node in self.function.graph().node_indices().collect::<Vec<_>>() {
-            for edge in self
-                .function
-                .graph()
-                .edges_directed(node, Direction::Incoming)
-                .map(|e| e.id())
-                .collect::<Vec<_>>()
-            {
-                let args = std::mem::take(
-                    &mut self
-                        .function
-                        .graph_mut()
-                        .edge_weight_mut(edge)
-                        .unwrap()
-                        .arguments,
-                );
-
-                for (param, arg) in args {
-                    let arg = arg.into_local().unwrap();
-                    let congruence_class = self.get_congruence_class(param).clone();
-                    // A transport carrying a cell's value into its own
-                    // register's phi already joined the cell: the phi joins
-                    // it too, so no member ever sits in two classes.
-                    if let Some(cell) = self.congruence_classes.get(&arg).cloned() {
-                        if !Rc::ptr_eq(&cell, &congruence_class) {
-                            self.merge_congruence_classes(&cell, &congruence_class);
-                        }
-                        continue;
+        let graph = self.function.graph();
+        if graph.edge_weights().all(|edge| edge.arguments.is_empty()) {
+            return;
+        }
+        let edges = graph.node_indices()
+            .flat_map(|node| graph.edges_directed(node, Direction::Incoming))
+            .filter(|edge| !edge.weight().arguments.is_empty())
+            .map(|edge| edge.id())
+            .collect::<Vec<_>>();
+        for edge in edges {
+            let args = std::mem::take(&mut self.function.graph_mut().edge_weight_mut(edge).unwrap().arguments);
+            for (param, arg) in args {
+                let arg = self.locals.number(&arg.into_local().unwrap());
+                let param = self.locals.number(&param);
+                let class = self.class_of(param);
+                // A cell's transport already sits in the cell's class; the
+                // parameter is one of its versions and joins it whole.
+                let cell = self.locals[arg].class;
+                if cell != NONE {
+                    if cell != class {
+                        self.merge_congruence_classes(cell, class);
                     }
-
-                    let (dominator_index, _, stat_index) = self.local_defs[&arg];
-                    congruence_class
-                        .borrow_mut()
-                        .insert((dominator_index, stat_index), arg.clone());
-                    self.congruence_classes.insert(arg, congruence_class);
+                    continue;
                 }
+                let point = self.definition(arg);
+                self.classes[class as usize].insert(point, arg, &self.locals.names);
+                self.locals[arg].class = class;
             }
         }
     }
 
-    fn get_congruence_class(&mut self, local: RcLocal) -> &Rc<RefCell<CongruenceClass>> {
-        self.congruence_classes
-            .entry(local.clone())
-            .or_insert_with(|| {
-                let mut congruence_class = CongruenceClass::default();
-                let (dominator_index, _, stat_index) = self.local_defs[&local];
-                congruence_class.insert((dominator_index, stat_index), local);
-                Rc::new(RefCell::new(congruence_class))
+    /// The class of `local`, made when it has none.
+    fn class_of(&mut self, local: Id) -> u32 {
+        if self.locals[local].class == NONE {
+            let mut members = Vec::with_capacity(4);
+            members.push((self.definition(local), local));
+            self.locals[local].class = self.classes.len() as u32;
+            self.classes.push(CongruenceClass { members, ..Default::default() });
+        }
+        self.locals[local].class
+    }
+
+    fn bindings_compatible(&self, a: u32, b: u32) -> bool {
+        self.class(a).bindings(&self.locals.names).compatible(self.class(b).bindings(&self.locals.names))
+    }
+
+    /// `value = child` on one path of a loop body, `value` captured: `for`
+    /// declares its variables anew, so none is a variable declared elsewhere.
+    fn would_make_loop_result_a_cell(&mut self, left: Id, right: Id) -> bool {
+        if self.group(left) == self.group(right) {
+            return false;
+        }
+        let classes = [self.class_of(left), self.class_of(right)];
+        let holds_cell = classes.map(|class| self.class(class).holds_cell);
+        holds_cell[0] != holds_cell[1] && self.class(classes[usize::from(holds_cell[0])]).locals().any(|local| {
+            let definition = self.locals[local].definition;
+            definition != Point::NOWHERE && {
+                let node = self.blocks[definition.order() as usize];
+                self.is_for_next(node) && self.function.block(node).unwrap().last().unwrap()
+                    .values_written().contains(&self.locals.name(local))
+            }
+        })
+    }
+
+    /// The places in `blocks` of the body of the `for` that gives `local`.
+    fn body_of_result(&self, local: Id) -> Option<std::ops::Range<u32>> {
+        let definition = self.locals[local].definition;
+        if definition == Point::NOWHERE || self.terminal_block.is_some() {
+            return None;
+        }
+        let node = self.blocks[definition.order() as usize];
+        if !self.is_for_next(node)
+            || !self.function.block(node).unwrap().last().unwrap().values_written().contains(&self.locals.name(local))
+        {
+            return None;
+        }
+        let body = self.function.edges(node).find(|edge| edge.weight().branch_type == BranchType::Then)?.target();
+        let first = self.order[body.index()];
+        (self.function.predecessor_blocks(body).count() == 1).then(|| first..self.subtree_end[first as usize])
+    }
+
+    /// `frames, frame = frame, frames` in `for _, frame in frames`, or `value =
+    /// child` on the way out: `for` declares its variables anew, so one is no
+    /// variable that a value from outside the body goes into.
+    fn takes_loop_result_out(&self, left: Id, right: Id) -> bool {
+        self.group(left) != self.group(right)
+            && [(left, right), (right, left)].into_iter().any(|(result, other)| {
+                self.body_of_result(result).is_some_and(|body| {
+                    let outside = |local: Id| {
+                        let definition = self.locals[local].definition;
+                        definition != Point::NOWHERE && !body.contains(&definition.order())
+                    };
+                    match self.locals[other].class {
+                        NONE => outside(other),
+                        class => self.class(class).locals().any(outside),
+                    }
+                })
             })
     }
 
@@ -1073,77 +1918,80 @@ impl<'a> Destructor<'a> {
             .unwrap_or(false)
     }
 
-    fn coalesce_copies_for_block(&mut self, node: NodeIndex, same_register_only: bool) {
-        for stat_index in 0..self.function.block_mut(node).unwrap().0.len() {
-            let should_remove = if let ast::Statement::Assign(assign) =
-                &self.function.block(node).unwrap()[stat_index]
-                // Most assignments copy no local; skip them without allocating.
-                && assign.left.iter().zip(&assign.right)
-                    .any(|(left, right)| left.as_local().is_some() && right.as_local().is_some())
-            {
-                let mut to_remove = Vec::new();
-                let left = assign
-                    .left
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, l)| Some((i, l.as_local()?.clone())))
-                    .collect::<Vec<_>>();
-                for (i, left, right) in left
-                    .into_iter()
-                    .filter_map(|(i, l)| Some((i, l, assign.right.get(i)?.as_local()?.clone())))
-                    .collect::<Vec<_>>()
-                {
-                    // upvalues in and parameters cannot be coalesced
-                    debug_assert!(
-                        !(self.function.parameters.contains(&left)
-                            && self.upvalues_in.contains(&right))
-                            || self.function.parameters.contains(&right)
-                                && self.upvalues_in.contains(&left)
-                    );
+    /// Return true only for a redundant transport. The read counts stay
+    /// unchanged until all decisions for this parallel assignment are made.
+    fn redundant_copy(&mut self, left: Id, right: Id, same_register_only: bool) -> bool {
+        let (dest, source) = (&self.locals[left], &self.locals[right]);
+        debug_assert!(!(dest.parameter && source.incoming) || source.parameter && dest.incoming);
+        if dest.cell || source.cell {
+            return self.coalesce_unwritten_cell_copy(left, right);
+        }
+        if same_register_only {
+            if !self.group(left).is_some_and(|group| self.group(right) == Some(group)) {
+                return false;
+            }
+        } else if self.locals.name(left).0.lock().4.assigned {
+            return false;
+        }
+        !self.would_make_loop_result_a_cell(left, right)
+            && !(self.function.loops_apart && self.takes_loop_result_out(left, right))
+            && (self.try_coalesce_copy_by_value(left, right) || self.try_coalesce_copy_by_sharing(left, right))
+    }
 
-                    if self.upvalue_to_group.contains_key(&left)
-                        || self.upvalue_to_group.contains_key(&right)
-                    {
-                        if self.coalesce_unwritten_cell_copy(&left, &right) {
-                            to_remove.push(i);
-                        }
-                        continue;
-                    }
-                    if same_register_only
-                        && !self.register_group(&left)
-                            .is_some_and(|group| self.register_group(&right) == Some(group))
-                    {
-                        continue;
-                    }
-
-                    if self.try_coalesce_copy_by_value(left.clone(), right.clone())
-                        || self.try_coalesce_copy_by_sharing(&left, &right)
-                    {
-                        to_remove.push(i);
-                    }
+    /// Whether a copy between a variable closures share and a value of no cell
+    /// may make them one: the value then lives in the cell from where it is
+    /// made, and a closure that runs before the copy (`v = t` after
+    /// `t = {}; t[2] = f()`, where `f` reads `v`) would see it early, half
+    /// made. Statements of the copy's block that run code and fill the value
+    /// may not stand between.
+    fn cell_copy_in_place(&mut self, node: NodeIndex, stat_index: usize, left: Id, right: Id) -> bool {
+        let classes = [self.class_of(left), self.class_of(right)];
+        let cells = classes.map(|class| self.class(class).holds_cell);
+        if cells[0] == cells[1] {
+            return true;
+        }
+        let plain = classes[usize::from(cells[0])];
+        let order = self.order[node.index()];
+        let block = self.function.block(node).unwrap();
+        self.class(plain).locals().all(|local| {
+            let definition = self.locals[local].definition;
+            let name = self.locals.name(local);
+            let fills = |statement: &ast::Statement| statement.has_side_effects()
+                && (statement.values_read().contains(&name) || statement.values_written().contains(&name));
+            definition == Point::NOWHERE
+                || definition.0 & Point::STATEMENT == 0
+                || definition.0 >> 32 != u64::from(order)
+                || {
+                    let at = (definition.0 & (Point::STATEMENT - 1)) as usize;
+                    !block.0.get(at + 1..stat_index).is_some_and(|between| between.iter().any(fills))
                 }
-                let assign = self.function.block_mut(node).unwrap()[stat_index]
-                    .as_assign_mut()
-                    .unwrap();
-                for i in to_remove.into_iter().rev() {
-                    assign.left.remove(i);
-                    assign.right.remove(i);
-                }
-                assign.left.is_empty()
-            } else {
-                false
-            };
+        })
+    }
 
-            if should_remove {
-                let block = self.function.block_mut(node).unwrap();
+    fn coalesce_copies_for_block(&mut self, node: NodeIndex, same_register_only: bool, copies: &mut Vec<(usize, Id, Id)>) {
+        for stat_index in 0..self.function.block(node).unwrap().len() {
+            let ast::Statement::Assign(assign) = &self.function.block(node).unwrap()[stat_index] else { continue };
+            copies.clear();
+            copies.extend(local_copies(assign).map(|(i, left, right)| {
+                let number = |local| self.locals.find(local).unwrap();
+                (i, number(left), number(right))
+            }));
+            copies.retain(|&(_, left, right)| {
+                self.cell_copy_in_place(node, stat_index, left, right) && self.redundant_copy(left, right, same_register_only)
+            });
+            if copies.is_empty() { continue; }
+            let block = self.function.block_mut(node).unwrap();
+            let assign = block[stat_index].as_assign_mut().unwrap();
+            for &(_, _, right) in copies.iter() {
+                self.locals[right].reads -= 1;
+            }
+            remove_positions(&mut assign.left, copies);
+            remove_positions(&mut assign.right, copies);
+            if assign.left.is_empty() {
                 block[stat_index] = ast::Empty {}.into();
             }
         }
-
-        // we check block.ast.len() elsewhere and do `i - ` elsewhere so we need to get rid of empty statements
-        // TODO: fix here and elsewhere, see inline.rs
-        let block = self.function.block_mut(node).unwrap();
-        block.retain(|s| s.as_empty().is_none());
+        self.function.block_mut(node).unwrap().retain(|s| s.as_empty().is_none());
     }
 
     /// Greedy copy coalescing; every merge is still checked for interference,
@@ -1156,19 +2004,86 @@ impl<'a> Destructor<'a> {
     /// leave compensating copies on every other path and loop edge, and a
     /// reassigned source variable keeps one name (`x = min ... x = max`).
     fn coalesce_copies(&mut self) {
+        if self.copying.is_empty() {
+            // Assignments to a variable may still join what they replace.
+            self.coalesce_assignments();
+            return;
+        }
+        let graph = self.function.graph();
+        let nodes = Dfs::new(graph, self.function.entry().unwrap()).iter(graph)
+            .filter(|node| self.copying[self.order[node.index()] as usize])
+            .collect::<Vec<_>>();
         let sweeps: &[bool] = if self.register_groups.is_some() { &[true, false] } else { &[false] };
+        let mut copies = Vec::new();
         for &same_register_only in sweeps {
-            let mut dominator_dfs = Dfs::new(self.function.graph(), self.function.entry().unwrap());
-            while let Some(node) = dominator_dfs.next(self.function.graph()) {
+            for &node in &nodes {
                 if self.undesirable_blocks.contains(&node) {
-                    self.coalesce_copies_for_block(node, same_register_only);
+                    self.coalesce_copies_for_block(node, same_register_only, &mut copies);
                 }
             }
 
-            let mut dominator_dfs = Dfs::new(self.function.graph(), self.function.entry().unwrap());
-            while let Some(node) = dominator_dfs.next(self.function.graph()) {
-                self.coalesce_copies_for_block(node, same_register_only);
+            for &node in &nodes {
+                self.coalesce_copies_for_block(node, same_register_only, &mut copies);
             }
+            if same_register_only && !self.function.inlined_elsewhere {
+                self.coalesce_parameters();
+            }
+            if same_register_only {
+                self.coalesce_assignments();
+            }
+        }
+    }
+
+    /// Joins what is assigned to a variable to the values it replaces.
+    fn coalesce_assignments(&mut self) {
+        let Some(groups) = self.register_groups else { return };
+        let mut representatives = FxHashMap::default();
+        let defined = |this: &Self, local: &RcLocal| this.locals.find(local)
+            .filter(|&local| this.locals[local].definition != Point::NOWHERE);
+        let mut pairs = Vec::new();
+        for (version, before) in &groups.assignments {
+            let Some(version) = defined(self, version) else { continue };
+            // A value no statement defines any more still names the variable.
+            let before = match defined(self, before) {
+                Some(before) => before,
+                None => *representatives.entry(before.stable_id()).or_insert(version),
+            };
+            if version != before { pairs.push((self.locals[version].definition, version, before)); }
+        }
+        pairs.sort_unstable();
+        for (_, version, before) in pairs {
+            let (info, whole) = (&self.locals[version], &self.locals[before]);
+            if !(info.cell || info.incoming || whole.cell || whole.incoming) {
+                self.try_coalesce_copy_by_value(before, version);
+            }
+        }
+    }
+
+    /// Luau never reuses the register of a parameter: every value it holds is
+    /// the parameter's, assigned anew.
+    fn coalesce_parameters(&mut self) {
+        let mut parameters = FxHashMap::default();
+        for parameter in &self.function.parameters {
+            if let Some(number) = self.locals.find(parameter)
+                && let Some(group) = self.register_group(parameter)
+            {
+                parameters.insert(group, number);
+            }
+        }
+        if parameters.is_empty() { return; }
+        let mut versions = (0..self.locals.names.len() as Id)
+            .filter(|&local| self.locals[local].definition != Point::NOWHERE && !self.locals[local].parameter)
+            .filter_map(|local| Some((self.locals[local].definition, local, *parameters.get(&self.group(local)?)?)))
+            .collect::<Vec<_>>();
+        versions.sort_unstable();
+        for (_, version, parameter) in versions {
+            let (info, whole) = (&self.locals[version], &self.locals[parameter]);
+            if info.cell || info.incoming || whole.cell || whole.incoming
+                || !self.locals.name(version).source_bindings_compatible(self.locals.name(parameter))
+            {
+                continue;
+            }
+            self.try_coalesce_copy_by_value(parameter, version);
         }
     }
 
@@ -1192,10 +2107,9 @@ impl<'a> Destructor<'a> {
                     continue;
                 }
                 let Some(dst) = assign.left[0].as_local() else { continue };
-                if self.local_last_use.contains_key(dst)
-                    || self.upvalues_in.contains(dst)
-                    || self.upvalue_to_group.contains_key(dst)
-                {
+                let number = self.locals.find(dst).unwrap();
+                let info = &self.locals[number];
+                if info.last_read != NONE || info.incoming || info.cell {
                     continue;
                 }
                 let Some(group) = self.register_group(dst) else { continue };
@@ -1215,32 +2129,36 @@ impl<'a> Destructor<'a> {
                     }
                 });
                 if let Some(operand) = operand.filter(|_| single) {
-                    self_updates.push((dst.clone(), operand.clone()));
+                    self_updates.push((number, self.locals.find(operand).unwrap()));
                 }
             }
         }
-        self_updates.sort_by_key(|(dst, _)| self.local_defs.get(dst).map(|&(order, _, index)| (order, index)));
+        self.sort_by_definition(&mut self_updates);
         for (dst, operand) in self_updates {
-            if !dst.source_bindings_compatible(&operand) {
+            if !self.locals.name(dst).source_bindings_compatible(self.locals.name(operand)) {
                 continue;
             }
-            let dead_class = self.get_congruence_class(dst).clone();
-            let live_class = self.get_congruence_class(operand).clone();
+            let dead_class = self.class_of(dst);
+            let live_class = self.class_of(operand);
             // A class holding a cell (its own versions, or a copy of it
             // `coalesce_unwritten_cell_copy` joined) is the captured variable:
             // the dead write would become a store closures observe
             // (`local y = x; y += 1` must not print as `x += 1`).
-            if Rc::ptr_eq(&dead_class, &live_class)
-                || dead_class.borrow().len() != 1
-                || !live_class.borrow().bindings().compatible(dead_class.borrow().bindings())
-                || live_class.borrow().values().any(|version| self.upvalue_to_group.contains_key(version))
+            if dead_class == live_class
+                || self.class(dead_class).members.len() != 1
+                || !self.bindings_compatible(live_class, dead_class)
+                || self.class(live_class).locals().any(|version| self.locals[version].cell)
             {
                 continue;
             }
-            if !self.check_interfere(&live_class, &dead_class) {
-                self.merge_congruence_classes(&live_class, &dead_class);
+            if !self.check_interfere(live_class, dead_class) {
+                self.merge_congruence_classes(live_class, dead_class);
             }
         }
+    }
+
+    fn sort_by_definition(&self, updates: &mut [(Id, Id)]) {
+        updates.sort_by_key(|&(dst, _)| Some(self.locals[dst].definition).filter(|&definition| definition != Point::NOWHERE));
     }
 
     /// `v2 = v + 1` where the source updated one variable in place: the new
@@ -1254,15 +2172,6 @@ impl<'a> Destructor<'a> {
         if !self.live_self_updates || self.register_groups.is_none() {
             return;
         }
-        let mut reads: FxHashMap<RcLocal, u32> = FxHashMap::default();
-        for (_, block) in self.function.blocks() {
-            for statement in block.iter() {
-                statement.visit_local_reads(&mut |read| {
-                    *reads.entry(read.clone()).or_default() += 1;
-                    true
-                });
-            }
-        }
         let mut self_updates = Vec::new();
         for (_, block) in self.function.blocks() {
             for statement in block.iter() {
@@ -1271,96 +2180,102 @@ impl<'a> Destructor<'a> {
                     continue;
                 }
                 let Some(dst) = assign.left[0].as_local() else { continue };
-                if !self.local_last_use.contains_key(dst)
-                    || self.upvalues_in.contains(dst)
-                    || self.upvalue_to_group.contains_key(dst)
+                let Some(operand) = update_operand(&assign.right[0]) else { continue };
+                let [dst_number, operand_number] = [dst, operand].map(|local| self.locals.find(local).unwrap());
+                let (dst_info, operand_info) = (&self.locals[dst_number], &self.locals[operand_number]);
+                // A value read once, or an operand only this update reads, is a
+                // temporary `inline_temps` folds (`f(p - 1)`, `local v = g() or d`).
+                if dst_info.last_read == NONE || dst_info.incoming || dst_info.cell
+                    || operand_info.incoming || operand_info.cell
+                    || dst_info.reads < 2
+                    || !operand_info.parameter && operand_info.reads < 2
                 {
                     continue;
                 }
-                let Some(operand) = update_operand(&assign.right[0]) else { continue };
                 let Some(group) = self.register_group(operand) else { continue };
                 // The result lands in the operand's register itself, or in a
                 // temporary that a copy coalesced with a version there
                 // (`MOVE R0 R2` after a call into R2).
                 let same_register = self.register_group(dst) == Some(group)
-                    || self.congruence_classes.get(dst).is_some_and(|class| {
-                        class.borrow().values().any(|version| self.register_group(version) == Some(group))
-                    });
-                if !same_register
-                    || self.upvalues_in.contains(operand)
-                    || self.upvalue_to_group.contains_key(operand)
-                {
-                    continue;
-                }
+                    || dst_info.class != NONE
+                        && self.class(dst_info.class).locals().any(|version| self.group(version) == Some(group));
                 // The operand is the one version of the register the update reads.
-                let single = statement.visit_local_reads(&mut |read| self.register_group(read) != Some(group) || read == operand);
-                // A value read once, or an operand only this update reads, is a
-                // temporary `inline_temps` folds (`f(p - 1)`, `local v = g() or d`).
-                let read = |local: &RcLocal| reads.get(local).copied().unwrap_or(0);
-                let parameter = self.function.parameters.contains(operand);
-                if single && read(dst) >= 2 && (parameter || read(operand) >= 2) {
-                    self_updates.push((dst.clone(), operand.clone()));
+                if same_register
+                    && statement.visit_local_reads(&mut |read| read == operand || self.register_group(read) != Some(group))
+                {
+                    self_updates.push((dst_number, operand_number));
                 }
             }
         }
-        self_updates.sort_by_key(|(dst, _)| self.local_defs.get(dst).map(|&(order, _, index)| (order, index)));
+        self.sort_by_definition(&mut self_updates);
         for (dst, operand) in self_updates {
-            if !dst.source_bindings_compatible(&operand) {
+            if !self.locals.name(dst).source_bindings_compatible(self.locals.name(operand)) {
                 continue;
             }
-            let update_class = self.get_congruence_class(dst).clone();
-            let operand_class = self.get_congruence_class(operand).clone();
-            if Rc::ptr_eq(&update_class, &operand_class)
-                || !operand_class.borrow().bindings().compatible(update_class.borrow().bindings())
-                || share_definition_point(&update_class.borrow(), &operand_class.borrow())
-                || operand_class.borrow().values().chain(update_class.borrow().values())
-                    .any(|version| self.upvalue_to_group.contains_key(version) || self.upvalues_in.contains(version))
+            let update_class = self.class_of(dst);
+            let operand_class = self.class_of(operand);
+            if update_class == operand_class
+                || !self.bindings_compatible(operand_class, update_class)
+                || share_definition_point(self.class(update_class), self.class(operand_class))
+                || self.class(operand_class).locals().chain(self.class(update_class).locals())
+                    .any(|version| self.locals[version].cell || self.locals[version].incoming)
             {
                 continue;
             }
-            if !self.check_interfere(&operand_class, &update_class) {
-                self.merge_congruence_classes(&operand_class, &update_class);
+            if !self.check_interfere(operand_class, update_class) {
+                self.merge_congruence_classes(operand_class, update_class);
             }
         }
     }
 
-    fn try_coalesce_copy_by_value(&mut self, left: RcLocal, right: RcLocal) -> bool {
-        if !left.source_bindings_compatible(&right) { return false; }
-        let left_con_class = self.get_congruence_class(left).clone();
-        let right_con_class = self.get_congruence_class(right).clone();
+    fn try_coalesce_copy_by_value(&mut self, left: Id, right: Id) -> bool {
+        if !self.locals.name(left).source_bindings_compatible(self.locals.name(right)) { return false; }
+        let left_class = self.class_of(left);
+        let right_class = self.class_of(right);
+        let singles = self.class(left_class).members.len() == 1 && self.class(right_class).members.len() == 1;
 
         // Exact equivalent of the former pairwise cross-product, including
         // internally conflicting mandatory classes. Never accept a same-class
         // copy before checking these constraints. Cache invalidates on every
         // membership change; source metadata stays immutable during coalescing.
-        if !left_con_class.borrow().bindings().compatible(right_con_class.borrow().bindings()) {
+        // Two locals alone are the pair just compared.
+        if !singles && !self.bindings_compatible(left_class, right_class) {
             return false;
         }
 
         // Congruence classes form a partition: two live classes share members
-        // exactly when they share this owner. Avoid comparing growing maps.
-        if Rc::ptr_eq(&left_con_class, &right_con_class) {
+        // exactly when they are one.
+        if left_class == right_class {
             true
-        } else if share_definition_point(&left_con_class.borrow(), &right_con_class.borrow()) {
+        } else if share_definition_point(self.class(left_class), self.class(right_class)) {
             // Two values one statement defines (`local a, b, c = f()`) are
             // alive together from that point; the dominance-order test never
             // compares them, and one class could not even hold both.
             false
-        } else if self.holds_entry_value(&left_con_class.borrow()) && self.holds_entry_value(&right_con_class.borrow()) {
+        } else if self.holds_entry_value(left_class) && self.holds_entry_value(right_class) {
             // Parameters and incoming upvalues are all defined at once, at
             // entry, each in a slot of its own: two of them never share a
             // local (`function(p, p)` would name the last one twice), however
             // the walk orders their positions.
             false
-        } else if left_con_class.borrow().len() == 1 && right_con_class.borrow().len() == 1 {
-            if self.check_interfere_single(&left_con_class, &right_con_class) {
+        } else if singles {
+            if self.check_interfere_single(left_class, right_class) {
                 false
             } else {
-                self.merge_congruence_classes(&left_con_class, &right_con_class);
+                self.merge_congruence_classes(left_class, right_class);
                 true
             }
-        } else if !self.check_interfere(&left_con_class, &right_con_class) {
-            self.merge_congruence_classes(&left_con_class, &right_con_class);
+        } else if !self.check_interfere(left_class, right_class) {
+            // The definition points are disjoint. Their sorted union (and
+            // therefore the emitted representative) is independent of which
+            // storage survives. Reassign only the smaller class's locals.
+            let left = self.class(left_class);
+            let right = self.class(right_class);
+            if !left.holds_cell && !right.holds_cell && left.members.len() < right.members.len() {
+                self.merge_congruence_classes(right_class, left_class);
+            } else {
+                self.merge_congruence_classes(left_class, right_class);
+            }
             true
         } else {
             false
@@ -1368,34 +2283,30 @@ impl<'a> Destructor<'a> {
     }
 
     // Process the copy local_a = local_b (destination first).
-    fn try_coalesce_copy_by_sharing(&mut self, local_a: &RcLocal, local_b: &RcLocal) -> bool {
-        if !local_a.source_bindings_compatible(local_b) { return false; }
-        let con_class_x = self.get_congruence_class(local_a.clone()).clone();
-        let con_class_y = self.get_congruence_class(local_b.clone()).clone();
+    fn try_coalesce_copy_by_sharing(&mut self, local_a: Id, local_b: Id) -> bool {
+        if !self.locals.name(local_a).source_bindings_compatible(self.locals.name(local_b)) { return false; }
+        let class_x = self.class_of(local_a);
+        let class_y = self.class_of(local_b);
 
-        let values = self
-            .get_value_class(local_a.clone())
-            .borrow()
-            .iter()
-            .cloned()
-            .collect_vec();
-        for local_c in values {
-            if &local_c == local_b
-                || &local_c == local_a
-                || !self.check_pre_dom_order(&local_c, local_a)
-                || !self.intersect(local_a, &local_c)
+        let value = self.value_class(local_a);
+        let mut members = self.values.members(value);
+        while let Some(local_c) = members.next(&self.values) {
+            if local_c == local_b
+                || local_c == local_a
+                || !self.check_pre_dom_order(local_c, local_a)
+                || !self.intersect(local_a, local_c)
             {
                 continue;
             }
 
-            let con_class_z = self.get_congruence_class(local_c.clone()).clone();
-            if Rc::ptr_eq(&con_class_x, &con_class_z) && !Rc::ptr_eq(&con_class_x, &con_class_y) {
+            let class_z = self.class_of(local_c);
+            if class_x == class_z && class_x != class_y {
                 return true;
             }
-            if !Rc::ptr_eq(&con_class_y, &con_class_x)
-                && !Rc::ptr_eq(&con_class_y, &con_class_z)
-                && !Rc::ptr_eq(&con_class_x, &con_class_z)
-                && self.try_coalesce_copy_by_value(local_a.clone(), local_c)
+            if class_y != class_x
+                && class_y != class_z
+                && class_x != class_z
+                && self.try_coalesce_copy_by_value(local_a, local_c)
             {
                 return true;
             }
@@ -1407,81 +2318,74 @@ impl<'a> Destructor<'a> {
     /// Whether `class` holds a parameter or an incoming upvalue. Entry
     /// definitions hold the smallest positions (dominator order 0, before
     /// any statement), so only the front of the ordered members is read.
-    fn holds_entry_value(&self, class: &CongruenceClass) -> bool {
-        class
-            .members
-            .range(..=(0, ParamOrStatIndex::Param(usize::MAX)))
-            .any(|(_, local)| self.upvalues_in.contains(local) || self.function.parameters.contains(local))
+    fn holds_entry_value(&self, class: u32) -> bool {
+        self.class(class).members.iter()
+            .take_while(|(point, _)| *point < Point::statement(0, 0))
+            .any(|&(_, local)| self.locals[local].incoming || self.locals[local].parameter)
     }
 
-    fn check_interfere_single(
-        &mut self,
-        red: &Rc<RefCell<CongruenceClass>>,
-        blue: &Rc<RefCell<CongruenceClass>>,
-    ) -> bool {
+    fn check_interfere_single(&mut self, red: u32, blue: u32) -> bool {
         if self.breaks_copy_capture(red, blue) {
             return true;
         }
-        let mut local_a = red.borrow().values().next().unwrap().clone();
-        let mut local_b = blue.borrow().values().next().unwrap().clone();
-        // assumes one of the blocks dominates the other
-        // as check_pre_dom_order depends on this
-        if self.check_pre_dom_order(&local_a, &local_b) {
+        let mut local_a = self.class(red).members[0].1;
+        let mut local_b = self.class(blue).members[0].1;
+
+        // we want a to dominate b
+        if self.check_pre_dom_order(local_a, local_b) {
             std::mem::swap(&mut local_a, &mut local_b);
         }
-        if self.intersect(&local_a, &local_b)
-            // TODO: get many mut
-            && self.get_value_class(local_a.clone()).clone() != self.get_value_class(local_b.clone()).clone()
+        if self.intersect(local_a, local_b)
+            // TODO: replace clone with get_many_mut
+            && !self.same_value(local_a, local_b)
         {
             true
         } else {
-            self.equal_ancestor_in.insert(local_a, local_b.clone());
+            self.locals[local_a].equal_ancestor_in = local_b;
             false
         }
     }
 
-    fn intersect(&self, local_a: &RcLocal, local_b: &RcLocal) -> bool {
+    fn intersect(&self, local_a: Id, local_b: Id) -> bool {
         assert!(local_a != local_b);
         assert!(!self.dominates(local_a, local_b));
 
-        let (def_dom_index, block_a, def_stat_index) = self.local_defs[local_a];
-        let (_, block_b, _) = self.local_defs[local_b];
-        // An edgeless single-block function has empty live_out, and both
-        // definitions are in that block. The legacy live_in test can never
-        // decide this query; keep the exact last-use/definition comparison.
-        if self.terminal_block.is_none() && self.liveness.live_out(block_a, local_b) {
+        let point = self.definition(local_a);
+        let block = point.order();
+        let terminal = self.terminal_block.is_some();
+        // the block of `local_a`'s definition is `local_b`'s too, or
+        // `local_b` is live into it or out of it
+        if !terminal && self.liveness.live_out(block, local_b) {
             true
-        } else if self.terminal_block.is_none()
-            && !self.liveness.live_in(block_a, local_b) && block_a != block_b {
-            false
-        } else if let Some(last_use) = self
-            .local_last_use
-            .get(local_b)
-            .and_then(|uses| uses.get(def_dom_index))
+        } else if block != self.definition(local_b).order()
+            && !terminal && !self.liveness.live_in(block, local_b)
         {
-            let last_use_position = ParamOrStatIndex::Stat(last_use);
-            last_use_position > def_stat_index
-                // `a = function() ... b ... end`, or a parallel copy holding
-                // it: the closure reads `b` after `a` is written, so `b` keeps
-                // a variable of its own. (The self capture `a = function() ...
-                // a ... end` is the closure's own value and never asked.)
-                || last_use_position == def_stat_index
-                    && self.value_captures.contains(&(local_b.stable_id(), def_dom_index, last_use))
+            false
+        } else if let Some(last_use) = self.last_use(block, local_b) {
+            let last_use_point = Point::statement(block, last_use as usize);
+            last_use_point > point
+                || last_use_point == point
+                    && self.value_captures.contains(&(local_b, block, last_use))
         } else {
             false
         }
     }
 
-    fn dominates(&self, local_a: &RcLocal, local_b: &RcLocal) -> bool {
-        let (a_dom_index, block_a, a_stat_index) = self.local_defs[local_a];
-        let (b_dom_index, block_b, b_stat_index) = self.local_defs[local_b];
-        if block_a == block_b {
-            // same as check_pre_dom_order
-            (a_dom_index, a_stat_index) < (b_dom_index, b_stat_index)
+    /// The last statement of `block` reading `local`.
+    fn last_use(&self, block: u32, local: Id) -> Option<u32> {
+        if self.terminal_block.is_some() {
+            return self.locals.reads.get(self.locals[local].last_read as usize).map(|read| read.2);
+        }
+        self.liveness.last_use(block, local)
+    }
+
+    // returns true if a dominates b
+    fn dominates(&self, local_a: Id, local_b: Id) -> bool {
+        let (a, b) = (self.definition(local_a), self.definition(local_b));
+        if a.order() == b.order() {
+            a < b
         } else {
-            let (start, end) = self.dominators[block_a.index()];
-            let (point, _) = self.dominators[block_b.index()];
-            start <= point && point < end
+            a.order() <= b.order() && b.order() < self.subtree_end[a.order() as usize]
         }
     }
 
@@ -1492,34 +2396,35 @@ impl<'a> Destructor<'a> {
     /// = cframe * offset`, joined to the copied `cframe`). A write in a loop
     /// around the copy is the next iteration's, which the copy's own
     /// snapshot local shows (`materialize_value_captures`).
-    fn breaks_copy_capture(&mut self, red: &Rc<RefCell<CongruenceClass>>, blue: &Rc<RefCell<CongruenceClass>>) -> bool {
+    fn breaks_copy_capture(&mut self, red: u32, blue: u32) -> bool {
         if self.copy_captures.is_empty() {
             return false;
         }
-        let copies = |class: &Rc<RefCell<CongruenceClass>>| class.borrow().values().any(|local| self.copy_captures.contains_key(local));
-        if !copies(red) && !copies(blue) {
+        let has_copy = |class: u32| self.class(class).locals().any(|local| self.copy_captures.contains_key(&local));
+        if !has_copy(red) && !has_copy(blue) {
             return false;
         }
         // A block parameter writes nothing: each edge's transport, a member
         // too, writes its value, so neither it nor a copy of it is checked.
-        let merged_params = red.borrow().values().chain(blue.borrow().values())
-            .filter(|member| matches!(self.local_defs.get(*member), Some((_, _, ParamOrStatIndex::Param(_)))))
+        let merged_params = self.class(red).locals().chain(self.class(blue).locals())
+            .filter(|&member| self.locals[member].definition.is_param())
             .filter_map(|member| self.copy_value(member))
             .collect::<FxHashSet<_>>();
-        for (class, other) in [(red, blue), (blue, red)] {
-            let copied = class.borrow().values().filter(|local| self.copy_captures.contains_key(*local)).cloned().collect_vec();
-            for local in copied {
-                let value = self.copy_value(&local);
-                let others = other.borrow().values()
-                    .filter(|member| {
-                        let member_value = self.copy_value(member);
-                        (value.is_none() || member_value != value)
-                            && !member_value.is_some_and(|member_value| merged_params.contains(&member_value))
-                    })
-                    .cloned()
-                    .collect_vec();
-                for member in others {
-                    if self.defined_after_copy(&member, &local) {
+        // Reachability is memoized as we go, but the member rows stay fixed.
+        for (copied, other) in [(red, blue), (blue, red)] {
+            for i in 0..self.class(copied).members.len() {
+                let local = self.class(copied).members[i].1;
+                if !self.copy_captures.contains_key(&local) {
+                    continue;
+                }
+                let value = self.copy_value(local);
+                for j in 0..self.class(other).members.len() {
+                    let member = self.class(other).members[j].1;
+                    let member_value = self.copy_value(member);
+                    if member_value.is_some_and(|v| Some(v) == value || merged_params.contains(&v)) {
+                        continue;
+                    }
+                    if self.defined_after_copy(member, local) {
                         return true;
                     }
                 }
@@ -1528,9 +2433,14 @@ impl<'a> Destructor<'a> {
         false
     }
 
-    /// The value `local` holds, seen through trivial block parameters.
-    fn copy_value(&self, local: &RcLocal) -> Option<usize> {
-        let mut value = self.values.get(local).map(|class| Rc::as_ptr(class) as usize)?;
+    /// The value `local` holds, seen through trivial block parameters: its
+    /// value class, or past those the local alone in one.
+    fn copy_value(&self, local: Id) -> Option<u64> {
+        let mut value = match self.locals[local].value {
+            NONE => return None,
+            ALONE => 1 << 32 | u64::from(local),
+            class => u64::from(class),
+        };
         while let Some(&next) = self.value_alias.get(&value) {
             value = next;
         }
@@ -1543,6 +2453,10 @@ impl<'a> Destructor<'a> {
     /// version ([`Self::breaks_copy_capture`]) and would print as a copy.
     fn alias_trivial_param_values(&mut self) {
         let blocks = self.function.graph().node_indices().collect_vec();
+        let value = |destructor: &Self, local: &RcLocal| {
+            let local = destructor.locals.find(local)?;
+            (!destructor.locals[local].unstable).then(|| destructor.copy_value(local)).flatten()
+        };
         loop {
             let mut changed = false;
             for &node in &blocks {
@@ -1553,18 +2467,17 @@ impl<'a> Destructor<'a> {
                     }
                 }
                 for (param, arguments) in incoming {
-                    let Some(own) = self.copy_value(&param).filter(|_| !self.in_unstable_cell(&param)) else { continue };
-                    let mut value = None;
+                    let Some(own) = value(self, &param) else { continue };
+                    let mut only = None;
                     let trivial = arguments.iter().all(|argument| {
-                        let Some(argument) = argument.as_ref().filter(|argument| !self.in_unstable_cell(argument)) else { return false };
-                        match self.copy_value(argument) {
+                        match argument.as_ref().and_then(|argument| value(self, argument)) {
                             Some(found) if found == own => true,
-                            Some(found) if value.is_none_or(|value| value == found) => { value = Some(found); true }
+                            Some(found) if only.is_none_or(|only| only == found) => { only = Some(found); true }
                             _ => false,
                         }
                     });
-                    if trivial && let Some(value) = value {
-                        self.value_alias.insert(own, value);
+                    if trivial && let Some(only) = only {
+                        self.value_alias.insert(own, only);
                         changed = true;
                     }
                 }
@@ -1593,11 +2506,16 @@ impl<'a> Destructor<'a> {
     /// any loop around both: later in the copying statement's block (the
     /// statement itself included, as its closure reads what it wrote), or in
     /// a block reachable from it that cannot reach it back.
-    fn defined_after_copy(&mut self, member: &RcLocal, copied: &RcLocal) -> bool {
-        let Some(&(_, block, position)) = self.local_defs.get(member) else { return true };
-        for (node, statement) in self.copy_captures[copied].clone() {
+    fn defined_after_copy(&mut self, member: Id, copied: Id) -> bool {
+        let point = self.locals[member].definition;
+        if point == Point::NOWHERE {
+            return true;
+        }
+        let block = self.blocks[point.order() as usize];
+        for i in 0..self.copy_captures[&copied].len() {
+            let (node, statement) = self.copy_captures[&copied][i];
             let later = if node == block {
-                matches!(position, ParamOrStatIndex::Stat(index) if index >= statement)
+                point >= Point::statement(point.order(), statement)
             } else {
                 self.reachable_from(node).contains(&block)
             };
@@ -1608,16 +2526,21 @@ impl<'a> Destructor<'a> {
         false
     }
 
-    fn check_interfere(
-        &mut self,
-        red: &Rc<RefCell<CongruenceClass>>,
-        blue: &Rc<RefCell<CongruenceClass>>,
-    ) -> bool {
+    fn check_interfere(&mut self, red: u32, blue: u32) -> bool {
         if self.breaks_copy_capture(red, blue) {
             return true;
         }
-        let red = red.borrow();
-        let blue = blue.borrow();
+        // The walk changes the state of locals only, never the classes.
+        let classes = [red, blue].map(|class| std::mem::take(&mut self.classes[class as usize]));
+        let interfere = self.classes_interfere(&classes);
+        for (class, members) in [red, blue].into_iter().zip(classes) {
+            self.classes[class as usize] = members;
+        }
+        interfere
+    }
+
+    fn classes_interfere(&mut self, classes: &[CongruenceClass; 2]) -> bool {
+        let [red, blue] = classes;
         // The walk below compares each member with the nearest member that
         // dominates it only, which is sound for classes whose members do
         // not interfere and sit at their real definition points. A cell's
@@ -1629,25 +2552,24 @@ impl<'a> Destructor<'a> {
         // compared instead.
         if red.holds_cell || blue.holds_cell {
             ast::telemetry::count("destruct_pairwise_cell_checks", 1);
-            for x in red.values() {
-                for y in blue.values() {
+            for x in red.locals() {
+                for y in blue.locals() {
                     let (early, late) = if self.check_pre_dom_order(x, y) { (x, y) } else { (y, x) };
                     if !self.dominates(early, late) {
                         continue;
                     }
-                    if self.intersect(late, early)
-                        && self.get_value_class(late.clone()).clone() != self.get_value_class(early.clone()).clone()
-                    {
+                    if self.intersect(late, early) && !self.same_value(late, early) {
                         return true;
                     }
                 }
             }
             return false;
         }
-        self.equal_ancestor_out.remove(red.values().next().unwrap());
-        self.equal_ancestor_out.remove(blue.values().next().unwrap());
+        for class in classes {
+            self.equal_ancestor_out.remove(&class.members.first().unwrap().1);
+        }
         // Members of both classes in dominator preorder, each compared with
-        // the nearest member that dominates it (the top of `dom`).
+        // the nearest member that dominates it (the top of `interference_stack`).
         //
         // Out-state made during this walk sits only on members some member
         // of the smaller class dominates. So with none at the start, a member
@@ -1658,66 +2580,68 @@ impl<'a> Destructor<'a> {
         // dominating it as its comparand, as the full walk would. A class
         // grown one version or one small web at a time (a long `if` chain's
         // phi web) is thus walked in its dominator depth, not its size.
-        let classes: [&CongruenceClass; 2] = [&red, &blue];
         #[cfg(test)]
         let skips = !copy_sharing_regressions::FULL_WALK.get();
         #[cfg(not(test))]
         let skips = true;
-        let small = (skips && self.equal_ancestor_out.is_empty() && !self.dominators.is_empty())
-            .then(|| usize::from(red.len() > blue.len()));
-        let mut members = classes.map(|class| class.range(..).peekable());
+        let small = (skips && self.equal_ancestor_out.is_empty() && !self.subtree_end.is_empty())
+            .then(|| usize::from(red.members.len() > blue.members.len()));
+        // Per class, the members still to come.
+        let mut members = [&red.members[..], &blue.members[..]];
         let mut counts = [0usize; 2];
-        let mut dom = Vec::<(&RcLocal, usize)>::new();
+        // An earlier comparison may have stopped at its first conflict.
+        self.interference_stack.clear();
         let mut visits = 0u64;
         loop {
             if let Some(small) = small
                 && counts[small] == 0
-                && let Some(&(&next, _)) = members[small].peek()
-                && members[1 - small].peek().is_some_and(|&(&key, _)| key < next)
+                && let Some(&(next, _)) = members[small].first()
+                && members[1 - small].first().is_some_and(|&(point, _)| point < next)
             {
-                members[1 - small] = classes[1 - small].range(next..).peekable();
+                let skipped = members[1 - small].partition_point(|member| member.0 < next);
+                members[1 - small] = &members[1 - small][skipped..];
             }
             visits += 1;
-            let [red_members, blue_members] = &mut members;
-            let side = match (red_members.peek(), blue_members.peek()) {
+            let side = match (members[0].first(), members[1].first()) {
                 (Some(&(_, red)), Some(&(_, blue))) => usize::from(!self.check_pre_dom_order(red, blue)),
                 (Some(_), None) => 0,
                 _ => 1,
             };
-            let (_, curr) = members[side].next().unwrap();
+            let (&(_, curr), rest) = members[side].split_first().unwrap();
+            members[side] = rest;
 
-            while let Some(&(top, top_side)) = dom.last()
+            while let Some(&(top, top_side)) = self.interference_stack.last()
                 && !self.dominates(top, curr)
             {
-                dom.pop();
+                self.interference_stack.pop();
                 counts[top_side] -= 1;
             }
             if small == Some(side)
-                && let Some(ancestor) = self.deepest_dominating(classes[1 - side], curr)
-                && dom.last().is_none_or(|&(top, _)| self.check_pre_dom_order(top, ancestor))
+                && let Some(ancestor) = self.deepest_dominating(&classes[1 - side], curr)
+                && self.interference_stack.last().is_none_or(|&(top, _)| self.check_pre_dom_order(top, ancestor))
             {
-                dom.push((ancestor, 1 - side));
+                self.interference_stack.push((ancestor, 1 - side));
                 counts[1 - side] += 1;
             }
 
-            if let Some(&(top, top_side)) = dom.last()
+            if let Some(&(top, top_side)) = self.interference_stack.last()
                 && self.interference(curr, top, side == top_side)
             {
                 ast::telemetry::count("destruct_interference_visits", visits);
                 return true;
             }
 
-            dom.push((curr, side));
+            self.interference_stack.push((curr, side));
             counts[side] += 1;
 
-            let more = [members[0].peek().is_some(), members[1].peek().is_some()];
+            let more = members.map(|members| !members.is_empty());
             if (more[0] && counts[1] > 0) || (more[1] && counts[0] > 0) || (more[0] && more[1]) {
                 continue;
             }
             // A skipped larger-class member may still dominate `curr`.
             if let Some(small) = small
                 && more[small]
-                && self.deepest_dominating(classes[1 - small], curr).is_some()
+                && self.deepest_dominating(&classes[1 - small], curr).is_some()
             {
                 continue;
             }
@@ -1731,80 +2655,73 @@ impl<'a> Destructor<'a> {
     /// The member of `class` deepest in the dominator tree that dominates
     /// `local`: earlier in its block, else in the nearest dominating block
     /// holding one.
-    fn deepest_dominating<'c>(&self, class: &'c CongruenceClass, local: &RcLocal) -> Option<&'c RcLocal> {
-        let (dom_index, mut block, stat_index) = self.local_defs[local];
-        let mut found = class.range((dom_index, ParamOrStatIndex::Param(0))..(dom_index, stat_index)).next_back();
-        while found.is_none() {
-            block = self.dominator_parent[block.index()]?;
-            let index = self.dominators[block.index()].0;
-            found = class.range((index, ParamOrStatIndex::Param(0))..(index + 1, ParamOrStatIndex::Param(0))).next_back();
+    fn deepest_dominating(&self, class: &CongruenceClass, local: Id) -> Option<Id> {
+        let point = self.definition(local);
+        let mut order = point.order();
+        // Dominating blocks come earlier in preorder.
+        let mut found = class.before(point)?;
+        while found.0.order() != order {
+            order = self.dominator_parent[order as usize];
+            if order == NONE {
+                return None;
+            }
+            if found.0.order() > order {
+                found = class.before(Point::block(order + 1))?;
+            }
         }
-        found.map(|(_, member)| member)
+        Some(found.1)
     }
 
-    fn interference(&mut self, local_a: &RcLocal, local_b: &RcLocal, same_con_class: bool) -> bool {
-        self.equal_ancestor_out.remove(local_a);
+    fn interference(&mut self, local_a: Id, local_b: Id, same_con_class: bool) -> bool {
+        self.equal_ancestor_out.remove(&local_a);
         let local_b = if same_con_class {
-            self.equal_ancestor_out.get(local_b)
+            self.equal_ancestor_out.get(&local_b).copied()
         } else {
             Some(local_b)
         };
 
-        if let Some(local_b) = local_b.cloned() {
-            assert!(!self.dominates(local_a, &local_b));
+        let Some(local_b) = local_b else { return false };
+        assert!(!self.dominates(local_a, local_b));
 
-            let mut tmp = Some(&local_b);
-            while let Some(curr_tmp) = tmp
-                && !self.intersect(local_a, curr_tmp)
-            {
-                tmp = self.equal_ancestor_in.get(curr_tmp);
-            }
-            let tmp = tmp.cloned();
+        let mut tmp = local_b;
+        while tmp != NONE && !self.intersect(local_a, tmp) {
+            tmp = self.locals[tmp].equal_ancestor_in;
+        }
 
-            let local_b = local_b.clone();
-            // TODO: get many mut
-            if self.get_value_class(local_a.clone()).clone()
-                != self.get_value_class(local_b).clone()
-            {
-                tmp.is_some()
-            } else {
-                if let Some(tmp) = tmp {
-                    self.equal_ancestor_out.insert(local_a.clone(), tmp);
-                } else {
-                    self.equal_ancestor_out.remove(local_a);
-                }
-                false
-            }
+        if !self.same_value(local_a, local_b) {
+            tmp != NONE
         } else {
+            if tmp != NONE {
+                self.equal_ancestor_out.insert(local_a, tmp);
+            } else {
+                self.equal_ancestor_out.remove(&local_a);
+            }
             false
         }
     }
 
-    fn merge_congruence_classes(
-        &mut self,
-        con_class_a: &Rc<RefCell<CongruenceClass>>,
-        con_class_b: &Rc<RefCell<CongruenceClass>>,
-    ) {
-        // TODO: move out of con_class_b with con_class_b.unwrap()
-        let con_class_b = std::mem::take(&mut *con_class_b.borrow_mut());
+    fn merge_congruence_classes(&mut self, class_a: u32, class_b: u32) {
+        let class_b = std::mem::take(&mut self.classes[class_b as usize]);
         ast::telemetry::count("destruct_class_merges", 1);
-        ast::telemetry::count("destruct_moved_members", con_class_b.len() as u64);
-        for local in con_class_b.values() {
-            self.congruence_classes
-                .insert(local.clone(), con_class_a.clone());
+        ast::telemetry::count("destruct_moved_members", class_b.members.len() as u64);
+        for local in class_b.locals() {
+            self.locals[local].class = class_a;
         }
-        con_class_a.borrow_mut().extend(con_class_b);
+        self.classes[class_a as usize].extend(class_b, &self.locals.names);
 
-        let merged_size = con_class_a.borrow().len();
-        ast::telemetry::count("destruct_ancestor_refresh_members", merged_size as u64);
+        let class = self.class(class_a);
+        ast::telemetry::count("destruct_ancestor_refresh_members", class.members.len() as u64);
         if ast::telemetry::enabled() {
-            let bucket = match merged_size {
+            let bucket = match class.members.len() {
                 0..=15 => "destruct_merged_class_under_16",
                 16..=63 => "destruct_merged_class_16_63",
                 64..=255 => "destruct_merged_class_64_255",
                 _ => "destruct_merged_class_ge_256",
             };
             ast::telemetry::count(bucket, 1);
+        }
+        if self.equal_ancestor_out.is_empty() {
+            return;
         }
         let mut out_present = 0;
         let mut updates = 0;
@@ -1813,97 +2730,39 @@ impl<'a> Destructor<'a> {
         // out-state can change, each on its own, so visit whichever of the
         // class and the out-state is smaller: a phi web merged one version
         // at a time would otherwise rescan its whole class per merge.
-        let class = con_class_a.borrow();
-        let members = if self.equal_ancestor_out.len() < class.len() {
+        let members = if self.equal_ancestor_out.len() < class.members.len() {
             self.equal_ancestor_out.iter()
-                .filter(|(local, _)| self.local_defs.get(*local)
-                    .is_some_and(|&(dom_index, _, stat_index)| class.get(&(dom_index, stat_index)) == Some(*local)))
-                .map(|(local, local_out)| (local.clone(), local_out.clone()))
+                .filter(|&(&local, _)| class.find(self.locals[local].definition).is_ok_and(|at| class.members[at].1 == local))
+                .map(|(&local, &local_out)| (local, local_out))
                 .collect::<Vec<_>>()
         } else {
-            class.values()
-                .filter_map(|local| Some((local.clone(), self.equal_ancestor_out.get(local)?.clone())))
+            class.locals()
+                .filter_map(|local| Some((local, *self.equal_ancestor_out.get(&local)?)))
                 .collect()
         };
-        drop(class);
         for (local, local_out) in members {
             // Only omit writes that would reinstall the exact ancestor
             // already held in `in`.
             out_present += 1;
-            if self.equal_ancestor_in.get(&local).is_some_and(|local_in|
-                !self.check_pre_dom_order(local_in, &local_out)) { continue; }
-            self.equal_ancestor_in.insert(local, local_out);
+            let local_in = self.locals[local].equal_ancestor_in;
+            if local_in != NONE && !self.check_pre_dom_order(local_in, local_out) { continue; }
+            self.locals[local].equal_ancestor_in = local_out;
             updates += 1;
         }
         ast::telemetry::count("destruct_ancestor_out_present", out_present);
         ast::telemetry::count("destruct_ancestor_updates", updates);
     }
 
-    fn compute_value_interference(&mut self) {
-        // TODO: STYLE: rename to dom_dfs_post_order, along with other dominator_dfs
-        let mut dominator_dfs_post_order =
-            DfsPostOrder::new(self.function.graph(), self.function.entry().unwrap());
-
-        while let Some(node) = dominator_dfs_post_order.next(self.function.graph()) {
-            let params = if let Some((_, edge)) = self.function.edges_to_block(node).next() {
-                edge.arguments
-                    .iter()
-                    .map(|(p, _)| p.clone())
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-            for param in params {
-                self.get_value_class(param);
-            }
-            for stat_index in 0..self.function.block_mut(node).unwrap().0.len() {
-                if let ast::Statement::Assign(assign) =
-                    &self.function.block(node).unwrap()[stat_index]
-                {
-                    let left = assign
-                        .left
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, l)| Some((i, l.as_local()?.clone())));
-                    for (left, right) in left
-                        .into_iter()
-                        .map(|(i, l)| (l, assign.right.get(i).and_then(|r| r.as_local().cloned())))
-                        .collect::<Vec<_>>()
-                    {
-                        // A version of a cell that may change names no
-                        // stable value: a copy of it holds what the cell held
-                        // then, one into it what the cell holds until its next
-                        // write ([`Self::find_unstable_cells`]).
-                        if let Some(right) = right
-                            && !self.in_unstable_cell(&left)
-                            && !self.in_unstable_cell(&right)
-                        {
-                            let value_class = self.get_value_class(right.clone()).clone();
-                            value_class.borrow_mut().insert(left.clone());
-                            let prev_val_class =
-                                self.values.insert(left.clone(), value_class.clone());
-                            if let Some(prev_val_class) = prev_val_class {
-                                // merge value classes
-                                let prev_val_class = prev_val_class.take();
-                                for local in &prev_val_class {
-                                    self.values.insert(local.clone(), value_class.clone());
-                                }
-                                value_class.borrow_mut().extend(prev_val_class);
-                            }
-                            //assert!(prev_val_class.is_none() || prev_val_class.unwrap().borrow().is_empty(), "function not in ssa form");
-                        }
-                    }
-                }
-            }
-        }
+    fn value_class(&mut self, local: Id) -> u32 {
+        let value = &mut self.locals[local].value;
+        if *value == NONE { *value = ALONE; }
+        *value
     }
 
-    fn get_value_class(&mut self, local: RcLocal) -> &Rc<RefCell<FxHashSet<RcLocal>>> {
-        self.values.entry(local.clone()).or_insert_with(|| {
-            let mut value_class = FxHashSet::default();
-            value_class.insert(local);
-            Rc::new(RefCell::new(value_class))
-        })
+    /// Whether two locals hold one value.
+    fn same_value(&mut self, a: Id, b: Id) -> bool {
+        let value = self.value_class(a);
+        value == self.value_class(b) && value != ALONE
     }
 
     fn sort_params(&mut self) {
@@ -1913,21 +2772,29 @@ impl<'a> Destructor<'a> {
     }
 
     fn lift_params(&mut self) {
+        let mut scratch = Transfers::default();
         for node in self.function.graph().node_indices().collect::<Vec<_>>() {
-            self.lift_block_params(node);
+            let incoming = || self.function.graph().edges_directed(node, Direction::Incoming);
+            if incoming().all(|edge| edge.weight().arguments.is_empty()) {
+                // The only way out of a block is unconditional.
+                assert!(incoming().all(|edge| edge.weight().branch_type == BranchType::Unconditional
+                    || self.function.edges(edge.source()).count() != 1));
+            } else {
+                self.lift_block_params(node, &mut scratch);
+            }
         }
     }
 
     // Note that the phi-functions do not have a circular dependency and are ordered accordingly (we have to do this before),
     // i.e., no variable that is defined by a Phi-function is used in a 'later' phi-function.
-    fn lift_block_params(&mut self, node: NodeIndex) {
+    fn lift_block_params(&mut self, node: NodeIndex, scratch: &mut Transfers) {
         let mut param_map = FxHashMap::default();
         if let Some((_, BlockEdge { arguments, .. })) = self.function.edges_to_block(node).next() {
             for param in arguments.iter().map(|(p, _)| p) {
                 let temp_param = RcLocal::default();
                 temp_param.inherit_source_bindings(param);
                 if let Some(group) = self.register_group(param) {
-                    self.transport_groups.insert(temp_param.clone(), group);
+                    self.transport_groups.push((temp_param.stable_id(), group));
                 }
                 if let Some(group) = self.upvalue_to_group.get(param) {
                     self.upvalue_to_group
@@ -1957,30 +2824,27 @@ impl<'a> Destructor<'a> {
             );
         }
 
-        let mut visited = FxHashSet::default();
         let mut preds = self.function.predecessor_blocks(node).detach();
         while let Some((_, pred)) = preds.next(self.function.graph()) {
-            // if there are multiple edges from b0 -> b1, b0 will occur more than once.
-            if visited.contains(&pred) {
+            if !scratch.visit(pred, node) {
                 continue;
             }
-            visited.insert(pred);
-
-            let edges = self.function.edges(pred).collect::<Vec<_>>();
-            let is_unconditional = edges.len() == 1;
-            if is_unconditional {
-                assert!(edges[0].weight().branch_type == BranchType::Unconditional);
+            // Snapshot IDs in outgoing order before mutating the graph.
+            // Count all outgoing edges, including the ones to other blocks.
+            scratch.edges.clear();
+            let mut outgoing = 0;
+            let mut has_branch = false;
+            for edge in self.function.edges(pred) {
+                outgoing += 1;
+                has_branch |= edge.weight().branch_type != BranchType::Unconditional;
+                if edge.target() == node { scratch.edges.push(edge.id()); }
             }
-
-            let edges_to_node = edges
-                .iter()
-                .filter(|e| e.target() == node)
-                .map(|e| e.id())
-                .collect::<Vec<_>>();
-
-            for &edge in &edges_to_node {
+            let is_unconditional = outgoing == 1;
+            assert!(!is_unconditional || !has_branch);
+            for i in 0..scratch.edges.len() {
+                let edge = scratch.edges[i];
                 let trace_enabled = self.function.provenance.is_some();
-                let mut transport_origins = Vec::new();
+                let transport_origins = &mut scratch.origins;
                 let mut omitted_transports = 0;
                 let args = self
                     .function
@@ -2002,7 +2866,7 @@ impl<'a> Destructor<'a> {
                     let temp_local = RcLocal::default();
                     temp_local.inherit_source_bindings(param);
                     if let Some(group) = self.register_groups.and_then(|groups| groups.get(param)) {
-                        self.transport_groups.insert(temp_local.clone(), *group);
+                        self.transport_groups.push((temp_local.stable_id(), *group));
                     }
                     if trace_enabled {
                         if transport_origins.len() < crate::provenance::RECORD_LIMIT {
@@ -2030,7 +2894,9 @@ impl<'a> Destructor<'a> {
                             .insert(temp_local.clone(), group.clone());
                     }
 
-                    if let ast::RValue::Local(arg) = arg {
+                    if let ast::RValue::Local(arg) = arg
+                        && self.unwritten_cells.is_some_and(|cells| !cells.is_empty())
+                    {
                         self.transported.insert(arg.clone());
                     }
                     parallel_assign.left.push(temp_local.clone().into());
@@ -2042,7 +2908,7 @@ impl<'a> Destructor<'a> {
 
                 if let Some(trace) = &mut self.function.provenance {
                     trace.dropped_records += omitted_transports;
-                    for (from, to) in transport_origins {
+                    for (from, to) in transport_origins.drain(..) {
                         trace.local_map_ids("phi_edge_transport", from, to);
                     }
                 }
@@ -2080,6 +2946,7 @@ impl<'a> Destructor<'a> {
                     }
                     if !is_unconditional {
                         assign_block = self.function.new_block();
+                        self.split_blocks.push(assign_block);
                         if self.is_for_next(self.function.graph().edge_endpoints(edge).unwrap().0) {
                             self.undesirable_blocks.insert(assign_block);
                         }
@@ -2100,7 +2967,7 @@ impl<'a> Destructor<'a> {
                             assign_block,
                             BlockEdge::new(edge.branch_type),
                         );
-                        visited.insert(assign_block);
+                        scratch.visit(assign_block, node);
                     }
 
                     let block = self.function.block_mut(assign_block).unwrap();
@@ -2194,6 +3061,614 @@ impl<'a> Destructor<'a> {
     }
 }
 
+#[cfg(test)]
+mod copy_sharing_regressions {
+    use super::*;
+
+    #[test]
+    fn remove_matching_copy_positions_preserves_both_unpaired_tails() {
+        for left in 0..=7 {
+            for right in 0..=7 {
+                for mask in 0..1 << left.min(right) {
+                    let mut lhs = (0..left).collect::<Vec<usize>>();
+                    let mut rhs = (100..100 + right).collect::<Vec<usize>>();
+                    let copies = (0..left.min(right))
+                        .filter(|&i| mask & (1 << i) != 0)
+                        .map(|i| (i, 1, 2))
+                        .collect::<Vec<_>>();
+                    let (mut old_lhs, mut old_rhs) = (lhs.clone(), rhs.clone());
+                    for &(i, _, _) in copies.iter().rev() {
+                        old_lhs.remove(i);
+                        old_rhs.remove(i);
+                    }
+                    remove_positions(&mut lhs, &copies);
+                    remove_positions(&mut rhs, &copies);
+                    assert_eq!((lhs, rhs), (old_lhs, old_rhs));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_edges_split_exactly_once_and_keep_their_own_inputs() {
+        let mut function = Function::new(0);
+        let entry = function.new_block();
+        function.set_entry(entry);
+        let join = function.new_block();
+        let param = RcLocal::default();
+        let inputs = [RcLocal::default(), RcLocal::default()];
+        let kinds = [BranchType::Then, BranchType::Else];
+        let edges = kinds.iter().zip(&inputs).map(|(branch_type, input)| {
+            (join, BlockEdge {
+                branch_type: branch_type.clone(),
+                arguments: vec![(param.clone(), input.clone().into())],
+            })
+        }).collect();
+        function.set_edges(entry, edges);
+        let mut destructor = Destructor::new(&mut function, IndexMap::default(), FxHashSet::default());
+        destructor.lift_params();
+        assert_eq!(destructor.split_blocks.len(), 2);
+        let graph = destructor.function;
+        let phi = graph.block(join).unwrap()[0].as_assign().unwrap();
+        assert_eq!(phi.left[0].as_local(), Some(&param));
+        for (kind, input) in kinds.iter().zip(&inputs) {
+            let edge = graph.edges(entry).find(|edge| edge.weight().branch_type == *kind).unwrap();
+            assert!(edge.weight().arguments.is_empty());
+            let split = edge.target();
+            let copy = graph.block(split).unwrap();
+            assert_eq!(copy.len(), 1);
+            let copy = copy[0].as_assign().unwrap();
+            assert_eq!(copy.right[0].as_local(), Some(input));
+            let edge = graph.edges(split).exactly_one().ok().unwrap();
+            assert_eq!(edge.target(), join);
+            let [(dest, source)] = edge.weight().arguments.as_slice() else { panic!() };
+            assert_eq!(Some(dest), phi.right[0].as_local());
+            assert_eq!(source.as_local(), copy.left[0].as_local());
+        }
+    }
+
+    thread_local! {
+        /// Makes [`Destructor::check_interfere`] walk every member.
+        pub(super) static FULL_WALK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Chains of diamonds whose blocks define literals and copies of the
+    /// values dominating them, with classes drawn at random: the walk that
+    /// skips the larger class must answer, and leave the ancestor state,
+    /// exactly as the walk over every member does.
+    #[test]
+    fn skipping_the_larger_class_matches_the_full_interference_walk() {
+        use ast::{Assign, If, Literal, RValue, Return};
+        let mut skipped_any = false;
+        for seed in 0..400u64 {
+            let mut state = seed;
+            let mut next = |bound: u64| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (state >> 33) % bound
+            };
+            let mut function = Function::new(0);
+            let entry = function.new_block();
+            function.set_entry(entry);
+            let flag = RcLocal::default();
+            function.parameters = vec![flag.clone()];
+            let mut locals = Vec::new();
+            // Values defined in blocks dominating every later one.
+            let mut dominating = vec![flag.clone()];
+            let mut define = |function: &mut Function, block, dominating: &mut Vec<RcLocal>, shared: bool, next: &mut dyn FnMut(u64) -> u64| {
+                let mut available = dominating.clone();
+                for _ in 0..1 + next(3) {
+                    let local = RcLocal::default();
+                    let value = if next(3) == 0 {
+                        RValue::Local(available[next(available.len() as u64) as usize].clone())
+                    } else {
+                        Literal::Number(next(4) as f64).into()
+                    };
+                    function.block_mut(block).unwrap().push(Assign::new(vec![local.clone().into()], vec![value]).into());
+                    available.push(local.clone());
+                    if shared {
+                        dominating.push(local.clone());
+                    }
+                    locals.push(local);
+                }
+            };
+            define(&mut function, entry, &mut dominating, true, &mut next);
+            let mut current = entry;
+            for _ in 0..2 + next(4) {
+                let [then_block, else_block, join] = std::array::from_fn(|_| function.new_block());
+                function.block_mut(current).unwrap().push(If::new(flag.clone().into(), Default::default(), Default::default()).into());
+                function.set_edges(current, vec![
+                    (then_block, BlockEdge::new(BranchType::Then)),
+                    (else_block, BlockEdge::new(BranchType::Else)),
+                ]);
+                for arm in [then_block, else_block] {
+                    define(&mut function, arm, &mut dominating.clone(), false, &mut next);
+                    function.set_edges(arm, vec![(join, BlockEdge::new(BranchType::Unconditional))]);
+                }
+                define(&mut function, join, &mut dominating, true, &mut next);
+                current = join;
+            }
+            let returned = locals.iter().filter(|_| next(3) != 0).cloned().map(Into::into).collect();
+            function.block_mut(current).unwrap().push(Return::new(returned).into());
+
+            let mut destructor = Destructor::new(&mut function, IndexMap::default(), FxHashSet::default());
+            destructor.build_def_use(true);
+            let mut classes = locals.iter().map(|local| {
+                let local = destructor.locals.find(local).unwrap();
+                destructor.class_of(local)
+            }).collect::<Vec<_>>();
+            let ancestors = |destructor: &Destructor| {
+                let ancestors_in = destructor.locals.infos.iter().map(|info| info.equal_ancestor_in).collect::<Vec<_>>();
+                (ancestors_in, destructor.equal_ancestor_out.clone())
+            };
+            for _ in 0..12 {
+                let red = classes[next(classes.len() as u64) as usize];
+                let blue = classes[next(classes.len() as u64) as usize];
+                if red == blue {
+                    continue;
+                }
+                skipped_any |= destructor.equal_ancestor_out.is_empty()
+                    && destructor.class(red).members.len() != destructor.class(blue).members.len();
+                let before = destructor.equal_ancestor_out.clone();
+                FULL_WALK.set(true);
+                let full = destructor.check_interfere(red, blue);
+                FULL_WALK.set(false);
+                let full_state = ancestors(&destructor);
+                destructor.equal_ancestor_out = before;
+                let skipping = destructor.check_interfere(red, blue);
+                assert_eq!(full, skipping, "seed {seed}");
+                assert!(full_state == ancestors(&destructor), "seed {seed}");
+                if !full {
+                    destructor.merge_congruence_classes(red, blue);
+                    classes.retain(|&class| class != blue);
+                }
+            }
+        }
+        assert!(skipped_any);
+    }
+
+    #[test]
+    fn compact_last_uses_match_hash_maps_for_sparse_blocks_and_repeated_reads() {
+        for seed in 0..64u64 {
+            let mut state = seed;
+            let mut next = || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (state >> 32) as usize
+            };
+            let names: [RcLocal; 12] = std::array::from_fn(|_| RcLocal::default());
+            let mut locals = Locals::default();
+            let mut expected: [FxHashMap<u32, u32>; 12] = std::array::from_fn(|_| FxHashMap::default());
+            for order in 0..128 {
+                if next() % 3 == 0 { continue; }
+                for statement in 0..1 + next() % 8 {
+                    let local = next() % names.len();
+                    for _ in 0..1 + next() % 3 {
+                        locals.read(&names[local], order, statement);
+                        expected[local].insert(order, statement as u32);
+                    }
+                }
+            }
+            let uses = Uses::new(locals.infos.len(), &locals.reads);
+            assert_eq!(locals.reads.len(), expected.iter().map(FxHashMap::len).sum::<usize>());
+            for (name, expected) in names.iter().zip(&expected) {
+                let local = locals.find(name);
+                for order in 0..=128 {
+                    assert_eq!(local.and_then(|local| uses.last(local, order)), expected.get(&order).copied(), "seed={seed}, block={order}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ancestor_refresh_matches_reinsertion_with_preexisting_refusal_state() {
+        for seed in 0..64usize {
+            let mut function = Function::new(0);
+            let entry = function.new_block();
+            function.set_entry(entry);
+            let mut destructor = Destructor::new(&mut function, IndexMap::default(), FxHashSet::default());
+            for index in 0..10 {
+                let local = destructor.locals.number(&RcLocal::default());
+                destructor.locals[local].definition = Point::statement(0, index);
+            }
+            // Distinct identities can share a parallel-definition position;
+            // equal positions must retain `in`, not select the new `out`.
+            destructor.locals[1].definition = Point::statement(0, 0);
+            let (ancestors, members) = (0..4 as Id, 4..10 as Id);
+            let mut classes = [CongruenceClass::default(), CongruenceClass::default()];
+            for (index, local) in members.clone().enumerate() {
+                classes[index % 2].insert(Point::statement(0, index + 4), local, &destructor.locals.names);
+                let before = (seed + index * 3) % 5;
+                let after = (seed / 5 + index * 2) % 5;
+                if before < ancestors.len() {
+                    destructor.locals[local].equal_ancestor_in = before as Id;
+                }
+                if after < ancestors.len() {
+                    // Include old receiver members as well as donor members,
+                    // as happens after an earlier refused interference query.
+                    destructor.equal_ancestor_out.insert(local, after as Id);
+                }
+            }
+            let expected = members.clone().map(|local| {
+                let before = Some(destructor.locals[local].equal_ancestor_in).filter(|&before| before != NONE);
+                match (before, destructor.equal_ancestor_out.get(&local).copied()) {
+                    (Some(before), Some(after)) => Some(if destructor.check_pre_dom_order(before, after) { after } else { before }),
+                    (before, after) => before.or(after),
+                }
+            }).collect::<Vec<_>>();
+            let out_before = destructor.equal_ancestor_out.clone();
+            destructor.classes.extend(classes);
+            destructor.merge_congruence_classes(0, 1);
+            let actual = members.clone().map(|local| Some(destructor.locals[local].equal_ancestor_in).filter(|&ancestor| ancestor != NONE));
+            assert_eq!(actual.collect::<Vec<_>>(), expected, "seed {seed}");
+            assert_eq!(destructor.equal_ancestor_out, out_before);
+            assert_eq!(destructor.class(0).members.len(), members.len());
+        }
+    }
+
+    #[test]
+    fn interference_visit_oracle_covers_early_conflict_and_complete_merge_walk() {
+        for equal_values in [false, true] {
+            let mut function = Function::new(0);
+            let entry = function.new_block();
+            function.set_entry(entry);
+            let locals: Vec<_> = (0..8).map(|_| RcLocal::default()).collect();
+            for (index, local) in locals.iter().enumerate() {
+                let value = if equal_values && index > 0 {
+                    ast::RValue::Local(locals[index - 1].clone())
+                } else {
+                    ast::Literal::Number(index as f64).into()
+                };
+                function.block_mut(entry).unwrap().push(
+                    ast::Assign::new(vec![local.clone().into()], vec![value]).into());
+            }
+            // All distinct values remain live, causing an early cross-class
+            // conflict. The equal-value variant permits the complete walk.
+            function.block_mut(entry).unwrap().push(
+                ast::Return::new(locals.iter().cloned().map(Into::into).collect()).into());
+            let mut destructor = Destructor::new(&mut function, IndexMap::default(), FxHashSet::default());
+            destructor.build_def_use(true);
+            let mut classes = [CongruenceClass::default(), CongruenceClass::default()];
+            for (index, local) in locals.iter().enumerate() {
+                let local = destructor.locals.find(local).unwrap();
+                classes[index % 2].insert(destructor.definition(local), local, &destructor.locals.names);
+            }
+            destructor.classes.extend(classes);
+            assert_eq!(destructor.check_interfere(0, 1), !equal_values);
+            // Both exits leave entries in the walk's reusable stack.
+            // Starting a new walk may not consult them in either direction.
+            destructor.interference_stack.push((NONE, 0));
+            assert_eq!(destructor.check_interfere(1, 0), !equal_values);
+        }
+    }
+
+    #[test]
+    fn copy_chains_keep_the_earliest_definition_when_class_storage_changes() {
+        // Build two chains in interleaved definition order. The left class
+        // can start earlier or later than the right class, independently of
+        // their sizes. Compare against always keeping the left class.
+        for (a, b) in [(1, 32), (7, 16), (17, 8), (5, 5)] {
+            for first in [0, 1] {
+                let mut function = Function::new(0);
+                let block = function.new_block();
+                function.set_entry(block);
+                let values: Vec<_> = (0..a + b).map(|_| RcLocal::default()).collect();
+                let mut chains = [Vec::new(), Vec::new()];
+                for (i, local) in values.iter().enumerate() {
+                    let side = if chains[0].len() == a { 1 }
+                        else if chains[1].len() == b { 0 }
+                        else { (i + first) % 2 };
+                    chains[side].push(i);
+                    let value = if i == 0 { ast::Literal::Number(1.0).into() }
+                        else { ast::RValue::Local(values[i - 1].clone()) };
+                    function.block_mut(block).unwrap().push(
+                        ast::Assign::new(vec![local.clone().into()], vec![value]).into());
+                }
+                let mut d = Destructor::new(&mut function, IndexMap::default(), FxHashSet::default());
+                d.build_def_use(true);
+                let ids: Vec<_> = values.iter().map(|local| d.locals.find(local).unwrap()).collect();
+                let [x, y] = chains.map(|chain| {
+                    let root = ids[chain[0]];
+                    for &i in &chain[1..] {
+                        assert!(d.try_coalesce_copy_by_value(ids[i], root));
+                    }
+                    root
+                });
+                let (left, right) = (d.class_of(x), d.class_of(y));
+                let storage = if a < b { right } else { left };
+                let mut expected = d.class(left).members.clone();
+                expected.extend(d.class(right).members.iter().copied());
+                expected.sort_unstable_by_key(|&(point, _)| point);
+                assert!(d.try_coalesce_copy_by_value(x, y));
+                assert_eq!(d.class(storage).members, expected);
+                assert!(ids.iter().all(|&id| d.locals[id].class == storage));
+                assert_eq!(d.class(storage).members[0].1, ids[0]);
+                let bindings = BindingSummary::from_locals(values.iter());
+                assert_eq!(d.class(storage).bindings(&d.locals.names), &bindings);
+            }
+        }
+    }
+
+    #[test]
+    fn a_shared_definition_prevents_absorption_by_a_larger_class() {
+        let [a, b, c] = std::array::from_fn(|_| RcLocal::default());
+        let mut function = Function::new(0);
+        let block = function.new_block();
+        function.set_entry(block);
+        function.block_mut(block).unwrap().extend([
+            ast::Assign::new(vec![a.clone().into(), b.clone().into()],
+                vec![ast::Literal::Nil.into(), ast::Literal::Nil.into()]).into(),
+            ast::Assign::new(vec![c.clone().into()], vec![b.clone().into()]).into(),
+        ]);
+        let mut d = Destructor::new(&mut function, IndexMap::default(), FxHashSet::default());
+        d.build_def_use(true);
+        let [a, b, c] = [a, b, c].map(|local| d.locals.find(&local).unwrap());
+        assert!(d.try_coalesce_copy_by_value(c, b));
+        assert!(!d.try_coalesce_copy_by_value(a, c));
+        assert_ne!(d.class_of(a), d.class_of(b));
+        assert_eq!(d.class_of(b), d.class_of(c));
+    }
+
+    #[test]
+    fn singleton_copy_classes_merge_only_when_values_can_share_storage() {
+        for equal_values in [false, true] {
+            let (a, b) = (RcLocal::default(), RcLocal::default());
+            let mut function = Function::new(0);
+            let entry = function.new_block();
+            function.set_entry(entry);
+            let second = if equal_values {
+                ast::RValue::Local(a.clone())
+            } else {
+                ast::Literal::Number(2.0).into()
+            };
+            function.block_mut(entry).unwrap().extend([
+                ast::Assign::new(vec![a.clone().into()], vec![ast::Literal::Number(1.0).into()]).into(),
+                ast::Assign::new(vec![b.clone().into()], vec![second]).into(),
+                ast::Return::new(vec![a.clone().into(), b.clone().into()]).into(),
+            ]);
+            let mut destructor = Destructor::new(&mut function, IndexMap::default(), FxHashSet::default());
+            destructor.build_def_use(true);
+            let [a, b] = [a, b].map(|local| destructor.locals.find(&local).unwrap());
+            assert_eq!(destructor.try_coalesce_copy_by_value(b, a), equal_values);
+            let first = destructor.class_of(a);
+            let second = destructor.class_of(b);
+            assert_eq!(first == second, equal_values);
+            assert_eq!(destructor.class(first).members.len(), if equal_values { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn deep_dominator_tree_uses_linear_storage() {
+        let mut function = Function::new(0);
+        let nodes: Vec<_> = (0..4096).map(|_| function.new_block()).collect();
+        function.set_entry(nodes[0]);
+        for pair in nodes.windows(2) {
+            function.set_edges(pair[0], vec![(pair[1], BlockEdge::default())]);
+        }
+        let mut destructor =
+            Destructor::new(&mut function, IndexMap::default(), FxHashSet::default());
+        destructor.build_def_use(true);
+        assert_eq!(destructor.subtree_end.len(), nodes.len());
+        for pair in nodes.windows(2) {
+            let [start, child] = [pair[0], pair[1]].map(|node| destructor.order[node.index()]);
+            assert!(start < child && child < destructor.subtree_end[start as usize]);
+        }
+    }
+    #[derive(Clone, Debug, PartialEq)]
+    enum Value {
+        Number(f64),
+        Boolean(bool),
+    }
+    fn eval(f: &Function, input: &[Value]) -> Vec<Value> {
+        fn value(v: &ast::RValue, m: &FxHashMap<RcLocal, Value>) -> Value {
+            match v {
+                ast::RValue::Local(x) => m
+                    .get(x)
+                    .expect("read of unassigned local after SSA destruction")
+                    .clone(),
+                ast::RValue::Literal(ast::Literal::Number(n)) => Value::Number(*n),
+                _ => panic!("unexpected expression"),
+            }
+        }
+        let mut m: FxHashMap<_, _> = f
+            .parameters
+            .iter()
+            .cloned()
+            .zip(input.iter().cloned())
+            .collect();
+        let mut node = f.entry().unwrap();
+        for _ in 0..32 {
+            let mut branch = BranchType::Unconditional;
+            for stmt in f.block(node).unwrap().iter() {
+                match stmt {
+                    ast::Statement::Assign(a) => {
+                        let vals = a.right.iter().map(|v| value(v, &m)).collect::<Vec<_>>();
+                        for (l, v) in a.left.iter().zip(vals) {
+                            m.insert(l.as_local().unwrap().clone(), v);
+                        }
+                    }
+                    ast::Statement::If(i) => {
+                        branch = if value(&i.condition, &m) != Value::Boolean(false) {
+                            BranchType::Then
+                        } else {
+                            BranchType::Else
+                        }
+                    }
+                    ast::Statement::Return(r) => {
+                        return r.values.iter().map(|v| value(v, &m)).collect();
+                    }
+                    ast::Statement::Empty(_) => {}
+                    _ => panic!("unexpected statement"),
+                }
+            }
+            let e = f
+                .edges(node)
+                .find(|e| e.weight().branch_type == branch)
+                .unwrap();
+            let vals = e
+                .weight()
+                .arguments
+                .iter()
+                .map(|(k, v)| (k.clone(), value(v, &m)))
+                .collect::<Vec<_>>();
+            m.extend(vals);
+            node = e.target();
+        }
+        panic!("too many steps")
+    }
+    #[test]
+    fn review_full_destructor_phi_copies() {
+        let mut failures = 0;
+        for copies in 0..5 {
+            for keep in 0..8 {
+                let z = RcLocal::default();
+                let flag = RcLocal::default();
+                let p = RcLocal::default();
+                let q = RcLocal::default();
+                let mut f = Function::new(0);
+                f.parameters = vec![z.clone(), flag.clone()];
+                let entry = f.new_block();
+                let left = f.new_block();
+                let right = f.new_block();
+                let join = f.new_block();
+                f.set_entry(entry);
+                let mut chain = vec![z.clone()];
+                for _ in 0..copies {
+                    let x = RcLocal::default();
+                    f.block_mut(entry).unwrap().push(
+                        ast::Assign::new(
+                            vec![x.clone().into()],
+                            vec![chain.last().unwrap().clone().into()],
+                        )
+                        .into(),
+                    );
+                    chain.push(x);
+                }
+                f.block_mut(entry).unwrap().push(
+                    ast::If::new(flag.clone().into(), Default::default(), Default::default())
+                        .into(),
+                );
+                f.block_mut(right).unwrap().push(
+                    ast::Assign::new(
+                        vec![q.clone().into()],
+                        vec![ast::Literal::Number(42.0).into()],
+                    )
+                    .into(),
+                );
+                let mut out = vec![p.clone().into()];
+                if keep & 1 != 0 {
+                    out.push(z.clone().into());
+                }
+                if keep & 2 != 0 {
+                    out.push(chain.last().unwrap().clone().into());
+                }
+                if keep & 4 != 0 {
+                    let t = RcLocal::default();
+                    f.block_mut(left).unwrap().push(
+                        ast::Assign::new(
+                            vec![t.clone().into()],
+                            vec![chain.last().unwrap().clone().into()],
+                        )
+                        .into(),
+                    );
+                    chain.push(t);
+                }
+                f.block_mut(join)
+                    .unwrap()
+                    .push(ast::Return::new(out).into());
+                f.set_edges(
+                    entry,
+                    vec![
+                        (left, BlockEdge::new(BranchType::Then)),
+                        (right, BlockEdge::new(BranchType::Else)),
+                    ],
+                );
+                f.set_edges(
+                    left,
+                    vec![(
+                        join,
+                        BlockEdge {
+                            branch_type: BranchType::Unconditional,
+                            arguments: vec![(p.clone(), chain.last().unwrap().clone().into())],
+                        },
+                    )],
+                );
+                f.set_edges(
+                    right,
+                    vec![(
+                        join,
+                        BlockEdge {
+                            branch_type: BranchType::Unconditional,
+                            arguments: vec![(p.clone(), q.into())],
+                        },
+                    )],
+                );
+                let before = [
+                    eval(&f, &[Value::Number(11.0), Value::Boolean(false)]),
+                    eval(&f, &[Value::Number(11.0), Value::Boolean(true)]),
+                ];
+                Destructor::new(&mut f, IndexMap::default(), FxHashSet::default()).destruct();
+                let after = [
+                    eval(&f, &[Value::Number(11.0), Value::Boolean(false)]),
+                    eval(&f, &[Value::Number(11.0), Value::Boolean(true)]),
+                ];
+                if before != after {
+                    failures += 1;
+                    println!(
+                        "REVIEW full SSA copies={copies} keep={keep} before={before:?} after={after:?}"
+                    );
+                }
+            }
+        }
+        println!("REVIEW full SSA variants=40 failures={failures}");
+        assert_eq!(failures, 0);
+    }
+
+    #[test]
+    fn collapse_empty_split_blocks_restores_direct_edge() {
+        let mut f = Function::default();
+        let entry = f.new_block();
+        let split = f.new_block();
+        let kept_split = f.new_block();
+        let target_a = f.new_block();
+        let target_b = f.new_block();
+        f.set_entry(entry);
+        f.block_mut(kept_split).unwrap().push(
+            ast::Assign::new(
+                vec![ast::LValue::Global(ast::Global::from("g"))],
+                vec![ast::RValue::Literal(ast::Literal::Number(1.0))],
+            )
+            .into(),
+        );
+        f.block_mut(target_a)
+            .unwrap()
+            .push(ast::Return::new(vec![]).into());
+        f.block_mut(target_b)
+            .unwrap()
+            .push(ast::Return::new(vec![]).into());
+        f.set_edges(
+            entry,
+            vec![
+                (split, BlockEdge::new(BranchType::Then)),
+                (kept_split, BlockEdge::new(BranchType::Else)),
+            ],
+        );
+        f.set_edges(split, vec![(target_a, BlockEdge::new(BranchType::Unconditional))]);
+        f.set_edges(
+            kept_split,
+            vec![(target_b, BlockEdge::new(BranchType::Unconditional))],
+        );
+
+        let mut d = Destructor::new(&mut f, IndexMap::default(), FxHashSet::default());
+        d.split_blocks.push(split);
+        d.split_blocks.push(kept_split);
+        d.collapse_empty_split_blocks();
+
+        assert!(f.block(split).is_none(), "empty split block should be collapsed");
+        assert!(f.block(kept_split).is_some(), "non-empty split block must remain");
+        let (then_edge, else_edge) = f.conditional_edges(entry).unwrap();
+        assert_eq!(then_edge.target(), target_a);
+        assert_eq!(else_edge.target(), kept_split);
+    }
+}
 
 /// The local a simple in-place update reads: `v op k` / `k op v` for an
 /// arithmetic or concatenation operator and a literal or local `k`,
@@ -2220,5 +3695,50 @@ fn update_operand(value: &ast::RValue) -> Option<&RcLocal> {
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod copies_beside_constants {
+    use super::*;
+    use ast::{Assign, Index, Literal, RValue, Return, Statement};
+
+    /// `a = a[b]; b = c; c = 3`: the constant goes into a register below that
+    /// of `a`, but the copy before it still reads what it replaces.
+    #[test]
+    fn a_constant_stays_behind_the_copy_of_the_value_it_replaces() {
+        let locals = (0..5).map(|_| RcLocal::default()).collect::<Vec<_>>();
+        let [a, b, c, next, test] = &locals[..] else { unreachable!() };
+        let mut groups = [(a, 0), (b, 1), (c, 2), (next, 0)]
+            .map(|(local, group)| (local.clone(), group)).into_iter().collect::<RegisterGroups>();
+        groups.numbers = vec![6, 1, 2];
+        let mut function = Function::new(0);
+        function.parameters = vec![test.clone()];
+        let [entry, head, body, exit] = [(); 4].map(|()| function.new_block());
+        function.set_entry(entry);
+        let read = |local: &RcLocal| RValue::Local(local.clone());
+        let branch = ast::If::new(read(test), Default::default(), Default::default());
+        function.block_mut(head).unwrap().push(branch.into());
+        function.block_mut(body).unwrap()
+            .push(Assign::new(vec![next.clone().into()], vec![Index::new(read(a), read(b)).into()]).into());
+        function.block_mut(exit).unwrap().push(Return::new(vec![read(a), read(b), read(c)]).into());
+        let edge = |arguments| BlockEdge { branch_type: BranchType::Unconditional, arguments };
+        let given = [a, b, c].map(|local| (local.clone(), Literal::Nil.into())).to_vec();
+        function.set_edges(entry, vec![(head, edge(given))]);
+        function.set_edges(head, vec![(body, BlockEdge::new(BranchType::Then)), (exit, BlockEdge::new(BranchType::Else))]);
+        let three = RValue::Literal(Literal::Number(3.0));
+        let given = vec![(a.clone(), read(next)), (b.clone(), read(c)), (c.clone(), three.clone())];
+        function.set_edges(body, vec![(head, edge(given))]);
+
+        Destructor::new(&mut function, IndexMap::default(), FxHashSet::default()).with_register_groups(&groups).destruct();
+
+        let block = function.block(body).unwrap();
+        let assigns = block.iter().map(|statement| match statement {
+            Statement::Assign(assign) => (assign.left[0].as_local().unwrap(), &assign.right[0]),
+            other => panic!("{other}"),
+        }).collect::<Vec<_>>();
+        let constant = assigns.iter().position(|(_, value)| **value == three).unwrap();
+        let copy = assigns.iter().position(|(_, value)| value.as_local() == Some(assigns[constant].0)).unwrap();
+        assert!(copy < constant, "{block}");
     }
 }

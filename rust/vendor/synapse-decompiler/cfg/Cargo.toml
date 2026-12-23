@@ -1,6 +1,6 @@
-[package]
+﻿[package]
 name = "synapse-decompiler-cfg"
-version = "2.7.0"
+version = "3.1.0"
 edition = "2024"
 license = "MIT"
 
@@ -25,5 +25,6 @@ contracts = "0.6.3"
 hashlink = "0.8.1"
 array_tool = "1.0.3"
 rangemap = "1.0.3"
+smallvec = "1.15"
 tuple = "0.5.1"
 

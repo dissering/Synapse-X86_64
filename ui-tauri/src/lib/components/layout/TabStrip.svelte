@@ -1,5 +1,4 @@
 <script lang="ts">
-	import Xn from '../../../assets/Xn.png';
 	import type { EditorTab } from '../../stores/editorTabs.svelte';
 
 	let {
@@ -25,7 +24,7 @@
 	// the tab strip (measured against the shipped TabControl.dll).
 	const TAB_PADDING = 4;
 	const CONTENT_SPACING = 3;
-	const CLOSE_SIZE = 6;
+	const CLOSE_SIZE = 8;
 	const TAB_FONT = '9pt "Segoe UI", sans-serif';
 
 	const canvas = document.createElement('canvas');
@@ -72,7 +71,9 @@
 					onclose(tab.id);
 				}}
 			>
-				<img src={Xn} alt="" />
+				<svg viewBox="0 0 8 8" aria-hidden="true">
+					<path d="M1.5 1.5 L6.5 6.5 M6.5 1.5 L1.5 6.5" />
+				</svg>
 			</button>
 		</div>
 	{/each}
@@ -98,9 +99,9 @@
 		height: 23px;
 		display: flex;
 		align-items: center;
-		/* TabPadding.Left/Right; the close image sits inside this box. */
+		/* TabPadding.Left/Right; the close icon sits inside this box. */
 		padding: 0 4px;
-		background: #6f6f6f;
+		background: var(--tab-item-bg, #6f6f6f);
 		color: var(--tab-fg);
 		font-family: 'Segoe UI', sans-serif;
 		font-size: 9pt;
@@ -108,13 +109,13 @@
 		flex: none;
 	}
 	.tab.selected {
-		background: #818181;
+		background: var(--tab-item-selected, #818181);
 	}
 	.tab:hover:not(.add) {
-		background: #787878;
+		background: var(--tab-item-hover, #787878);
 	}
 	.tab.selected:hover {
-		background: #818181;
+		background: var(--tab-item-selected, #818181);
 	}
 	.name {
 		flex: 1 1 auto;
@@ -125,24 +126,31 @@
 	}
 	.close {
 		flex: none;
-		width: 6px;
-		height: 6px;
+		width: 8px;
+		height: 8px;
 		margin-left: 3px;
 		padding: 0;
 		border: 0;
 		background: transparent;
+		color: var(--tab-fg);
+		opacity: 0.78;
 		display: flex;
 		align-items: center;
 		justify-content: center;
 	}
-	.close img {
+	.close svg {
 		display: block;
-		width: 6px;
-		height: 6px;
+		width: 8px;
+		height: 8px;
+		fill: none;
+		stroke: currentColor;
+		stroke-width: 1.35;
+		stroke-linecap: round;
 	}
 	.close:hover {
-		/* Manina's HotTabBackColor, used for the close button hot state. */
-		background: #ebebeb;
+		/* Never a filled square: only the glyph brightens on hover. */
+		background: transparent;
+		opacity: 1;
 	}
 	.add {
 		width: 23px;

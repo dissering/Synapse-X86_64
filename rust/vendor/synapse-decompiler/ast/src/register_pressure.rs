@@ -482,3 +482,69 @@ fn assigns_local(block: &Block, local: &RcLocal) -> bool {
     })
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Assign, Binary, Call, GenericFor, Global, Index, Local};
+
+    fn global(name: &str) -> RValue {
+        Global::from(name).into()
+    }
+
+    fn field(table: RValue, name: &str) -> RValue {
+        Index::new(table, Literal::String(name.as_bytes().to_vec()).into()).into()
+    }
+
+    fn declare(value: RValue) -> Statement {
+        let mut assign = Assign::new(vec![RcLocal::new(Local::default()).into()], vec![value]);
+        assign.prefix = true;
+        assign.into()
+    }
+
+    /// Each operand Luau does not read in place takes a register of its own,
+    /// the result another: `local a = g.x + g.y` holds three.
+    #[test]
+    fn operands_take_registers_of_their_own() {
+        let sum = Binary::new(field(global("g"), "x"), field(global("g"), "y"), BinaryOperation::Add);
+        assert_eq!(block_registers(&[declare(sum.into())], 0, &[]), 3);
+        // `x + 1` loads the `1` at -O0.
+        let local = RcLocal::new(Local::default());
+        let increment = Binary::new(local.clone().into(), Literal::Number(1.0).into(), BinaryOperation::Add);
+        assert_eq!(block_registers(&[declare(increment.into())], 1, &[]), 3);
+        // An upvalue is fetched first.
+        let doubled = Binary::new(local.clone().into(), local.clone().into(), BinaryOperation::Add);
+        assert_eq!(block_registers(&[declare(doubled.clone().into())], 0, &[]), 1);
+        assert_eq!(block_registers(&[declare(doubled.into())], 0, &[local]), 3);
+    }
+
+    #[test]
+    fn hash_padding_reserves_its_key_and_nil_value_registers() {
+        let table = crate::Table(vec![(None, Literal::Number(1.0).into())],
+            Default::default(), crate::TableShape::NewTable { hash: 1, array: 1 });
+        assert_eq!(block_registers(&[declare(table.into())], 0, &[]), 4);
+    }
+
+    /// A generic loop holds its generator, state and control, and room for
+    /// at least two variables, however few it names.
+    #[test]
+    fn generic_loops_hold_room_for_two_variables() {
+        let mut body = Block::default();
+        for _ in 0..6 {
+            let variable = RcLocal::new(Local::default());
+            body = Block(vec![GenericFor::new(vec![variable], vec![global("items")], body).into()]);
+        }
+        assert_eq!(block_registers(&body.0, 0, &[]), 30);
+    }
+
+    /// A call takes its callee and arguments in consecutive registers, each
+    /// argument evaluated on top of the ones before.
+    #[test]
+    fn calls_take_consecutive_registers() {
+        let arguments = (0..54).map(|_| RcLocal::new(Local::default()).into()).collect();
+        let call: Statement = Call::new(global("f"), arguments).into();
+        assert_eq!(block_registers(std::slice::from_ref(&call), 0, &[]), 55);
+        let nested = Call::new(global("f"), vec![global("a"), field(global("t"), "x"), Call::new(global("g"), vec![global("b")]).into()]);
+        // `f`, `a`, `t.x`, then `g(b)` from the fourth register: `g`, `b`.
+        assert_eq!(block_registers(&[nested.into()], 0, &[]), 5);
+    }
+}

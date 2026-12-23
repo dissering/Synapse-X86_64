@@ -102,11 +102,11 @@ pub struct Binary {
 }
 
 impl Traverse for Binary {
-    fn visit_rvalues<'a>(&'a self, visit: &mut dyn FnMut(&'a crate::RValue) -> bool) -> bool {
+    fn visit_rvalues<'a, F: FnMut(&'a crate::RValue) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
         visit(&self.left) && visit(&self.right)
     }
 
-    fn visit_rvalues_mut<'a>(&'a mut self, visit: &mut dyn FnMut(&'a mut crate::RValue) -> bool) -> bool {
+    fn visit_rvalues_mut<'a, F: FnMut(&'a mut crate::RValue) -> bool + ?Sized>(&'a mut self, visit: &mut F) -> bool {
         visit(&mut self.left) && visit(&mut self.right)
     }
 
@@ -158,19 +158,21 @@ impl<'a: 'b, 'b> Reduce for Binary {
         let left = std::mem::replace(left_box.as_mut(), Literal::Nil.into()).reduce();
         let right = std::mem::replace(right_box.as_mut(), Literal::Nil.into()).reduce();
         match (left, right, self.operation) {
+            // `not a.x and not b.y` the code computes (NOT instructions, on
+            // their lines) stays so: Luau compiles `not (a.x or b.y)` otherwise.
             (
                 RValue::Unary(Unary {
                     operation: UnaryOperation::Not,
                     value: left,
-                    ..
+                    node_origin: left_origin,
                 }),
                 RValue::Unary(Unary {
                     operation: UnaryOperation::Not,
                     value: right,
-                    ..
+                    node_origin: right_origin,
                 }),
                 BinaryOperation::And | BinaryOperation::Or,
-            ) => Unary {
+            ) if !(left_origin.1.known() && right_origin.1.known()) => Unary {
                 node_origin: Default::default(),
                 value: Box::new(
                     Binary {
@@ -204,9 +206,10 @@ impl<'a: 'b, 'b> Reduce for Binary {
                 BinaryOperation::And | BinaryOperation::Or,
             ) => match self.operation {
                 BinaryOperation::And if !left => RValue::Literal(Literal::Boolean(false)),
-                BinaryOperation::And => right.reduce(),
+                // An operand gives one value, and so does what stands for all of it.
+                BinaryOperation::And => crate::single_value(right.reduce()),
                 BinaryOperation::Or if left => RValue::Literal(Literal::Boolean(true)),
-                BinaryOperation::Or => right.reduce(),
+                BinaryOperation::Or => crate::single_value(right.reduce()),
                 _ => unreachable!(),
             },
             // A logical expression snapshots a local before later operands run;
@@ -218,26 +221,19 @@ impl<'a: 'b, 'b> Reduce for Binary {
                 left
             }
             (
-                RValue::Binary(binary),
+                RValue::Binary(Binary {
+                    left: value,
+                    right,
+                    operation: BinaryOperation::And,
+                    ..
+                }),
                 RValue::Literal(Literal::Boolean(false)),
                 BinaryOperation::Or,
-            ) if binary.operation == BinaryOperation::And
-                && matches!(
-                    &*binary.left,
-                    RValue::Unary(Unary { operation: UnaryOperation::Not, .. })
-                )
-                && matches!(&*binary.right, RValue::Literal(Literal::Boolean(true))) =>
-            {
-                *binary.left
-            }
-            // TODO: concat numbers
-            (
-                RValue::Literal(Literal::String(left)),
-                RValue::Literal(Literal::String(right)),
-                BinaryOperation::Concat,
-            ) => RValue::Literal(Literal::String(
-                left.into_iter().chain(right.into_iter()).collect(),
-            )),
+            ) if matches!(value.as_ref(), RValue::Unary(Unary {
+                    operation: UnaryOperation::Not,
+                    ..
+                }))
+                && matches!(right.as_ref(), RValue::Literal(Literal::Boolean(true))) => *value,
             (left, right, operation) if repeats_last_operand(&left, &right, operation) => left,
             (left, right, operation) if repeats_first_operand(&left, &right, operation) => right,
             (left, right, operation) => {
@@ -330,14 +326,6 @@ impl<'a: 'b, 'b> Reduce for Binary {
                     Self { node_origin: Default::default(), left: left_box, right: right_box, operation }.into()
                 }
             },
-            // TODO: concat numbers
-            (
-                RValue::Literal(Literal::String(left)),
-                RValue::Literal(Literal::String(right)),
-                BinaryOperation::Concat,
-            ) => RValue::Literal(Literal::String(
-                left.into_iter().chain(right.into_iter()).collect(),
-            )),
             (left, right, operation) if repeats_last_operand(&left, &right, operation) => left,
             (left, right, operation) if repeats_first_operand(&left, &right, operation) => right,
             (left, right, operation) => {
@@ -393,7 +381,8 @@ impl Binary {
         self.precedence() > self.left.precedence()
             || (self.precedence() == self.left.precedence() && self.right_associative())
             || (self.operation.is_comparator()
-                && matches!(self.left.as_ref(), RValue::Binary(left) if left.operation.is_comparator()))
+                && (matches!(self.left.as_ref(), RValue::Binary(left) if left.operation.is_comparator())
+                    || matches!(self.left.as_ref(), RValue::Unary(left) if left.operation == UnaryOperation::Not)))
     }
 
     pub fn right_group(&self) -> bool {
@@ -403,7 +392,7 @@ impl Binary {
 }
 
 impl LocalRw for Binary {
-    fn visit_local_reads<'a>(&'a self, visit: &mut dyn FnMut(&'a RcLocal) -> bool) -> bool {
+    fn visit_local_reads<'a, F: FnMut(&'a RcLocal) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
         self.left.visit_local_reads(visit) && self.right.visit_local_reads(visit)
     }
 
@@ -411,7 +400,7 @@ impl LocalRw for Binary {
         crate::local::collect_reads(self)
     }
 
-    fn visit_local_reads_mut<'a>(&'a mut self, visit: &mut dyn FnMut(&'a mut RcLocal) -> bool) -> bool {
+    fn visit_local_reads_mut<'a, F: FnMut(&'a mut RcLocal) -> bool + ?Sized>(&'a mut self, visit: &mut F) -> bool {
         self.left.visit_local_reads_mut(visit) && self.right.visit_local_reads_mut(visit)
     }
 
@@ -440,5 +429,131 @@ impl fmt::Display for Binary {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use crate::{Binary, BinaryOperation, Global, Index, Literal, RValue, RcLocal, Reduce};
+
+    fn local() -> RValue {
+        RValue::Local(RcLocal::default())
+    }
+    fn global(name: &str) -> RValue {
+        RValue::Global(Global::from(name))
+    }
+    fn boolean(b: bool) -> RValue {
+        RValue::Literal(Literal::Boolean(b))
+    }
+    fn is_binary(r: &RValue, op: BinaryOperation) -> bool {
+        matches!(r, RValue::Binary(b) if b.operation == op)
+    }
+
+    #[test]
+    fn comparison_groups_a_negated_left_operand() {
+        let negated: RValue = crate::Unary::new(global("active"), crate::UnaryOperation::Not).into();
+        let condition = Binary::new(negated, Literal::Boolean(false).into(), BinaryOperation::Equal);
+        assert!(condition.left_group());
+        assert_eq!(RValue::from(condition).to_string(), "(not active) == false");
+    }
+
+    // Pure non-local expressions keep their evaluation point when folded.
+    #[test]
+    fn idempotence_folds_only_pure_nonlocal_operands() {
+        let value: RValue = crate::Unary::new(local(), crate::UnaryOperation::Not).into();
+        for operation in [BinaryOperation::And, BinaryOperation::Or] {
+            let literal = RValue::Literal(Literal::String(b"value".to_vec()));
+            assert_eq!(Binary::new(literal.clone(), literal.clone(), operation).reduce(), literal);
+            let kept = Binary::new(global("foo"), global("foo"), operation).reduce();
+            assert!(is_binary(&kept, operation));
+        }
+        // De Morgan reduction still evaluates the local before later operands.
+        assert!(matches!(Binary::new(value.clone(), value, BinaryOperation::Or).reduce(), RValue::Unary(_)));
+    }
+
+    #[test]
+    fn repeated_local_logical_operands_keep_eager_reads() {
+        let value = local();
+        for operation in [BinaryOperation::And, BinaryOperation::Or] {
+            let snapshot: RValue = Binary::new(value.clone(), value.clone(), operation).into();
+            let expression = Binary::new(
+                snapshot.clone(),
+                crate::Call::new(global("change"), Vec::new()).into(),
+                BinaryOperation::Add,
+            );
+            let reduced = expression.clone().reduce();
+            assert_eq!(reduced, expression.into());
+            assert_eq!(snapshot.clone().reduce_condition(), snapshot);
+        }
+    }
+
+    #[test]
+    fn signed_zero_operands_are_not_the_same_value() {
+        // `-0 and 0` is `0`, which `1 / x` tells from `-0`.
+        let number = |value: f64| RValue::Literal(Literal::Number(value));
+        for operation in [BinaryOperation::And, BinaryOperation::Or] {
+            let reduced = Binary::new(number(-0.0), number(0.0), operation).reduce();
+            assert!(is_binary(&reduced, operation), "{operation:?}");
+        }
+        let nan = number(f64::NAN);
+        assert_eq!(Binary::new(nan.clone(), nan.clone(), BinaryOperation::And).reduce(), nan);
+    }
+
+    #[test]
+    fn a_repeated_last_operand_folds_only_when_pure() {
+        let (p, x) = (RcLocal::default(), RcLocal::default());
+        let and = |l: RValue, r: RValue| -> RValue { Binary::new(l, r, BinaryOperation::And).into() };
+        let doubled = Binary::new(and(RValue::Local(p.clone()), RValue::Local(x.clone())), RValue::Local(x.clone()), BinaryOperation::And);
+        assert_eq!(doubled.clone().reduce(), and(RValue::Local(p.clone()), RValue::Local(x.clone())));
+        assert_eq!(doubled.reduce_condition(), and(RValue::Local(p.clone()), RValue::Local(x.clone())));
+        let read = Binary::new(and(RValue::Local(p.clone()), global("x")), global("x"), BinaryOperation::And).reduce();
+        assert!(matches!(&read, RValue::Binary(outer) if is_binary(&outer.left, BinaryOperation::And)));
+    }
+
+    // P2 (reduce_condition): `X and false` -> false and `X or true` -> true drop the
+    // ALWAYS-evaluated left operand, so they may only fold when X is side-effect-free.
+    #[test]
+    fn and_false_or_true_fold_only_pure_left() {
+        assert_eq!(
+            Binary::new(local(), boolean(false), BinaryOperation::And).reduce_condition(),
+            boolean(false)
+        );
+        assert_eq!(
+            Binary::new(local(), boolean(true), BinaryOperation::Or).reduce_condition(),
+            boolean(true)
+        );
+
+        let and_kept =
+            Binary::new(global("foo"), boolean(false), BinaryOperation::And).reduce_condition();
+        assert!(is_binary(&and_kept, BinaryOperation::And));
+        let or_kept =
+            Binary::new(global("foo"), boolean(true), BinaryOperation::Or).reduce_condition();
+        assert!(is_binary(&or_kept, BinaryOperation::Or));
+
+        let raising_index = RValue::Index(Index::new(
+            RValue::Literal(Literal::Nil),
+            RValue::Literal(Literal::String(b"field".to_vec())),
+        ));
+        let raising_kept =
+            Binary::new(raising_index, boolean(false), BinaryOperation::And).reduce_condition();
+        assert!(is_binary(&raising_kept, BinaryOperation::And));
+    }
+
+    // The identity sub-cases are unchanged: `X and true` -> X, `X or false` -> X.
+    #[test]
+    fn and_true_or_false_keep_left() {
+        let x = RcLocal::default();
+        assert_eq!(
+            Binary::new(
+                RValue::Local(x.clone()),
+                boolean(true),
+                BinaryOperation::And
+            )
+            .reduce_condition(),
+            RValue::Local(x.clone())
+        );
+        // A side-effecting left is preserved here too (it is the result).
+        let kept =
+            Binary::new(global("foo"), boolean(false), BinaryOperation::Or).reduce_condition();
+        assert_eq!(kept, global("foo"));
+    }
+}
 
 crate::node_origins::semantic_debug!(Binary; left,right,operation);

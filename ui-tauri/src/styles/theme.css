@@ -7,6 +7,12 @@
 	--theme-radius: 0px;
 	--theme-panel-alpha: 1;
 	--theme-shell-alpha: 1;
+	--theme-topbar-alpha: 1;
+	--theme-button-alpha: 1;
+	--theme-list-alpha: 1;
+	--theme-tab-alpha: 1;
+	--theme-input-alpha: 1;
+	--theme-editor-opacity: 1;
 }
 
 /* Defaults come straight from ThemeManager.GetDefaultThemeSettings. */
@@ -41,7 +47,7 @@
    one is set (they are 1 by default). */
 :root {
 	--console-shell: rgb(51 51 51 / var(--theme-shell-alpha));
-	--console-topbar: rgb(61 61 61 / var(--theme-panel-alpha));
+	--console-topbar: rgb(61 61 61 / var(--theme-topbar-alpha));
 	--console-panel: rgb(30 30 30 / var(--theme-panel-alpha));
 	--console-text: #ebebeb;
 	--console-warning: #f5c76b;
@@ -66,7 +72,7 @@
 }
 
 .dark-scroll::-webkit-scrollbar-thumb:hover {
-	background: var(--theme-accent);
+	background-color: var(--theme-accent);
 }
 
 input[type='range'],

@@ -341,3 +341,87 @@ pub(crate) fn body_reads(block: &Block, local: &RcLocal) -> bool {
     })
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Assign, Closure, Return};
+
+    fn declare(local: &RcLocal, value: RValue) -> Statement {
+        let mut assign = Assign::new(vec![local.clone().into()], vec![value]);
+        assign.prefix = true;
+        assign.into()
+    }
+
+    fn literal_closure(proto: usize, upvalues: Vec<Upvalue>, body: Block) -> (RValue, Arc<Mutex<Function>>) {
+        let function = Arc::new(Mutex::new(Function { bytecode_proto_id: Some(proto), body, ..Default::default() }));
+        (Closure { node_origin: Default::default(), function: by_address::ByAddress(function.clone()), upvalues }.into(), function)
+    }
+
+    fn number(value: f64) -> RValue {
+        RValue::Literal(Literal::Number(value))
+    }
+
+    /// `local tag = 7; return function() return 7, x ^ 7, t[7] end`.
+    #[test]
+    fn a_folded_capture_reads_its_local_where_the_body_holds_the_constant() {
+        let tag = RcLocal::default();
+        let x = RcLocal::default();
+        let t = RcLocal::default();
+        let pow = Binary::new(RValue::Local(x.clone()), number(7.0), BinaryOperation::Pow);
+        let index = crate::Index::new(RValue::Local(t.clone()), number(7.0));
+        let (literal, function) = literal_closure(
+            1,
+            vec![Upvalue::Copy(tag.clone())],
+            Block(vec![Return::new(vec![number(7.0), pow.into(), index.into()]).into()]),
+        );
+        let mut block = Block(vec![declare(&tag, number(7.0)), Return::new(vec![literal]).into()]);
+        let folded = FoldedSlots::from_iter([(1, vec![0])]);
+        assert_eq!(read_folded_captures(&mut block, &folded, &Default::default()), 1);
+        let body = function.lock().body.clone();
+        let Statement::Return(ret) = &body.0[0] else { panic!() };
+        assert_eq!(ret.values[0], RValue::Local(tag.clone()));
+        let RValue::Binary(pow) = &ret.values[1] else { panic!() };
+        assert_eq!(*pow.right, number(7.0), "the exponent keeps its constant");
+        let RValue::Index(index) = &ret.values[2] else { panic!() };
+        assert_eq!(*index.right, number(7.0), "a value place took the read");
+        assert!(body_reads(&body, &tag));
+    }
+
+    /// `local key = "Name"; return function() return t.Name end`: only an
+    /// index key holds the constant.
+    #[test]
+    fn an_index_key_reads_the_local_when_no_value_holds_the_constant() {
+        let key = RcLocal::default();
+        let t = RcLocal::default();
+        let name = RValue::Literal(Literal::String(b"Name".to_vec()));
+        let index = crate::Index::new(RValue::Local(t), name.clone());
+        let (literal, function) =
+            literal_closure(1, vec![Upvalue::Copy(key.clone())], Block(vec![Return::new(vec![index.into()]).into()]));
+        let mut block = Block(vec![declare(&key, name), Return::new(vec![literal]).into()]);
+        assert_eq!(read_folded_captures(&mut block, &FoldedSlots::from_iter([(1, vec![0])]), &Default::default()), 1);
+        let Statement::Return(ret) = &function.lock().body.0[0] else { panic!() };
+        let RValue::Index(index) = &ret.values[0] else { panic!() };
+        assert_eq!(*index.right, RValue::Local(key));
+    }
+
+    /// A written local, or one whose declaration holds no constant, holds no
+    /// one value: the body stays.
+    #[test]
+    fn a_written_or_computed_local_is_left_alone() {
+        for written in [true, false] {
+            let tag = RcLocal::default();
+            let (literal, function) =
+                literal_closure(1, vec![Upvalue::Copy(tag.clone())], Block(vec![Return::new(vec![number(7.0)]).into()]));
+            let init = if written { number(7.0) } else { RValue::VarArg(crate::VarArg {}) };
+            let mut statements = vec![declare(&tag, init)];
+            if written {
+                statements.push(Assign::new(vec![tag.clone().into()], vec![number(8.0)]).into());
+            }
+            statements.push(Return::new(vec![literal]).into());
+            let mut block = Block(statements);
+            assert_eq!(read_folded_captures(&mut block, &FoldedSlots::from_iter([(1, vec![0])]), &Default::default()), 0);
+            let Statement::Return(ret) = &function.lock().body.0[0] else { panic!() };
+            assert_eq!(ret.values[0], number(7.0));
+        }
+    }
+}

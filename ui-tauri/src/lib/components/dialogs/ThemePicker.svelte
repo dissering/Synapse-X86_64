@@ -138,6 +138,44 @@
 				</div>
 
 				<div class="field">
+					<span class="label">Surface opacity</span>
+					<div class="opacity-grid">
+						<label>
+							<span>Window <b>{draft.formOpacity}%</b></span>
+							<input type="range" min="0" max="100" step="1" bind:value={draft.formOpacity} />
+						</label>
+						<label>
+							<span>Title bars <b>{draft.topbarOpacity}%</b></span>
+							<input type="range" min="0" max="100" step="1" bind:value={draft.topbarOpacity} />
+						</label>
+						<label>
+							<span>Panels <b>{draft.panelOpacity}%</b></span>
+							<input type="range" min="0" max="100" step="1" bind:value={draft.panelOpacity} />
+						</label>
+						<label>
+							<span>Buttons <b>{draft.buttonOpacity}%</b></span>
+							<input type="range" min="0" max="100" step="1" bind:value={draft.buttonOpacity} />
+						</label>
+						<label>
+							<span>Lists <b>{draft.listOpacity}%</b></span>
+							<input type="range" min="0" max="100" step="1" bind:value={draft.listOpacity} />
+						</label>
+						<label>
+							<span>Tabs <b>{draft.tabOpacity}%</b></span>
+							<input type="range" min="0" max="100" step="1" bind:value={draft.tabOpacity} />
+						</label>
+						<label>
+							<span>Inputs / text <b>{draft.inputOpacity}%</b></span>
+							<input type="range" min="0" max="100" step="1" bind:value={draft.inputOpacity} />
+						</label>
+						<label>
+							<span>Editor <b>{draft.editorOpacity}%</b></span>
+							<input type="range" min="0" max="100" step="1" bind:value={draft.editorOpacity} />
+						</label>
+					</div>
+				</div>
+
+				<div class="field">
 					<span class="label">Accent colour</span>
 					<div class="row">
 						<input class="swatch" type="color" bind:value={draft.accentColor} aria-label="Accent colour" />
@@ -246,6 +284,25 @@
 		display: flex;
 		align-items: center;
 		gap: 6px;
+	}
+	.opacity-grid {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 6px 10px;
+	}
+	.opacity-grid label {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		font-size: 8pt;
+		color: var(--label-fg);
+	}
+	.opacity-grid b {
+		font-weight: 400;
+		opacity: 0.8;
+	}
+	.opacity-grid input[type='range'] {
+		width: 100%;
 	}
 	.hint {
 		color: var(--label-fg);

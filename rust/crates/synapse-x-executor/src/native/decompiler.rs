@@ -177,7 +177,7 @@ impl DecompilerRegistry {
 
     fn next_job_id(&mut self) -> Result<u64, String> {
         if self.next_id > MAX_JOB_ID {
-            return Err("Synapse v2.7 decompiler handle limit reached".into());
+            return Err("Synapse Decompiler v3 handle limit reached".into());
         }
         let id = self.next_id;
         self.next_id += 1;
@@ -185,11 +185,11 @@ impl DecompilerRegistry {
     }
 
     fn start(&mut self, request: DecompileRequest) -> Result<u64, String> {
-        if self.stopped { return Err("Synapse v2.7 decompiler is stopping".into()); }
+        if self.stopped { return Err("Synapse Decompiler v3 is stopping".into()); }
         self.reap_retired();
         self.reap_expired_completed(Instant::now(), None);
         if self.jobs.len() + self.retired.len() >= MAX_PENDING_JOBS {
-            return Err("Synapse v2.7 decompiler queue is full".into());
+            return Err("Synapse Decompiler v3 queue is full".into());
         }
         let cache_key = CacheKey::from_request(&request);
         if let Some(source) = self.cache.get(&cache_key) {
@@ -216,10 +216,10 @@ impl DecompilerRegistry {
                         synapse_decompiler::DecompileOptions::default(),
                     )
                 })).unwrap_or_else(|payload| Err(format!(
-                    "Synapse v2.7 decompiler panicked: {}", panic_message(payload.as_ref()))));
+                    "Synapse Decompiler v3 panicked: {}", panic_message(payload.as_ref()))));
                 *worker_result.lock().unwrap_or_else(|poison| poison.into_inner()) =
                     Some(FinishedDecompile { completed_at: Instant::now(), source });
-            }).map_err(|error| format!("Synapse v2.7 decompiler worker could not start: {error}"))?;
+            }).map_err(|error| format!("Synapse Decompiler v3 worker could not start: {error}"))?;
         self.jobs.insert(id, DecompileJob { result, worker: Some(worker), cache_key: Some(cache_key) });
         Ok(id)
     }
@@ -393,7 +393,7 @@ unsafe extern "sysv64" fn poll_callback(lua_state: usize) -> i32 {
         PollResult::Invalid => {
             if !push_bool(lua_state, true) { return 0; }
             if !push_bool(lua_state, false) { return 1; }
-            2 + push_string(lua_state, b"invalid Synapse v2.7 decompiler handle")
+            2 + push_string(lua_state, b"invalid Synapse Decompiler v3 handle")
         }
         PollResult::Completed(Err(error)) => {
             if !push_bool(lua_state, true) { return 0; }
@@ -453,7 +453,7 @@ pub(crate) const POST_HTTP_SOURCE: &str = r#"local decompile_start = __synx_deco
 local decompile_poll = __synx_decompile_poll
 local decompile_cancel = __synx_decompile_cancel
 assert(type(decompile_start) == "function" and type(decompile_poll) == "function",
-    "Synapse v2.7 decompiler is unavailable")
+    "Synapse Decompiler v3 is unavailable")
 
 function decompile_bytecode(bytecode, script_name, encode_key)
     assert(type(bytecode) == "string", "decompile_bytecode expects bytecode")
@@ -464,19 +464,19 @@ function decompile_bytecode(bytecode, script_name, encode_key)
     local name = script_name or "=decompile"
     assert(not string.find(name, "[\r\n]"), "script name cannot contain a newline")
     assert(coroutine.isyieldable(),
-        "Synapse v2.7 decompiler requires a yieldable thread; call it from task.spawn or task.defer")
+        "Synapse Decompiler v3 requires a yieldable thread; call it from task.spawn or task.defer")
     local job, reason = decompile_start(bytecode, name, key)
-    if not job then error(reason or "Synapse v2.7 decompiler could not start", 2) end
+    if not job then error(reason or "Synapse Decompiler v3 could not start", 2) end
     while true do
         local ready, ok, payload = decompile_poll(job)
         if ready then
             if ok then return payload end
-            error(payload or "Synapse v2.7 decompiler failed", 2)
+            error(payload or "Synapse Decompiler v3 failed", 2)
         end
         local waited, wait_error = pcall(task.wait, 0.002)
         if not waited then
             if type(decompile_cancel) == "function" then pcall(decompile_cancel, job) end
-            error(wait_error or "Synapse v2.7 decompiler wait failed", 2)
+            error(wait_error or "Synapse Decompiler v3 wait failed", 2)
         end
     end
 end

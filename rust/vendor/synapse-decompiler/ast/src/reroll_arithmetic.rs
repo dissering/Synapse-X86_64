@@ -1,9 +1,8 @@
 //! Synthesize a finite numeric loop from an exact ordered accumulation.
 //! This is equivalence-based presentation, not evidence of a unique source loop.
 
-use rustc_hash::FxHashMap;
 
-use crate::inline_temps::{collect_closures_in_statement, collect_usage, Usage};
+use crate::inline_temps::{collect_closures_in_statement, collect_usage, Usages};
 use crate::{
     Assign, Binary, BinaryOperation, Block, Comment, LValue, Literal, Local, NumericFor, RValue,
     RcLocal, Return, Statement, Traverse,
@@ -55,7 +54,7 @@ fn protect_expressions(value: &RValue, protected: &mut [bool; MAX_ITERATIONS + 1
 
 fn walk(
     body: &mut Block,
-    usage: &FxHashMap<RcLocal, Usage>,
+    usage: &Usages,
     protected: &[bool; MAX_ITERATIONS + 1],
     remaining: &mut usize,
 ) {
@@ -107,7 +106,7 @@ fn declaration(statement: &Statement) -> Option<(&RcLocal, &RValue)> {
     Some((local, &assign.right[0]))
 }
 
-fn private_once(local: &RcLocal, usage: &FxHashMap<RcLocal, Usage>) -> bool {
+fn private_once(local: &RcLocal, usage: &Usages) -> bool {
     usage
         .get(local)
         .is_some_and(|u| u.writes == 1 && !u.captured)
@@ -169,7 +168,7 @@ fn expression(value: &RValue) -> Option<(Term, usize)> {
     Some((first, terms.len()))
 }
 
-fn candidate(stmts: &[Statement], usage: &FxHashMap<RcLocal, Usage>) -> Option<Candidate> {
+fn candidate(stmts: &[Statement], usage: &Usages) -> Option<Candidate> {
     if let Statement::Return(ret) = &stmts[0] {
         if ret.values.len() != 1 {
             return None;
@@ -309,3 +308,267 @@ fn emit(candidate: Candidate) -> Vec<Statement> {
     result
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BindingOrigin, Closure, Function, SourceBinding, Upvalue};
+    use by_address::ByAddress;
+    use parking_lot::Mutex;
+    use triomphe::Arc;
+
+    fn local(name: &str) -> RcLocal {
+        RcLocal::new(Local::new(Some(name.into())))
+    }
+    fn number(n: f64) -> RValue {
+        Literal::Number(n).into()
+    }
+    fn bin(a: RValue, b: RValue, op: BinaryOperation) -> RValue {
+        Binary::new(a, b, op).into()
+    }
+    fn product(x: &RcLocal, n: usize, left: bool) -> RValue {
+        let value = RValue::Local(x.clone());
+        let index = number(n as f64);
+        if left {
+            bin(index, value, BinaryOperation::Mul)
+        } else {
+            bin(value, index, BinaryOperation::Mul)
+        }
+    }
+    fn sum(x: &RcLocal, n: usize, left: bool) -> RValue {
+        (1..=n).fold(number(0.0), |a, i| {
+            bin(a, product(x, i, left), BinaryOperation::Add)
+        })
+    }
+    fn decl(x: &RcLocal, value: RValue) -> Statement {
+        let mut a = Assign::new(vec![LValue::Local(x.clone())], vec![value]);
+        a.prefix = true;
+        a.into()
+    }
+    fn chain(x: &RcLocal, count: usize) -> (Block, Vec<RcLocal>) {
+        let locals: Vec<_> = (0..=count).map(|i| local(&format!("result{i}"))).collect();
+        let mut body = vec![decl(&locals[0], number(0.0))];
+        for i in 1..=count {
+            body.push(decl(
+                &locals[i],
+                bin(
+                    RValue::Local(locals[i - 1].clone()),
+                    product(x, i, false),
+                    BinaryOperation::Add,
+                ),
+            ));
+        }
+        body.push(Return::new(vec![RValue::Local(locals[count].clone())]).into());
+        (Block(body), locals)
+    }
+    fn loops(body: &Block) -> usize {
+        body.0
+            .iter()
+            .filter(|s| matches!(s, Statement::NumericFor(_)))
+            .count()
+    }
+
+    #[test]
+    fn rerolls_return_and_preserves_multiplication_orientation() {
+        for left in [false, true] {
+            let x = local("x");
+            let mut body = Block(vec![Return::new(vec![sum(&x, 4, left)]).into()]);
+            reroll_arithmetic(&mut body);
+            assert_eq!(loops(&body), 1);
+            let Statement::NumericFor(nf) = &body.0[2] else {
+                unreachable!()
+            };
+            assert_eq!(nf.initial, number(1.0));
+            assert_eq!(nf.limit, number(4.0));
+            assert_eq!(nf.step, number(1.0));
+            let inner = nf.block.lock();
+            let Statement::Assign(a) = &inner.0[0] else {
+                unreachable!()
+            };
+            let RValue::Binary(add) = &a.right[0] else {
+                unreachable!()
+            };
+            let RValue::Binary(mul) = &*add.right else {
+                unreachable!()
+            };
+            let expected_left = RValue::Local(if left { nf.counter.clone() } else { x.clone() });
+            assert_eq!(&*mul.left, &expected_left);
+            drop(inner);
+            let before = body.to_string();
+            reroll_arithmetic(&mut body);
+            assert_eq!(before, body.to_string());
+        }
+    }
+
+    #[test]
+    fn preserves_final_binding_and_same_source_name() {
+        let x = local("x");
+        let (mut body, locals) = chain(&x, 4);
+        for (index, local) in locals.iter().enumerate() {
+            local.0.lock().add_source_binding(SourceBinding {
+                name: "result".into(),
+                origin: BindingOrigin::DebugLocal {
+                    prototype: 0,
+                    register: index as u8,
+                    start_pc: 0,
+                    end_pc: 20,
+                },
+            });
+        }
+        reroll_arithmetic(&mut body);
+        assert_eq!(loops(&body), 1);
+        assert_eq!(declaration(&body.0[1]).unwrap().0, &locals[4]);
+    }
+
+    #[test]
+    fn refuses_observed_intermediate_and_distinct_source_name() {
+        for named in [false, true] {
+            let x = local("x");
+            let (mut body, locals) = chain(&x, 4);
+            if named {
+                locals[1].0.lock().add_source_binding(SourceBinding {
+                    name: "firstContribution".into(),
+                    origin: BindingOrigin::DebugLocal {
+                        prototype: 0,
+                        register: 1,
+                        start_pc: 0,
+                        end_pc: 20,
+                    },
+                });
+            } else {
+                body.0
+                    .push(Return::new(vec![RValue::Local(locals[1].clone())]).into());
+            }
+            let before = body.to_string();
+            reroll_arithmetic(&mut body);
+            assert_eq!(before, body.to_string());
+        }
+    }
+
+    #[test]
+    fn refuses_captured_result_for_both_capture_modes() {
+        for by_ref in [false, true] {
+            let x = local("x");
+            let result = local("result");
+            let closure = Closure {
+                node_origin: Default::default(),
+                function: ByAddress(Arc::new(Mutex::new(Function {
+                    body: Block(vec![Return::new(vec![RValue::Local(result.clone())]).into()]),
+                    ..Default::default()
+                }))),
+                upvalues: vec![if by_ref {
+                    Upvalue::Ref(result.clone())
+                } else {
+                    Upvalue::Copy(result.clone())
+                }],
+            };
+            let mut body = Block(vec![
+                decl(&result, sum(&x, 4, false)),
+                Return::new(vec![closure.into()]).into(),
+            ]);
+            let before = body.to_string();
+            reroll_arithmetic(&mut body);
+            assert_eq!(before, body.to_string());
+        }
+    }
+
+    #[test]
+    fn refuses_reassociation_gaps_and_multiple_results() {
+        let x = local("x");
+        let changed = bin(
+            sum(&x, 3, false),
+            product(&x, 5, false),
+            BinaryOperation::Add,
+        );
+        let regrouped = bin(
+            sum(&x, 2, false),
+            bin(
+                product(&x, 3, false),
+                product(&x, 4, false),
+                BinaryOperation::Add,
+            ),
+            BinaryOperation::Add,
+        );
+        for values in [
+            vec![changed],
+            vec![regrouped],
+            vec![sum(&x, 4, false), number(7.0)],
+        ] {
+            let mut body = Block(vec![Return::new(values).into()]);
+            let before = body.to_string();
+            reroll_arithmetic(&mut body);
+            assert_eq!(before, body.to_string());
+        }
+    }
+
+    #[test]
+    fn iteration_bounds_refuse_three_and_nine() {
+        let x = local("x");
+        for n in [3, 4, 8, 9] {
+            let mut body = Block(vec![Return::new(vec![sum(&x, n, false)]).into()]);
+            reroll_arithmetic(&mut body);
+            assert_eq!(loops(&body), usize::from((4..=8).contains(&n)));
+        }
+    }
+
+    #[test]
+    fn existing_named_helper_has_priority_over_synthesized_loop() {
+        let x = local("x");
+        let parameter = local("parameter");
+        let helper = local("weightedSum");
+        let closure = Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(Function {
+                bytecode_proto_id: Some(1),
+                name: Some("weightedSum".into()),
+                parameters: vec![parameter.clone()],
+                body: Block(vec![Return::new(vec![sum(&parameter, 4, false)]).into()]),
+                ..Default::default()
+            }))),
+            upvalues: vec![],
+        };
+        let mut body = Block(vec![
+            decl(&helper, closure.into()),
+            decl(&local("result"), sum(&x, 4, false)),
+        ]);
+        let before = body.to_string();
+        reroll_arithmetic(&mut body);
+        assert_eq!(before, body.to_string());
+        crate::expr_deinline::expr_deinline(&mut body);
+        let (_, value) = declaration(body.0.last().unwrap()).unwrap();
+        assert!(matches!(value,RValue::Call(call) if call.value.as_ref()==&RValue::Local(helper)));
+    }
+
+    #[test]
+    fn generated_counter_does_not_shadow_a_source_parameter() {
+        let parameter = local("i");
+        parameter.0.lock().add_source_binding(SourceBinding {
+            name: "i".into(),
+            origin: BindingOrigin::DebugLocal {
+                prototype: 0,
+                register: 0,
+                start_pc: 0,
+                end_pc: 20,
+            },
+        });
+        let function = Arc::new(Mutex::new(Function {
+            parameters: vec![parameter.clone()],
+            body: Block(vec![Return::new(vec![sum(&parameter, 4, false)]).into()]),
+            ..Default::default()
+        }));
+        let closure = Closure {
+            node_origin: Default::default(),
+            function: ByAddress(function.clone()),
+            upvalues: vec![],
+        };
+        let mut body = Block(vec![Return::new(vec![closure.into()]).into()]);
+        reroll_arithmetic(&mut body);
+        crate::name_locals::name_locals(&mut body, true);
+        let function = function.lock();
+        let Statement::NumericFor(nf) = &function.body.0[2] else {
+            unreachable!()
+        };
+        assert_eq!(parameter.0.lock().0.as_deref(), Some("i"));
+        let counter_name = nf.counter.0.lock().0.clone();
+        assert_ne!(counter_name, parameter.0.lock().0);
+    }
+}

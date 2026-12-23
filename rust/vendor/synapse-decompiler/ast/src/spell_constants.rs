@@ -318,3 +318,189 @@ fn for_each_child_block(statement: &mut Statement, visit: &mut impl FnMut(&mut B
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Call, Global, Index, RcLocal, Table, Unary, UnaryOperation};
+
+    fn fraction(p: f64, q: f64) -> f64 {
+        p / q
+    }
+
+    #[test]
+    fn repeating_decimals_spell_as_their_fraction() {
+        assert_eq!(exact_fraction(fraction(8.0, 11.0)), Some((8, 11)));
+        assert_eq!(exact_fraction(fraction(11.0, 30.0)), Some((11, 30)));
+        assert_eq!(exact_fraction(fraction(1.0, 60.0)), Some((1, 60)));
+        assert_eq!(exact_fraction(fraction(69.0, 56.0)), Some((69, 56)));
+        assert_eq!(exact_fraction(-fraction(13.0, 60.0)), Some((-13, 60)));
+        assert_eq!(exact_fraction(fraction(999.0, 1000.0) + 0.0), None, "0.999 is short");
+        assert_eq!(exact_fraction(fraction(1999.0, 997.0)), Some((1999, 997)));
+        // Lowest terms: 22/60 is 11/30.
+        assert_eq!(exact_fraction(fraction(22.0, 60.0)), Some((11, 30)));
+    }
+
+    #[test]
+    fn denominators_over_1000_numerators_over_2_31_and_near_misses_are_refused() {
+        assert_eq!(exact_fraction(fraction(1000.0, 1001.0)), None);
+        assert_eq!(exact_fraction(fraction(2.0, 1001.0)), None);
+        assert_eq!(exact_fraction(fraction(4_294_967_295.0, 7.0)), None);
+        // One ulp away from 8/11 is no fraction.
+        assert_eq!(exact_fraction(f64::from_bits(fraction(8.0, 11.0).to_bits() + 1)), None);
+    }
+
+    #[test]
+    fn short_decimals_integers_and_non_finite_values_stay() {
+        for value in [0.35, 0.1, 0.0001, 0.125, 0.03125, 5.0, -3.0, 0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 1e-7] {
+            assert_eq!(exact_fraction(value), None, "{value}");
+        }
+    }
+
+    /// A single-precision constant widened to double (a Roblox property set
+    /// from a `float`) has no short exact fraction.
+    #[test]
+    fn widened_floats_stay_raw() {
+        for value in [0.3400000035762787, 0.8705882430076599, f64::from(1.0f32 / 3.0), f64::from(0.1f32)] {
+            assert_eq!(exact_fraction(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn spelled_only_where_shorter_than_the_decimal() {
+        assert_eq!(significant_digits("0.016666666666666666"), 17);
+        assert_eq!(significant_digits("1.5e-7"), 2);
+        assert_eq!(significant_digits("120.25"), 5);
+        // 1/3: "1 / 3" against "0.3333333333333333".
+        assert_eq!(exact_fraction(fraction(1.0, 3.0)), Some((1, 3)));
+        // 999.999 with a denominator of 1000 would need "999999 / 1000".
+        assert_eq!(exact_fraction(999.999), None);
+    }
+
+    /// The fractions of the constants the tests use.
+    fn fractions() -> Fractions {
+        Fractions::of_constants([8.0 / 11.0, 1.0 / 3.0, 7.0 / 60.0, 0.5, 2.0])
+    }
+
+    fn spelled(value: RValue) -> String {
+        let mut body = Block(vec![Statement::Return(crate::Return::new(vec![value]))]);
+        fractions().spell(&mut body);
+        body.to_string()
+    }
+
+    fn number(value: f64) -> RValue {
+        Literal::Number(value).into()
+    }
+
+    fn local() -> RValue {
+        let local = RcLocal::new(crate::Local::new(Some("x".into())));
+        local.into()
+    }
+
+    /// The spelling groups like any division: `x * (8 / 11)` keeps its
+    /// parentheses, `8 / 11 * x` needs none.
+    #[test]
+    fn spellings_take_the_parentheses_division_needs() {
+        let eight_elevenths = fraction(8.0, 11.0);
+        let binary = |left, right, operation| -> RValue { Binary::new(left, right, operation).into() };
+        assert_eq!(spelled(binary(local(), number(eight_elevenths), BinaryOperation::Mul)), "return x * (8 / 11)");
+        assert_eq!(spelled(binary(number(eight_elevenths), local(), BinaryOperation::Mul)), "return 8 / 11 * x");
+        assert_eq!(spelled(binary(local(), number(eight_elevenths), BinaryOperation::IDiv)), "return x // (8 / 11)");
+        assert_eq!(spelled(binary(number(2.0), number(fraction(1.0, 3.0)), BinaryOperation::Pow)), "return 2 ^ (1 / 3)");
+        assert_eq!(spelled(binary(number(fraction(1.0, 3.0)), number(2.0), BinaryOperation::Pow)), "return (1 / 3) ^ 2");
+        assert_eq!(spelled(binary(local(), number(-eight_elevenths), BinaryOperation::Sub)), "return x - -8 / 11");
+        assert_eq!(spelled(binary(local(), number(eight_elevenths), BinaryOperation::Add)), "return x + 8 / 11");
+        assert_eq!(spelled(Unary::new(number(eight_elevenths), UnaryOperation::Negate).into()), "return -(8 / 11)");
+        assert_eq!(spelled(binary(local(), number(eight_elevenths), BinaryOperation::LessThan)), "return x < 8 / 11");
+    }
+
+    /// Call arguments and table values are spelled; table keys and index
+    /// keys keep their literal; vector constants and integers are untouched.
+    #[test]
+    fn values_are_spelled_and_keys_vectors_and_integers_are_not() {
+        let third = fraction(1.0, 3.0);
+        let call = Call::new(Global::from("wait").into(), vec![number(fraction(7.0, 60.0))]);
+        assert_eq!(spelled(call.into()), "return wait(7 / 60)");
+        let table = Table::new(vec![(None, number(third)), (Some(number(third)), number(third))]);
+        assert_eq!(spelled(table.into()), "return {\n\t1 / 3,\n\t[0.3333333333333333] = 1 / 3,\n}");
+        assert_eq!(spelled(Index::new(local(), number(third)).into()), "return x[0.3333333333333333]");
+        let computed = Binary::new(local(), number(third), BinaryOperation::Mul);
+        assert_eq!(spelled(Index::new(local(), computed.into()).into()), "return x[x * (1 / 3)]");
+        let vector = Literal::VectorD(third, 0.5, 2.0);
+        assert_eq!(spelled(vector.clone().into()), format!("return {vector}"));
+        assert_eq!(spelled(Literal::Integer(7).into()), "return 7i");
+    }
+
+    fn spelled_over(constants: &[f64], value: f64) -> Option<(u64, u64)> {
+        Fractions::of_constants(constants.iter().copied()).0.get(&value.to_bits()).copied()
+    }
+
+    /// A color channel prints over 255 on its own; a layout ratio over the
+    /// screen size once two odd fractions of the chunk agree on it.
+    #[test]
+    fn a_lowest_form_nobody_writes_takes_the_preferred_denominator() {
+        assert_eq!(spelled_over(&[190.0 / 255.0], 190.0 / 255.0), Some((190, 255)));
+        assert_eq!(spelled_over(&[9.0 / 255.0], 9.0 / 255.0), Some((9, 255)));
+        let layout = [1492.0 / 1920.0, 1178.0 / 1920.0, 814.0 / 1080.0, 274.0 / 1080.0, 970.0 / 1080.0, 13.0 / 60.0];
+        assert_eq!(spelled_over(&layout, 1492.0 / 1920.0), Some((1492, 1920)));
+        assert_eq!(spelled_over(&layout, 1178.0 / 1920.0), Some((1178, 1920)));
+        assert_eq!(spelled_over(&layout, 814.0 / 1080.0), Some((814, 1080)));
+        assert_eq!(spelled_over(&layout, 970.0 / 1080.0), Some((970, 1080)));
+        // ... and a plain fraction beside them follows the most used one.
+        assert_eq!(spelled_over(&layout, 13.0 / 60.0), Some((234, 1080)));
+        // Alone, a smooth denominator is as likely the source's own; a unit
+        // fraction never moves, nor counts for another.
+        assert_eq!(spelled_over(&[1492.0 / 1920.0], 1492.0 / 1920.0), Some((373, 480)));
+        assert_eq!(spelled_over(&[1.0 / 240.0, 7.0 / 120.0], 7.0 / 120.0), Some((7, 120)));
+        assert_eq!(spelled_over(&[1.0 / 240.0, 7.0 / 120.0], 1.0 / 240.0), Some((1, 240)));
+        assert_eq!(spelled_over(&[1.0 / 51.0], 1.0 / 51.0), Some((1, 51)));
+        // No preferred multiple: the lowest form stays.
+        assert_eq!(spelled_over(&[8.0 / 11.0], 8.0 / 11.0), Some((8, 11)));
+        assert_eq!(spelled_over(&[1.0 / 7.0], 1.0 / 7.0), Some((1, 7)));
+    }
+
+    /// `1 / 3` stays a third unless the chunk divides by one denominator
+    /// again and again.
+    #[test]
+    fn a_plain_fraction_follows_only_a_denominator_the_chunk_keeps_using() {
+        assert_eq!(spelled_over(&[1.0 / 3.0], 1.0 / 3.0), Some((1, 3)));
+        assert_eq!(spelled_over(&[1.0 / 3.0, 1.0 / 60.0], 1.0 / 3.0), Some((1, 3)));
+        let cutscene = [7.0 / 15.0, 11.0 / 60.0, 67.0 / 60.0, 2.0 / 3.0, 107.0 / 30.0];
+        assert_eq!(spelled_over(&cutscene, 7.0 / 15.0), Some((28, 60)));
+        assert_eq!(spelled_over(&cutscene, 2.0 / 3.0), Some((40, 60)));
+        assert_eq!(spelled_over(&cutscene, 107.0 / 30.0), Some((214, 60)));
+        assert_eq!(spelled_over(&cutscene, 11.0 / 60.0), Some((11, 60)));
+        // Colors in 255ths carry two thirds along, unless a third is there
+        // too (thirds the chunk divides by); a plain denominator others use
+        // is no source divisor.
+        let colors = [190.0 / 255.0, 200.0 / 255.0, 2.0 / 3.0];
+        assert_eq!(spelled_over(&colors, 2.0 / 3.0), Some((170, 255)));
+        assert_eq!(spelled_over(&[190.0 / 255.0, 200.0 / 255.0, 2.0 / 3.0, 1.0 / 3.0], 2.0 / 3.0), Some((2, 3)));
+        assert_eq!(spelled_over(&[2.0 / 9.0, 4.0 / 9.0, 2.0 / 3.0], 2.0 / 3.0), Some((2, 3)));
+    }
+
+    /// Every respelled fraction is the same double, and shorter than the
+    /// decimal it replaces.
+    #[test]
+    fn respelled_fractions_stay_exact_and_short() {
+        let chunk = [190.0 / 255.0, 254.0 / 255.0, 13.0 / 51.0, 1.0 / 3.0, 1492.0 / 1920.0, 1178.0 / 1920.0, 13.0 / 60.0];
+        let fractions = Fractions::of_constants(chunk);
+        for value in chunk {
+            let (p, q) = fractions.0[&value.to_bits()];
+            assert_eq!((p as f64 / q as f64).to_bits(), value.to_bits(), "{p} / {q}");
+            assert!(spelled_length(p, q) < ryu::Buffer::new().format_finite(value).len(), "{p} / {q}");
+        }
+    }
+
+    /// Spelling twice changes nothing: `8` and `11` are integers. A literal
+    /// that is no constant of the chunk is left alone.
+    #[test]
+    fn spelling_is_idempotent_and_limited_to_the_chunk_constants() {
+        let mut body = Block(vec![Statement::Return(crate::Return::new(vec![number(fraction(8.0, 11.0))]))]);
+        fractions().spell(&mut body);
+        let once = body.to_string();
+        fractions().spell(&mut body);
+        assert_eq!(body.to_string(), once);
+        assert_eq!(spelled(number(fraction(11.0, 30.0))), "return 0.36666666666666664");
+        assert!(Fractions::of_constants([0.5, 3.0, f64::NAN]).0.is_empty());
+    }
+}

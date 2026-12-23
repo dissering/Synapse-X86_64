@@ -1273,9 +1273,10 @@ dependencies = [
 
 [[package]]
 name = "synapse-decompiler"
-version = "2.7.0"
+version = "3.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "by_address",
  "either",
  "itertools",
@@ -1297,7 +1298,7 @@ dependencies = [
 
 [[package]]
 name = "synapse-decompiler-ast"
-version = "2.7.0"
+version = "3.1.0"
 dependencies = [
  "array_tool",
  "by_address",
@@ -1318,7 +1319,7 @@ dependencies = [
 
 [[package]]
 name = "synapse-decompiler-cfg"
-version = "2.7.0"
+version = "3.1.0"
 dependencies = [
  "array_tool",
  "contracts",
@@ -1331,6 +1332,7 @@ dependencies = [
  "petgraph",
  "rangemap",
  "rustc-hash",
+ "smallvec",
  "synapse-decompiler-ast",
  "thiserror",
  "tuple",
@@ -1338,7 +1340,7 @@ dependencies = [
 
 [[package]]
 name = "synapse-decompiler-restructure"
-version = "2.7.0"
+version = "3.1.0"
 dependencies = [
  "itertools",
  "parking_lot",

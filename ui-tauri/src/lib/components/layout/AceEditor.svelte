@@ -5,11 +5,13 @@
 		initialContent = '',
 		themeName = 'synapse',
 		customHtml = null,
+		opacity = 100,
 		onregister
 	}: {
 		initialContent?: string;
 		themeName?: string;
 		customHtml?: string | null;
+		opacity?: number;
 		onregister?: (api: AceApi) => void;
 	} = $props();
 
@@ -25,6 +27,8 @@
 
 	let cachedHtml: string | null = null;
 	let cachedDocument: Promise<string> | null = null;
+	let loadSerial = 0;
+	let readyTimer: ReturnType<typeof setTimeout> | undefined;
 
 	function base64Utf8(text: string): string {
 		const bytes = new TextEncoder().encode(text);
@@ -36,7 +40,7 @@
 		return btoa(binary);
 	}
 
-	/** Mirrors EmbedJavaScriptContent: the three editor scripts are inlined. */
+	/** Legacy custom editor HTML may still reference the bundled Ace scripts. */
 	async function buildCustomDocument(html: string): Promise<string> {
 		let result = html;
 		for (const [name, url] of scriptSources) {
@@ -74,8 +78,28 @@
 		};
 	});
 
+	$effect(() => {
+		const value = opacity;
+		void frame;
+		applyOpacity(value);
+	});
+
 	function editorWindow(): any {
 		return frame?.contentWindow as any;
+	}
+
+	function hasApi(): boolean {
+		try {
+			const win = editorWindow();
+			return (
+				!!win &&
+				typeof win.GetText === 'function' &&
+				typeof win.SetText === 'function' &&
+				typeof win.ClearText === 'function'
+			);
+		} catch {
+			return false;
+		}
 	}
 
 	function getText(): string {
@@ -106,7 +130,23 @@
 		try {
 			editorWindow()?.SetTheme?.(theme);
 		} catch {
-			/* ace throws when a theme module is not bundled; the old theme stays. */
+			/* The themed document is not ready yet. */
+		}
+	}
+
+	function applyOpacity(value: number) {
+		const percent = Math.min(100, Math.max(0, Number.isFinite(value) ? value : 100));
+		try {
+			const win = editorWindow();
+			if (win && typeof win.SetOpacity === 'function') {
+				win.SetOpacity(percent);
+				if (frame) frame.style.opacity = '';
+			} else if (frame) {
+				// Legacy custom editor pages without SetOpacity fade as a whole.
+				frame.style.opacity = String(percent / 100);
+			}
+		} catch {
+			/* The editor document is not ready yet. */
 		}
 	}
 
@@ -120,17 +160,37 @@
 
 	function resize() {
 		try {
-			editorWindow()?.editor?.resize?.();
+			const win = editorWindow();
+			if (typeof win?.Resize === 'function') win.Resize();
+			else if (typeof win?.editor?.layout === 'function') win.editor.layout();
+			else win?.editor?.resize?.();
 		} catch {
 			/* ignore */
 		}
 	}
 
-	function handleLoad() {
+	function waitForEditor(serial: number, attempt = 0) {
+		if (readyTimer) {
+			clearTimeout(readyTimer);
+			readyTimer = undefined;
+		}
+		if (serial !== loadSerial) return;
+		if (!hasApi()) {
+			// Monaco is loaded by the AMD loader after the iframe load event.
+			if (attempt < 240) {
+				readyTimer = setTimeout(() => waitForEditor(serial, attempt + 1), 25);
+			}
+			return;
+		}
 		setText(initialContent);
-		// The original calls SetTheme even for themes ace does not bundle.
 		if (themeName) setTheme(themeName);
+		applyOpacity(opacity);
 		onregister?.({ getText, setText, clear, setTheme, resize, focus });
+	}
+
+	function handleLoad() {
+		const serial = ++loadSerial;
+		waitForEditor(serial);
 	}
 </script>
 
@@ -158,6 +218,6 @@
 		width: 100%;
 		height: 100%;
 		border: 0;
-		background: #2d2d2d;
+		background: transparent;
 	}
 </style>

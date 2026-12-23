@@ -13,9 +13,11 @@ pub enum Role {
     ScalarSelectResult,
     ShortCircuitResult,
     EvaluationSnapshot,
+    ConditionEvaluation,
     ConstructorPropertyValue,
     ConstructorInitializerSnapshot,
     VectorConstructor,
+    CalledFunction,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -57,3 +59,26 @@ impl Ledger {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_records_do_not_copy_source_lineage_or_keep_local_owners() {
+        let local = RcLocal::default();
+        let owners = triomphe::Arc::strong_count(&local.0.0);
+        let mut ledger = Ledger::default();
+        for _ in 0..RECORD_LIMIT + 2 { ledger.record(&local, Role::EvaluationSnapshot); }
+        assert_eq!(ledger.records.len(), RECORD_LIMIT);
+        assert_eq!(ledger.omitted_records, 2);
+        let mut merged = Ledger::default();
+        merged.record(&local, Role::ScalarSelectResult);
+        merged.append(ledger);
+        assert_eq!(merged.records.len(), RECORD_LIMIT);
+        assert_eq!(merged.omitted_records, 3);
+        assert_eq!(triomphe::Arc::strong_count(&local.0.0), owners);
+        assert_eq!(merged.records[0].binding_id, format!("b{}", local.stable_id()));
+        assert!(!local.has_source_binding());
+        assert!(local.0.lock().3.is_none());
+    }
+}

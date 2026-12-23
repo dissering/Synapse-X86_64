@@ -79,7 +79,7 @@ a ModuleScript; `decompile` takes a script instance only; and `loadfile` /
 `dofile` raise on a compile error instead of returning `nil, error` (and `dofile`
 here also returns the file's values).
 
-The built-in decompiler is the Synapse v2.7 Luau decompiler: `decompile` for a
+The built-in decompiler is Synapse Decompiler v3: `decompile` for a
 script instance, `decompile_bytecode` for raw bytecode with an optional script
 name and encode key.
 

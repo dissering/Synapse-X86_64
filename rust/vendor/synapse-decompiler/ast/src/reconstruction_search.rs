@@ -1,9 +1,10 @@
 //! Input line/PC hints prioritize helper candidates. They never authorize a
 //! rewrite, eliminate a rival, or establish the PC of an original source call.
-use std::{cell::{Cell, RefCell}, collections::{BTreeMap, BTreeSet}, marker::PhantomData, rc::Rc};
+use std::{cell::{Cell, RefCell}, marker::PhantomData, rc::Rc};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 
-pub const PC_LIMIT: usize = 200_000;
+pub const PC_LIMIT: usize = 1_000_000;
 pub const REGION_LIMIT: usize = 8192;
 const OWNERS_PER_LINE: usize = 16;
 // Retain only bounded, already-owned payloads. Larger inputs keep the eager
@@ -89,11 +90,11 @@ pub struct Region {
 }
 #[derive(Default)]
 struct State {
-    functions: BTreeMap<usize, usize>,
-    pairs: BTreeSet<(usize, usize)>,
+    functions: FxHashMap<usize, usize>,
+    pairs: FxHashSet<(usize, usize)>,
     regions: Vec<Region>,
     truncated: bool,
-    pending_lines: Option<Vec<Vec<Option<u32>>>>,
+    pending_lines: Option<Rc<Vec<Vec<Option<u32>>>>>,
     statistics: Statistics,
 }
 thread_local! { static STATE: RefCell<State> = RefCell::new(State::default()); }
@@ -112,6 +113,11 @@ impl Drop for Scope {
 }
 
 pub fn enter(lines: Vec<Vec<Option<u32>>>) -> Scope {
+    enter_shared(Rc::new(lines))
+}
+
+/// Reuse the input's line table during lifting and retries.
+pub fn enter_shared(lines: Rc<Vec<Vec<Option<u32>>>>) -> Scope {
     let pc_count = lines.iter().map(Vec::len).sum::<usize>();
     let mut state = State { statistics: Statistics::new(), ..State::default() };
     state.statistics.update(|c| { c.known_inputs = 1; c.prototypes = lines.len() as u64; c.pcs = pc_count as u64; });
@@ -165,7 +171,8 @@ impl State {
     fn build_with_counters<const TRACE: bool>(&mut self, lines: &[Vec<Option<u32>>]) {
         let mut owner_lines = 0u64;
         let mut owner_duplicate_skips = 0u64;
-        let mut owners: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
+        // Each line's prototypes, both ascending.
+        let mut owners: Vec<(u32, usize)> = Vec::new();
         for (proto, pcs) in lines.iter().enumerate() {
             let mut previous = None;
             for &line in pcs.iter().flatten().filter(|&&line| line != 0) {
@@ -175,28 +182,34 @@ impl State {
                     continue;
                 }
                 previous = Some(line);
-                let entry = owners.entry(line).or_default();
-                if entry.len() <= OWNERS_PER_LINE {
-                    // Prototypes arrive in ascending order, including repeated
-                    // nonconsecutive lines. Preserve the seventeenth-owner sentinel.
-                    if entry.last() == Some(&proto) {
-                        if TRACE { owner_duplicate_skips += 1; }
-                    } else { entry.insert(proto); }
-                }
+                owners.push((line, proto));
             }
         }
+        let listed = owners.len();
+        owners.sort();
+        owners.dedup();
+        if TRACE { owner_duplicate_skips += (listed - owners.len()) as u64; }
+        // Each helper's last region, and the caller it is in.
+        let mut last = vec![(usize::MAX, 0); lines.len()];
         'callers: for (caller, pcs) in lines.iter().enumerate() {
-            let mut last: BTreeMap<usize, usize> = BTreeMap::new();
-            for (pc, line) in pcs.iter().enumerate() {
-                let Some(helpers) = line.and_then(|line| owners.get(&line)) else { continue; };
-                if helpers.len() > OWNERS_PER_LINE { continue; }
-                for &helper in helpers {
+            let mut known: (Option<u32>, &[(u32, usize)]) = (None, &[]);
+            for (pc, &line) in pcs.iter().enumerate() {
+                let Some(line) = line else { continue };
+                if known.0 != Some(line) {
+                    let start = owners.partition_point(|&(other, _)| other < line);
+                    let end = start + owners[start..].iter().take_while(|&&(other, _)| other == line).count();
+                    known = (Some(line), &owners[start..end]);
+                }
+                if known.1.len() > OWNERS_PER_LINE { continue; }
+                for &(_, helper) in known.1 {
                     if caller == helper { continue; }
-                    if let Some(region) = last.get(&helper).map(|&i| &mut self.regions[i]) {
-                        if region.end_pc_exclusive == pc { region.end_pc_exclusive += 1; continue; }
+                    let (at, region) = last[helper];
+                    if at == caller && self.regions[region].end_pc_exclusive == pc {
+                        self.regions[region].end_pc_exclusive += 1;
+                        continue;
                     }
                     if self.regions.len() >= REGION_LIMIT { self.truncated = true; break 'callers; }
-                    last.insert(helper, self.regions.len());
+                    last[helper] = (caller, self.regions.len());
                     self.pairs.insert((caller, helper));
                     self.regions.push(Region { caller_prototype: caller, helper_prototype: helper, start_pc: pc, end_pc_exclusive: pc + 1 });
                 }
@@ -314,4 +327,34 @@ pub fn report() -> (Vec<Region>, bool) {
     })
 }
 
+#[cfg(test)]
+mod differential;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn line_pc_regions_prioritize_but_keep_every_rival_and_restore_scope() {
+        let _scope = enter(vec![vec![Some(8), Some(9), Some(9), None], vec![Some(9)], vec![Some(30)]]);
+        for (id, proto) in [(101, 0), (201, 1), (301, 2)] { register_function(id, proto); }
+        assert_eq!(prioritize(&[2, 1], Some(101), |i| i * 100 + 101), vec![1, 2]);
+        let (regions, truncated) = report();
+        assert!(!truncated);
+        assert!(regions.iter().any(|r| r.caller_prototype == 0 && r.helper_prototype == 1 && r.start_pc == 1 && r.end_pc_exclusive == 3));
+        {
+            let _nested = enter(vec![]);
+            assert_eq!(prioritize(&[2, 1], Some(101), |i| i * 100 + 101), vec![2, 1]);
+        }
+        assert_eq!(prioritize(&[2, 1], Some(101), |i| i * 100 + 101), vec![1, 2]);
+    }
+    #[test]
+    fn missing_or_over_budget_lines_fall_back_to_structural_order() {
+        let _scope = enter(vec![vec![None; PC_LIMIT + 1]]);
+        assert!(report().1);
+        assert_eq!(prioritize(&[3, 1, 2], None, |i| i), vec![3, 1, 2]);
+        let _nested = enter_truncated();
+        assert!(report().1);
+        assert!(report().0.is_empty());
+        assert_eq!(prioritize(&[3, 1, 2], None, |i| i), vec![3, 1, 2]);
+    }
+}

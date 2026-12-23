@@ -810,10 +810,12 @@ mod tests {
 
     #[test]
     fn settings_view_never_exposes_the_license_key() {
-        let mut current = Settings::default();
-        current.current_key = "SECRET-KEY".to_string();
-        current.console_enabled = false;
-        current.mcp_enabled = true;
+        let current = Settings {
+            current_key: "SECRET-KEY".to_string(),
+            console_enabled: false,
+            mcp_enabled: true,
+            ..Settings::default()
+        };
         let view = settings_view(&current).to_string();
         assert!(!view.contains("SECRET-KEY"));
         assert!(!view.contains("current_key"));
@@ -823,8 +825,10 @@ mod tests {
 
     #[test]
     fn only_console_and_mcp_settings_can_change() {
-        let mut current = Settings::default();
-        current.current_key = "KEEP".to_string();
+        let mut current = Settings {
+            current_key: "KEEP".to_string(),
+            ..Settings::default()
+        };
         apply_setting(&mut current, "console_enabled", false).unwrap();
         apply_setting(&mut current, "mcp_enabled", false).unwrap();
         assert!(!current.console_enabled);

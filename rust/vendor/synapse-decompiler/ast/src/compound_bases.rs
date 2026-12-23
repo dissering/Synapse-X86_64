@@ -23,13 +23,12 @@
 //! v2.DependentCount -= 1                     (`counter` an upvalue here)
 //! ```
 
-use rustc_hash::FxHashMap;
 
-use crate::{inline_temps::Usage, BinaryOperation, Block, LValue, RValue, RcLocal, Statement, Upvalue};
+use crate::{inline_temps::Usages, BinaryOperation, Block, LValue, RValue, RcLocal, Statement, Upvalue};
 
 pub fn fold_compound_bases(block: &mut Block) {
     // The shape is rare; count usage only when some block contains it.
-    if has_shape(block) {
+    if crate::functions::any(block, has_shape) {
         let usage = crate::inline_temps::collect_usage(block);
         fold_block(block, &usage, &[]);
     }
@@ -38,11 +37,7 @@ pub fn fold_compound_bases(block: &mut Block) {
 fn has_shape(block: &Block) -> bool {
     block.0.windows(2).any(|pair| shape(&pair[0], &pair[1]).is_some())
         || block.0.iter().any(|statement| {
-            let mut found = false;
-            crate::inline_temps::collect_closures_in_statement(statement, &mut |closure| {
-                found = found || has_shape(&closure.function.lock().body);
-            });
-            found || match statement {
+            match statement {
                 Statement::If(r#if) => has_shape(&r#if.then_block.lock()) || has_shape(&r#if.else_block.lock()),
                 Statement::While(r#while) => has_shape(&r#while.block.lock()),
                 Statement::Repeat(repeat) => has_shape(&repeat.block.lock()),
@@ -54,7 +49,7 @@ fn has_shape(block: &Block) -> bool {
 }
 
 /// `upvalues` are those of the function `block` belongs to.
-fn fold_block(block: &mut Block, usage: &FxHashMap<RcLocal, Usage>, upvalues: &[Upvalue]) {
+fn fold_block(block: &mut Block, usage: &Usages, upvalues: &[Upvalue]) {
     for statement in &mut block.0 {
         let mut functions = Vec::new();
         crate::inline_temps::collect_closures_in_statement(statement, &mut |closure| {
@@ -97,7 +92,7 @@ fn fold_block(block: &mut Block, usage: &FxHashMap<RcLocal, Usage>, upvalues: &[
 /// A generated, uncaptured temporary written once and read exactly twice,
 /// in the shape of [`shape`]. A local base must be an upvalue of the function
 /// or captured by no closure.
-fn folds(declaration: &Statement, update: &Statement, usage: &FxHashMap<RcLocal, Usage>, upvalues: &[Upvalue]) -> bool {
+fn folds(declaration: &Statement, update: &Statement, usage: &Usages, upvalues: &[Upvalue]) -> bool {
     shape(declaration, update).is_some_and(|temporary| {
         usage.get(temporary).is_some_and(|usage| usage.reads == 2 && usage.writes == 1 && !usage.captured)
     }) && match declaration {
@@ -151,3 +146,97 @@ fn compound_operation(operation: BinaryOperation) -> bool {
     )
 }
 
+#[cfg(test)]
+mod tests {
+    use super::fold_compound_bases;
+    use crate::{Assign, Binary, BinaryOperation, Block, Global, Index, LValue, Literal, Local, RValue, RcLocal, Upvalue};
+
+    fn string(text: &str) -> RValue {
+        RValue::Literal(Literal::String(text.as_bytes().to_vec()))
+    }
+
+    fn update(object: &RcLocal, step: RValue) -> crate::Statement {
+        let field = || Index::new(RValue::Local(object.clone()), string("Offset"));
+        Assign::new(vec![LValue::Index(field())],
+            vec![Binary::new(field().into(), step, BinaryOperation::Add).into()]).into()
+    }
+
+    #[test]
+    fn a_once_evaluated_base_becomes_a_compound_target() {
+        let textures = RcLocal::new(Local::new(Some("textures".into())));
+        let i = RcLocal::new(Local::new(Some("i".into())));
+        let temporary = RcLocal::new(Local::new(None));
+        let mut declaration = Assign::new(vec![LValue::Local(temporary.clone())],
+            vec![Index::new(RValue::Local(textures), RValue::Local(i)).into()]);
+        declaration.prefix = true;
+        let mut block = Block(vec![declaration.into(), update(&temporary, RValue::Global(Global::from("step")))]);
+        fold_compound_bases(&mut block);
+        assert_eq!(block.to_string(), "textures[i].Offset += step");
+    }
+
+    fn snapshot(temporary: &RcLocal, base: &RcLocal) -> crate::Statement {
+        let mut declaration = Assign::new(vec![LValue::Local(temporary.clone())], vec![RValue::Local(base.clone())]);
+        declaration.prefix = true;
+        declaration.into()
+    }
+
+    fn closure(body: Vec<crate::Statement>, upvalues: Vec<Upvalue>) -> RValue {
+        crate::Closure {
+            node_origin: Default::default(),
+            function: by_address::ByAddress(triomphe::Arc::new(parking_lot::Mutex::new(crate::Function {
+                body: Block(body),
+                ..Default::default()
+            }))),
+            upvalues,
+        }
+        .into()
+    }
+
+    /// A local base is read once by the compound form when it is an upvalue
+    /// (loaded into a register) or captured by no closure; a register local a
+    /// closure may rebind keeps its snapshot.
+    #[test]
+    fn a_local_snapshot_folds_only_where_nothing_can_rebind_the_base() {
+        let step = || RValue::Global(Global::from("step"));
+        let plain = RcLocal::new(Local::new(Some("plain".into())));
+        let temporary = RcLocal::new(Local::new(None));
+        let mut block = Block(vec![snapshot(&temporary, &plain), update(&temporary, step())]);
+        fold_compound_bases(&mut block);
+        assert_eq!(block.to_string(), "plain.Offset += step");
+
+        // Captured and rebound by `swap`, read in place by its declaring function.
+        let target = RcLocal::new(Local::new(Some("target".into())));
+        let swap = RcLocal::new(Local::new(Some("swap".into())));
+        let temporary = RcLocal::new(Local::new(None));
+        let rebind = Assign::new(vec![LValue::Local(target.clone())], vec![RValue::Global(Global::from("other"))]);
+        let mut install = Assign::new(vec![LValue::Local(swap.clone())], vec![closure(vec![rebind.into()], vec![Upvalue::Ref(target.clone())])]);
+        install.prefix = true;
+        let mut block = Block(vec![install.into(), snapshot(&temporary, &target), update(&temporary, step())]);
+        fold_compound_bases(&mut block);
+        assert!(block.to_string().contains("local "), "{block}");
+        assert!(!block.to_string().contains("target.Offset +="), "{block}");
+
+        // The same base read as an upvalue inside a closure folds.
+        let inner = RcLocal::new(Local::new(None));
+        let mut reader = Assign::new(vec![LValue::Local(RcLocal::new(Local::new(Some("reader".into()))))],
+            vec![closure(vec![snapshot(&inner, &target), update(&inner, step())], vec![Upvalue::Ref(target.clone())])]);
+        reader.prefix = true;
+        let mut block = Block(vec![reader.into()]);
+        fold_compound_bases(&mut block);
+        assert!(block.to_string().contains("target.Offset += step"), "{block}");
+    }
+
+    #[test]
+    fn a_temporary_read_again_keeps_its_declaration() {
+        let temporary = RcLocal::new(Local::new(None));
+        let mut declaration = Assign::new(vec![LValue::Local(temporary.clone())],
+            vec![Index::new(RValue::Global(Global::from("parts")), string("Main")).into()]);
+        declaration.prefix = true;
+        let mut block = Block(vec![
+            declaration.into(),
+            update(&temporary, RValue::Local(temporary.clone())),
+        ]);
+        fold_compound_bases(&mut block);
+        assert!(block.to_string().starts_with("local "), "{block}");
+    }
+}

@@ -1,138 +1,23 @@
 <!DOCTYPE html>
 <html lang="en">
-
 <head>
-    <meta name="synapse-editor-api" content="4">
-    <meta charset="UTF-8">
-    <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
-    <title>Editor</title>
-    <style type="text/css" media="screen">
-        body {
-            overflow: hidden;
-        }
-
-        #editor {
-            margin: 0;
-            position: absolute;
-            top: 0;
-            bottom: 0;
-            left: 0;
-            right: 0;
-        }
-
-        /* Custom Scrollbar Styles */
-        ::-webkit-scrollbar {
-            width: 12px;
-            height: 12px;
-        }
-
-        ::-webkit-scrollbar-thumb {
-            background-color: #272727;
-            /* Black color */
-            border-radius: 10px;
-            border: 3px solid #000;
-            /* Adjust the thumb color and border */
-        }
-
-        ::-webkit-scrollbar-track {
-            background: #333;
-            /* Dark background for the track */
-            border-radius: 10px;
-        }
-
-        /* Firefox */
-        * {
-            scrollbar-width: thin;
-            scrollbar-color: #272727 #333;
-        }
-
-        /* IE and Edge */
-        .scrollbar {
-            -ms-overflow-style: -ms-autohiding-scrollbar;
-        }
-
-            .scrollbar::-webkit-scrollbar {
-                display: none;
-            }
-    </style>
-    <script src="ace.js" type="text/javascript" charset="utf-8"></script>
-    <script src="ext-language_tools.js"></script>
-    <script src="mode-lua.js"></script>
+  <meta charset="UTF-8">
+  <meta http-equiv="X-UA-Compatible" content="IE=edge">
+  <meta name="synapse-editor-api" content="4">
+  <title>Editor</title>
+  <style>
+    html, body { width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden; background: transparent; }
+    #editor { position: absolute; inset: 0; }
+    .monaco-editor .scroll-decoration { box-shadow: none !important; }
+    .monaco-editor .suggest-widget { border-radius: 0 !important; }
+  </style>
+  <style id="synapse-opacity"></style>
 </head>
-
-<body style="background-color: #2d2d2d">
-  <pre id="editor"></pre>
+<body>
+  <div id="editor"></div>
+  <script src="/monaco/vs/loader.js"></script>
   <script>
-    ace.require("ace/ext/language_tools");
-      var editor = ace.edit("editor");
-      // The editor ships its Ace, Lua mode and language tools locally; the
-      // theme is defined inline so startup never waits on the CDN.
-      ace.define("ace/theme/synapse", ["require", "exports", "module", "ace/lib/dom"], function(require, exports, module) {
-        exports.isDark = true;
-        exports.cssClass = "ace-synapse";
-        exports.cssText = [
-          ".ace-synapse .ace_gutter { background: #252526; color: #858585; }",
-          ".ace-synapse { background-color: #2d2d2d; color: #cccccc; }",
-          ".ace-synapse .ace_print-margin { width: 1px; background: #444444; }",
-          ".ace-synapse .ace_cursor { color: #cccccc; }",
-          ".ace-synapse .ace_marker-layer .ace_selection { background: #515151; }",
-          ".ace-synapse.ace_multiselect .ace_selection.ace_start { box-shadow: 0 0 3px 0 #2d2d2d; }",
-          ".ace-synapse .ace_marker-layer .ace_step { background: #6c6c00; }",
-          ".ace-synapse .ace_marker-layer .ace_bracket { margin: -1px 0 0 -1px; border: 1px solid #777777; }",
-          ".ace-synapse .ace_marker-layer .ace_active-line { background: #393939; }",
-          ".ace-synapse .ace_gutter-active-line { background-color: #393939; }",
-          ".ace-synapse .ace_marker-layer .ace_selected-word { border: 1px solid #515151; }",
-          ".ace-synapse .ace_invisible { color: #444444; }",
-          ".ace-synapse .ace_keyword, .ace-synapse .ace_meta, .ace-synapse .ace_storage { color: #cc99cc; }",
-          ".ace-synapse .ace_constant, .ace-synapse .ace_constant.ace_character, .ace-synapse .ace_constant.ace_other { color: #f2777a; }",
-          ".ace-synapse .ace_constant.ace_language { color: #f99157; }",
-          ".ace-synapse .ace_constant.ace_numeric { color: #f99157; }",
-          ".ace-synapse .ace_entity.ace_name.ace_function, .ace-synapse .ace_support.ace_function { color: #6699cc; }",
-          ".ace-synapse .ace_support.ace_constant, .ace-synapse .ace_support.ace_class, .ace-synapse .ace_support.ace_type { color: #ffcc66; }",
-          ".ace-synapse .ace_string { color: #99cc99; }",
-          ".ace-synapse .ace_comment { color: #999999; font-style: italic; }",
-          ".ace-synapse .ace_variable { color: #ffcc66; }",
-          ".ace-synapse .ace_variable.ace_language { color: #6699cc; }",
-          ".ace-synapse .ace_identifier { color: #cccccc; }",
-          ".ace-synapse .ace_keyword.ace_operator { color: #66cccc; }",
-          ".ace-synapse .ace_paren, .ace-synapse .ace_punctuation { color: #cccccc; }",
-          ".ace-synapse .ace_invalid { color: #ffffff; background-color: #f2777a; }",
-          ".ace-synapse .ace_fold { background-color: #6699cc; border-color: #cccccc; }"
-        ].join("\n");
-        var dom = require("../lib/dom");
-        dom.importCssString(exports.cssText, exports.cssClass, false);
-      });
-    editor.setTheme("ace/theme/synapse");
-    editor.session.setMode("ace/mode/lua");
-    // Luau additions the stock Lua mode does not know: interpolated strings,
-    // compound assignment, continue/type/export and type operators.
-    try {
-      var luauRules = editor.session.$mode.$highlightRules.$rules.start;
-      if (luauRules) {
-        luauRules.unshift(
-          { token: "string", regex: "`[^`]*`" },
-          { token: "keyword.operator", regex: "(?:[+\\-*/%^]|\\.\\.)=" },
-          { token: "keyword.operator", regex: "->|::" },
-          { token: "keyword.control", regex: "\\bcontinue\\b" },
-          { token: "storage.type", regex: "(?:^|\\s)(?:type|export)\\b" }
-        );
-      }
-    } catch (luauError) {}
-    editor.setOption("enableLiveAutocompletion", true);
-    editor.setOption("cursorStyle", "smooth");
-    editor.setShowPrintMargin(false);
-      editor.setOptions({
-       useWorker: false,
-      // JetBrains Mono when installed locally, otherwise the stock Windows
-      // monospace faces; no web font is fetched.
-      fontFamily: "'JetBrains Mono', 'Cascadia Mono', Consolas, 'Courier New', monospace",
-      fontSize: "10pt",
-      customScrollbar: true
-    });
-
-    editor.session.setUseSoftTabs(true);
-    // Comprehensive list of Synapse X and LuaU functions, globals, and variables
-    // BEGIN SYNAPSE API COMPLETIONS
+    // Synapse X / Luau completions, kept local and offline.
     var luaUFunctions = [
       { label: "getgenv", kind: "function", detail: "Function", documentation: "Returns the environment that will be applied to each script ran by the executor.", insertText: "getgenv", params: [] },
       { label: "getrenv", kind: "function", detail: "Function", documentation: "Returns the global environment for the LocalScript state.", insertText: "getrenv", params: [] },
@@ -845,220 +730,173 @@
       { label: "memory.tohex", kind: "function", detail: "Function", documentation: "Converts a table of byte values to a lowercase hex string.", insertText: "memory.tohex", params: ["values"] },
       { label: "memory.fromhex", kind: "function", detail: "Function", documentation: "Converts a hex string to a table of byte values.", insertText: "memory.fromhex", params: ["text"] }
     ];
-    // END SYNAPSE API COMPLETIONS
-    // Extract function names for highlighting
-    var functionNames = luaUFunctions.map(function (fn) { return fn.label; });
 
-    // Modify Lua mode to include function highlighting
-    ace.define("ace/mode/custom_lua_highlight_rules", ["require", "exports", "ace/lib/oop", "ace/mode/lua_highlight_rules"], function (require, exports) {
-      var oop = require("ace/lib/oop");
-      var LuaHighlightRules = require("ace/mode/lua_highlight_rules").LuaHighlightRules;
-
-      var CustomLuaHighlightRules = function () {
-        var keywordMapper = this.createKeywordMapper({
-          "variable.language": "self",
-          "keyword": "and|break|do|else|elseif|end|false|for|function|if|in|local|nil|not|or|repeat|return|then|true|until|while",
-          "support.function": functionNames.join("|") + "|assert|collectgarbage|dofile|error|getfenv|getmetatable|ipairs|load|loadfile|loadstring|module|next|pairs|pcall|print|rawequal|rawget|rawset|require|select|setfenv|setmetatable|tonumber|tostring|type|unpack|xpcall",
-          "constant.language": "true|false|nil",
-          "support.function.library": "coroutine.create|coroutine.resume|coroutine.running|coroutine.status|coroutine.wrap|coroutine.yield|debug.debug|debug.getfenv|debug.gethook|debug.getinfo|debug.getlocal|debug.getmetatable|debug.getregistry|debug.getupvalue|debug.setfenv|debug.sethook|debug.setlocal|debug.setmetatable|debug.setupvalue|debug.traceback|file:close|file:flush|file:lines|file:read|file:seek|file:setvbuf|file:write|getmetatable|getfenv|io.close|io.flush|io.input|io.lines|io.open|io.output|io.popen|io.read|io.stderr|io.stdin|io.stdout|io.tmpfile|io.type|io.write|math.abs|math.acos|math.asin|math.atan|math.atan2|math.ceil|math.cos|math.cosh|math.deg|math.exp|math.floor|math.fmod|math.frexp|math.ldexp|math.log|math.log10|math.max|math.min|math.modf|math.pow|math.rad|math.random|math.randomseed|math.sin|math.sinh|math.sqrt|math.tan|math.tanh|os.clock|os.date|os.difftime|os.execute|os.exit|os.getenv|os.remove|os.rename|os.setlocale|os.time|os.tmpname|package.cpath|package.loaded|package.loadlib|package.path|package.preload|package.seeall|string.byte|string.char|string.dump|string.find|string.format|string.gmatch|string.gsub|string.len|string.lower|string.match|string.rep|string.reverse|string.sub|string.upper|table.concat|table.insert|table.maxn|table.remove|table.sort",
-          "constant.library": "_G|_VERSION|LUA_PATH|LUA_CPATH"
-        }, "identifier");
-
-        this.$rules = {
-          "start": [
-            {
-              token: "comment",
-              regex: "--.*$"
-            },
-            {
-              token: "comment.start",
-              regex: "--\\[\\[",
-              next: "comment"
-            },
-            {
-              token: "string",           // " string
-              regex: '".*?"'
-            },
-            {
-              token: "string",           // ' string
-              regex: "'.*?'"
-            },
-            {
-              token: "constant.numeric", // hex
-              regex: "0[xX][0-9a-fA-F]+\\b"
-            },
-            {
-              token: "constant.numeric", // float
-              regex: "[+-]?\\d+(?:(?:\\.\\d*)?(?:[eE][+-]?\\d+)?)\\b"
-            },
-            {
-              token: keywordMapper,
-              regex: "[a-zA-Z_$][a-zA-Z0-9_$]*\\b"
-            },
-            {
-              token: "keyword.operator",
-              regex: "\\+|\\-|\\*|\\/|\\%|\\^|\\#|\\=|\\<|\\>|\\~|\\:|\\.|\\[|\\]"
-            },
-            {
-              token: "paren.lparen",
-              regex: "[\\(]"
-            },
-            {
-              token: "paren.rparen",
-              regex: "[\\)]"
-            },
-            {
-              token: "text",
-              regex: "\\s+"
-            }
-          ],
-          "comment": [
-            {
-              token: "comment.end",
-              regex: "\\]\\]",
-              next: "start"
-            },
-            {
-              defaultToken: "comment"
-            }
-          ]
-        };
-      };
-
-      oop.inherits(CustomLuaHighlightRules, LuaHighlightRules);
-      exports.CustomLuaHighlightRules = CustomLuaHighlightRules;
-    });
-
-    ace.define("ace/mode/custom_lua", ["require", "exports", "ace/lib/oop", "ace/mode/lua", "ace/mode/custom_lua_highlight_rules"], function (require, exports) {
-      var oop = require("ace/lib/oop");
-      var LuaMode = require("ace/mode/lua").Mode;
-      var CustomLuaHighlightRules = require("ace/mode/custom_lua_highlight_rules").CustomLuaHighlightRules;
-
-      var Mode = function () {
-        this.HighlightRules = CustomLuaHighlightRules;
-      };
-
-      oop.inherits(Mode, LuaMode);
-
-      (function () {
-        // additional mode methods here
-      }).call(Mode.prototype);
-
-      exports.Mode = Mode;
-    });
-
-    // Apply the custom mode
-    editor.session.setMode("ace/mode/custom_lua");
-
-    // BEGIN SYNAPSE COMPLETION ENGINE
-    function synapseSignature(fn) {
-      if (!fn || fn.kind !== "function") return fn ? fn.label : "";
-      var params = fn.params || [];
-      return fn.label + "(" + params.join(", ") + ")";
-    }
-
-    function synapseSnippet(fn) {
-      if (!fn || fn.kind !== "function") return null;
-      var params = fn.params || [];
-      if (!params.length) return fn.label + "()";
-      var rendered = params.map(function (param, index) {
-        var name = String(param).replace(/^\?+/, "").replace(/\?$/, "");
-        if (!name) name = "value";
-        name = name.replace(/\\/g, "\\\\").replace(/\}/g, "\\}").replace(/\$/g, "\\$");
-        return "${" + (index + 1) + ":" + name + "}";
+    require.config({ paths: { vs: '/monaco/vs' } });
+    require(['vs/editor/editor.main', 'vs/basic-languages/monaco.contribution'], function () {
+      monaco.editor.defineTheme('synapse', {
+        base: 'vs-dark',
+        inherit: true,
+        rules: [
+          { token: 'comment', foreground: '6A9955', fontStyle: 'italic' },
+          { token: 'keyword', foreground: '569CD6' },
+          { token: 'keyword.lua', foreground: '569CD6' },
+          { token: 'string', foreground: 'CE9178' },
+          { token: 'number', foreground: 'B5CEA8' },
+          { token: 'type', foreground: '4EC9B0' },
+          { token: 'identifier', foreground: 'D4D4D4' },
+          { token: 'delimiter', foreground: 'D4D4D4' },
+          { token: 'operator', foreground: 'D4D4D4' }
+        ],
+        colors: {
+          'editor.background': '#2d2d2d',
+          'editor.foreground': '#cccccc',
+          'editorLineNumber.foreground': '#858585',
+          'editorLineNumber.activeForeground': '#c6c6c6',
+          'editorCursor.foreground': '#cccccc',
+          'editor.selectionBackground': '#515151',
+          'editor.inactiveSelectionBackground': '#3a3d41',
+          'editor.lineHighlightBackground': '#2d2d2d',
+          'editorGutter.background': '#252526',
+          'editorIndentGuide.background': '#404040',
+          'editorIndentGuide.activeBackground': '#707070',
+          'editorWidget.background': '#252526',
+          'editorSuggestWidget.background': '#252526',
+          'editorSuggestWidget.selectedBackground': '#2c3e4e',
+          'editorSuggestWidget.highlightForeground': '#4fc1ff',
+          'scrollbarSlider.background': '#27272799',
+          'scrollbarSlider.hoverBackground': '#3e3e3ecc',
+          'scrollbarSlider.activeBackground': '#4a4a4ae6'
+        }
       });
-      return fn.label + "(" + rendered.join(", ") + ")";
-    }
 
-    function synapseDoc(fn) {
-      if (!fn) return "";
-      if (fn.kind !== "function") return fn.documentation || "";
-      var signature = synapseSignature(fn);
-      return "Signature: " + signature + "\n\n" + (fn.documentation || "");
-    }
+      var editor = monaco.editor.create(document.getElementById('editor'), {
+        value: '',
+        language: 'lua',
+        theme: 'synapse',
+        automaticLayout: true,
+        fontFamily: "'JetBrains Mono', 'Cascadia Mono', Consolas, 'Courier New', monospace",
+        fontSize: 13,
+        lineNumbersMinChars: 3,
+        minimap: { enabled: false },
+        scrollBeyondLastLine: false,
+        scrollbar: { verticalScrollbarSize: 12, horizontalScrollbarSize: 12, useShadows: false },
+        roundedSelection: false,
+        smoothScrolling: false,
+        renderLineHighlight: 'none',
+        overviewRulerLanes: 0,
+        hideCursorInOverviewRuler: true,
+        wordWrap: 'off',
+        tabSize: 4,
+        insertSpaces: true,
+        detectIndentation: false,
+        quickSuggestions: true,
+        suggestOnTriggerCharacters: true,
+        acceptSuggestionOnEnter: 'on',
+        fixedOverflowWidgets: true,
+        padding: { top: 2 },
+        contextmenu: true
+      });
 
-    function synapseCompletionsFor(allFunctions, linePrefix, fallbackPrefix) {
-      var tokenMatch = /([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\.?)$/.exec(linePrefix || "");
-      var token = tokenMatch ? tokenMatch[1] : (fallbackPrefix || "");
-      var lower = token.toLowerCase();
-      var hasDot = lower.indexOf(".") >= 0;
-      var endsWithDot = lower.charAt(lower.length - 1) === ".";
-      var results = [];
-      for (var i = 0; i < allFunctions.length; i++) {
-        var fn = allFunctions[i];
-        var labelLower = fn.label.toLowerCase();
-        if (lower) {
-          if (labelLower.indexOf(lower) !== 0) continue;
-        }
-        var dots = (fn.label.match(/\./g) || []).length;
-        if (!lower) {
-          if (dots !== 0) continue;
-        } else if (hasDot) {
-          var rest = fn.label.slice(lower.length);
-          var maxDots = endsWithDot ? 0 : 0;
-          if ((rest.match(/\./g) || []).length > maxDots) continue;
-        } else {
-          if (dots > 1) continue;
-        }
-        results.push(fn);
+      function signature(fn) {
+        if (!fn || fn.kind !== 'function') return fn ? fn.label : '';
+        return fn.label + '(' + (fn.params || []).join(', ') + ')';
       }
-      results.sort(function (a, b) {
-        return a.label.localeCompare(b.label);
-      });
-      return results;
-    }
-
-    var customCompleter = {
-      identifierRegexps: [/[A-Za-z0-9_.]/],
-      getCompletions: function (editor, session, pos, prefix, callback) {
-        var before = "";
-        try {
-          before = session.getLine(pos.row).slice(0, pos.column);
-        } catch (_) {
-          before = "";
-        }
-        var matches = synapseCompletionsFor(luaUFunctions, before, prefix);
-        callback(null, matches.map(function (fn) {
-          var item = {
-            caption: fn.label,
-            value: fn.insertText || fn.label,
-            meta: fn.kind,
-            score: 1000,
-            docText: synapseDoc(fn)
+      function doc(fn) {
+        if (!fn) return '';
+        if (fn.kind !== 'function') return fn.documentation || '';
+        return 'Signature: ' + signature(fn) + '\n\n' + (fn.documentation || '');
+      }
+      function snippet(fn, index) {
+        if (!fn || fn.kind !== 'function') return fn.insertText || fn.label;
+        var params = fn.params || [];
+        if (!params.length) return fn.label + '()';
+        var body = params.map(function (param, i) {
+          var name = String(param).replace(/^\?+/, '').replace(/\?$/, '');
+          if (!name) name = 'value';
+          name = name.replace(/\\/g, '\\\\').replace(/\}/g, '\\}').replace(/\$/g, '\\$');
+          return '${' + (i + 1) + ':' + name + '}';
+        });
+        return fn.label + '(' + body.join(', ') + ')';
+      }
+      var SORT = 1;
+      monaco.languages.registerCompletionItemProvider('lua', {
+        triggerCharacters: ['.', ':'],
+        provideCompletionItems: function (model, position) {
+          var line = model.getLineContent(position.lineNumber).slice(0, position.column - 1);
+          var match = /([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\.?)$/.exec(line);
+          var token = match ? match[1] : '';
+          var lower = token.toLowerCase();
+          var hasDot = lower.indexOf('.') >= 0;
+          var endsWithDot = lower.charAt(lower.length - 1) === '.';
+          var word = model.getWordUntilPosition(position);
+          var range = {
+            startLineNumber: position.lineNumber,
+            endLineNumber: position.lineNumber,
+            startColumn: word.startColumn,
+            endColumn: position.column
           };
-          if (fn.kind === "function") {
-            var snippet = synapseSnippet(fn);
-            if (snippet) item.snippet = snippet;
+          var items = [];
+          for (var i = 0; i < luaUFunctions.length; i++) {
+            var fn = luaUFunctions[i];
+            var labelLower = fn.label.toLowerCase();
+            if (lower && labelLower.indexOf(lower) !== 0) continue;
+            var dots = (fn.label.match(/\./g) || []).length;
+            if (!lower) {
+              if (dots !== 0) continue;
+            } else if (hasDot) {
+              var rest = fn.label.slice(lower.length);
+              if ((rest.match(/\./g) || []).length > 0) continue;
+            } else if (dots > 1) continue;
+            items.push({
+              label: fn.label,
+              kind: fn.kind === 'function'
+                ? monaco.languages.CompletionItemKind.Function
+                : monaco.languages.CompletionItemKind.Variable,
+              detail: fn.detail || '',
+              documentation: doc(fn),
+              insertText: snippet(fn, i),
+              insertTextRules: fn.kind === 'function'
+                ? monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet
+                : undefined,
+              sortText: String(SORT++),
+              range: range
+            });
           }
-          return item;
-        }));
+          return { suggestions: items };
+        }
+      });
+
+      window.editor = editor;
+      window.GetText = function () { return editor.getValue(); };
+      window.SetText = function (text) { editor.setValue(text == null ? '' : String(text)); };
+      window.ClearText = function () { editor.setValue(''); };
+      window.Resize = function () { editor.layout(); };
+      var THEMES = {
+        synapse: 'synapse',
+        'vs-dark': 'vs-dark',
+        vs: 'vs',
+        'hc-black': 'hc-black',
+        'hc-light': 'hc-light'
+      };
+      window.SetTheme = function (name) {
+        // Legacy Ace theme names map to the Monaco Synapse dark theme.
+        monaco.editor.setTheme(THEMES[String(name)] || 'synapse');
+      };
+      window.SetOpacity = function (value) {
+        var percent = Number(value);
+        if (!Number.isFinite(percent)) percent = 100;
+        var alpha = Math.max(0, Math.min(100, percent)) / 100;
+        var tag = document.getElementById('synapse-opacity');
+        tag.textContent = alpha >= 1 ? '' :
+          '.monaco-editor, .monaco-editor .margin, .monaco-editor-background {' +
+          ' background-color: rgba(45, 45, 45, ' + alpha.toFixed(3) + ') !important; }';
+      };
+      window.SetTheme('synapse');
+      window.SetOpacity(100);
+      if (window.parent && window.parent !== window) {
+        try { window.parent.postMessage({ type: 'synapse-editor-ready' }, '*'); } catch (_) {}
       }
-    };
-    editor.completers = [customCompleter];
-    // END SYNAPSE COMPLETION ENGINE
-
-    // Synapse X internal functions
-    GetText = function () {
-      return editor.getValue();
-    }
-
-    SetText = function (x) {
-      editor.setValue(x);
-      editor.session.setValue(x);
-    }
-
-    ClearText = function () {
-      editor.setValue("");
-    }
-
-    SetTheme = function (th) {
-      editor.setTheme("ace/theme/" + th);
-    }
-
-    document.oncontextmenu = function () {
-      return true;
-    }
+    });
   </script>
 </body>
-
 </html>

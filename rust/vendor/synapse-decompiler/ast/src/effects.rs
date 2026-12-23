@@ -106,6 +106,20 @@ pub(crate) fn intrinsic_with_literal_numbers(value: &RValue, is_capture: &impl F
             {
                 Effects::default()
             }
+            // `1 / 0` and `"slot" .. 1` reach no metamethod and raise nothing
+            // ([`crate::is_total_pure`]): what their literals may do is theirs.
+            BinaryOperation::Add | BinaryOperation::Sub | BinaryOperation::Mul | BinaryOperation::Div
+            | BinaryOperation::IDiv | BinaryOperation::Mod | BinaryOperation::Pow
+                if [&*binary.left, &*binary.right].into_iter().all(|value| matches!(value, RValue::Literal(Literal::Number(_)))) =>
+            {
+                Effects::default()
+            }
+            BinaryOperation::Concat
+                if [&*binary.left, &*binary.right].into_iter()
+                    .all(|value| matches!(value, RValue::Literal(Literal::Number(_) | Literal::String(_)))) =>
+            {
+                Effects::default()
+            }
             _ => Effects::DYNAMIC_CALL,
         },
         RValue::IfExpression(_) => Effects::CONDITIONAL,
@@ -188,3 +202,98 @@ pub fn may_write_capture(value: &RValue) -> bool {
     walk(value, &mut 8192, 0)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Binary, Call, Index, Literal, Local, Table};
+
+    #[test]
+    fn cells_and_allocations_are_distinct_from_calls_and_errors() {
+        let cell = RcLocal::new(Local::new(Some("cell".into())));
+        let capture = |local: &RcLocal| local == &cell;
+        let read = summarize(&RValue::Local(cell.clone()), &capture).effects;
+        assert!(read.is_total_pure());
+        assert!(read.has_order_dependency());
+        assert!(!may_write_capture(&RValue::Local(cell.clone())));
+        let table = summarize(&RValue::Table(Table::default()), &capture).effects;
+        assert!(table.contains(Effects::ALLOCATION));
+        assert!(table.is_total_pure());
+        let indexed = Index::new(
+            RValue::Local(cell.clone()),
+            Literal::String(b"Value".to_vec()).into(),
+        )
+        .into();
+        let effects = summarize(&indexed, &capture).effects;
+        assert!(effects.contains(Effects::TABLE_READ));
+        assert!(effects.contains(Effects::CALL));
+        assert!(effects.contains(Effects::CAPTURE_WRITE));
+        assert!(effects.contains(Effects::YIELD));
+        assert!(may_write_capture(&indexed));
+        let dynamic_key = RValue::Table(Table::new(vec![(
+            Some(RValue::Local(cell.clone())),
+            Literal::Nil.into(),
+        )]));
+        let effects = summarize(&dynamic_key, &capture).effects;
+        assert!(effects.contains(Effects::MAY_THROW));
+        assert!(!effects.contains(Effects::CALL));
+        assert!(!may_write_capture(&dynamic_key));
+    }
+
+    #[test]
+    fn primitive_comparison_does_not_hide_child_effects_or_trust_hints() {
+        let value = Binary::new(
+            Call::new(Literal::Nil.into(), vec![]).into(),
+            Literal::Nil.into(),
+            BinaryOperation::Equal,
+        )
+        .into();
+        assert!(summarize(&value, &|_| false)
+            .effects
+            .contains(Effects::CALL));
+        let value = Binary::new(
+            Literal::Number(1.0).into(),
+            Literal::Nil.into(),
+            BinaryOperation::Equal,
+        )
+        .into();
+        assert!(summarize(&value, &|_| false).effects.is_total_pure());
+    }
+
+    #[test]
+    fn literal_number_proof_keeps_environment_key_and_capture_effects() {
+        for number in [std::f64::consts::PI, -std::f64::consts::PI, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let value = Literal::Number(number).into();
+            assert!(!summarize(&value, &|_| false).effects.is_total_pure());
+            let exact = summarize_with_literal_numbers(&value, &|_| false, true);
+            assert!(exact.effects.is_total_pure() && !exact.exhausted);
+            assert_eq!(exact.nodes, 1);
+        }
+        for key in [Literal::Nil, Literal::Number(f64::NAN)] {
+            let value = Table::new(vec![(Some(key.into()), Literal::Number(1.0).into())]).into();
+            let effects = summarize_with_literal_numbers(&value, &|_| false, true).effects;
+            assert!(effects.contains(Effects::MAY_THROW) && !effects.is_total_pure());
+        }
+        let math_pi = Index::new(crate::Global::from("math").into(), Literal::String(b"pi".to_vec()).into()).into();
+        assert!(summarize_with_literal_numbers(&math_pi, &|_| false, true).effects.has_order_dependency());
+        let vector = Literal::Vector(1.0, 2.0, 3.0).into();
+        assert!(summarize_with_literal_numbers(&vector, &|_| false, true).effects.contains(Effects::CALL));
+        let cell = RcLocal::default();
+        let read = RValue::Local(cell.clone());
+        assert!(summarize_with_literal_numbers(&read, &|local| local == &cell, true)
+            .effects.contains(Effects::CAPTURE_READ));
+    }
+
+    #[test]
+    fn budget_exhaustion_keeps_unknown_barrier() {
+        let mut value = Literal::Nil.into();
+        for _ in 0..140 {
+            value = crate::Unary::new(value, UnaryOperation::Not).into();
+        }
+        for literal_numbers in [false, true] {
+            let summary = summarize_with_literal_numbers(&value, &|_| false, literal_numbers);
+            assert!(summary.exhausted);
+            assert!(summary.effects.contains(Effects::UNKNOWN));
+            assert!(!summary.effects.is_total_pure());
+        }
+    }
+}

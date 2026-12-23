@@ -11,6 +11,13 @@ pub struct IfExpression {
 }
 
 impl IfExpression {
+    /// A branch assigning a single local adjusts its RHS to one result.
+    /// An arm of a Luau if-expression makes the same adjustment, including
+    /// when the whole expression is returned or passed as the last argument.
+    pub fn from_scalar_arms(condition: RValue, yes: RValue, no: RValue) -> Self {
+        Self::new(condition, crate::untruncated(yes), crate::untruncated(no))
+    }
+
     pub fn new(condition: RValue, then_value: RValue, else_value: RValue) -> Self {
         Self {
             node_origin: Default::default(),
@@ -22,11 +29,11 @@ impl IfExpression {
 }
 
 impl Traverse for IfExpression {
-    fn visit_rvalues<'a>(&'a self, visit: &mut dyn FnMut(&'a crate::RValue) -> bool) -> bool {
+    fn visit_rvalues<'a, F: FnMut(&'a crate::RValue) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
         visit(&self.condition) && visit(&self.then_value) && visit(&self.else_value)
     }
 
-    fn visit_rvalues_mut<'a>(&'a mut self, visit: &mut dyn FnMut(&'a mut crate::RValue) -> bool) -> bool {
+    fn visit_rvalues_mut<'a, F: FnMut(&'a mut crate::RValue) -> bool + ?Sized>(&'a mut self, visit: &mut F) -> bool {
         visit(&mut self.condition) && visit(&mut self.then_value) && visit(&mut self.else_value)
     }
 
@@ -44,7 +51,7 @@ impl Traverse for IfExpression {
 }
 
 impl LocalRw for IfExpression {
-    fn visit_local_reads<'a>(&'a self, visit: &mut dyn FnMut(&'a RcLocal) -> bool) -> bool {
+    fn visit_local_reads<'a, F: FnMut(&'a RcLocal) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
         self.condition.visit_local_reads(visit)
             && self.then_value.visit_local_reads(visit)
             && self.else_value.visit_local_reads(visit)
@@ -54,7 +61,7 @@ impl LocalRw for IfExpression {
         crate::local::collect_reads(self)
     }
 
-    fn visit_local_reads_mut<'a>(&'a mut self, visit: &mut dyn FnMut(&'a mut RcLocal) -> bool) -> bool {
+    fn visit_local_reads_mut<'a, F: FnMut(&'a mut RcLocal) -> bool + ?Sized>(&'a mut self, visit: &mut F) -> bool {
         self.condition.visit_local_reads_mut(visit)
             && self.then_value.visit_local_reads_mut(visit)
             && self.else_value.visit_local_reads_mut(visit)
@@ -103,7 +110,8 @@ impl fmt::Display for IfExpression {
             emission_map: None,
             layout_budget: None,
             compact_annotations: false,
-            inferred_calls: Default::default(),
+            output_plan: Default::default(),
+            next_line: None,
         }
         .format_if_expression(self)
     }

@@ -139,3 +139,30 @@ impl Constant {
     }
 }
 
+#[cfg(test)]
+mod integer_tests {
+    use super::*;
+
+    fn encoded(negative: u8, mut magnitude: u64) -> Vec<u8> {
+        let mut bytes = vec![9, negative];
+        loop {
+            let low = (magnitude & 127) as u8;
+            magnitude >>= 7;
+            bytes.push(low | if magnitude == 0 { 0 } else { 128 });
+            if magnitude == 0 { return bytes; }
+        }
+    }
+
+    #[test]
+    fn integer_width_and_signed_limits_do_not_depend_on_usize() {
+        for value in [0, 127, 128, 1 << 32, (1 << 32) + 1, i64::MAX as u64] {
+            assert!(matches!(Constant::parse(&encoded(0, value), 9),
+                Ok(([], Constant::Integer(parsed))) if parsed == value as i64));
+        }
+        assert!(matches!(Constant::parse(&encoded(1, 1 << 63), 9), Ok(([], Constant::Integer(i64::MIN)))));
+        assert!(Constant::parse(&encoded(0, 1 << 63), 9).is_err());
+        let mut overflow = vec![9, 0];
+        overflow.extend([0x80; 9]); overflow.push(2);
+        assert!(Constant::parse(&overflow, 9).is_err());
+    }
+}

@@ -459,12 +459,6 @@ impl Budget {
 
     pub(crate) fn enabled(&self) -> bool { self.enabled }
 
-    #[cfg(test)]
-    pub(crate) fn for_test(batch: usize, slice: Duration) -> Self {
-        Self { batch: batch.max(1), slice, count: 0, deadline: Instant::now(),
-            pending_reset: false, enabled: true }
-    }
-
     pub(crate) fn tick(&mut self) -> bool {
         if !self.enabled { return false; }
         if self.pending_reset {

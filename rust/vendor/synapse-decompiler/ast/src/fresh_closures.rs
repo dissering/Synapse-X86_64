@@ -629,3 +629,306 @@ fn rename_reads(block: &mut Block, from: &RcLocal, to: &RcLocal) {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Closure, Literal, Return};
+
+    fn closure(proto: usize, constant: Option<usize>, upvalues: Vec<Upvalue>) -> RValue {
+        let function = Arc::new(Mutex::new(Function {
+            bytecode_proto_id: Some(proto),
+            closure_constant: constant,
+            ..Default::default()
+        }));
+        Closure { node_origin: Default::default(), function: by_address::ByAddress(function), upvalues }.into()
+    }
+
+    fn declare(local: &RcLocal, value: RValue) -> Statement {
+        let mut assign = Assign::new(vec![local.clone().into()], vec![value]);
+        assign.prefix = true;
+        assign.into()
+    }
+
+    /// `function() local tag = "y"; return function() return tag end end`.
+    fn factory(constant: Option<usize>) -> (Block, RcLocal) {
+        let tag = RcLocal::default();
+        let inner = closure(1, constant, vec![Upvalue::Copy(tag.clone())]);
+        let body = Block(vec![declare(&tag, Literal::String(b"y".to_vec()).into()), Return::new(vec![inner]).into()]);
+        let outer = closure(0, Some(0), vec![]);
+        if let RValue::Closure(closure) = &outer {
+            closure.function.lock().body = body;
+        }
+        (Block(vec![declare(&RcLocal::default(), outer)]), tag)
+    }
+
+    fn inner_body(block: &Block) -> Block {
+        let Statement::Assign(assign) = &block.0[0] else { panic!() };
+        let RValue::Closure(closure) = &assign.right[0] else { panic!() };
+        closure.function.lock().body.clone()
+    }
+
+    #[test]
+    fn the_capture_read_hides_no_global() {
+        // `return _` reads a global `_`; `_ = 1` in a nested literal writes
+        // one. The read the literal gets must take neither name.
+        let flag = RcLocal::default();
+        let underscore = || crate::Global(b"_".to_vec());
+        let underscore2 = Assign::new(vec![LValue::Global(crate::Global(b"_2".to_vec()))], vec![Literal::Number(1.0).into()]);
+        let nested = closure(2, Some(1), vec![]);
+        if let RValue::Closure(closure) = &nested {
+            closure.function.lock().body = Block(vec![underscore2.into()]);
+        }
+        let mut body = Block(vec![
+            Statement::Call(crate::Call::new(nested, vec![])),
+            Return::new(vec![RValue::Global(underscore())]).into(),
+        ]);
+        read_capture(&mut body, flag.clone());
+        let Statement::Assign(read) = &body.0[0] else { panic!() };
+        let LValue::Local(local) = &read.left[0] else { panic!() };
+        assert_eq!(local.0.lock().0.as_deref(), Some("_3"));
+        assert_eq!(read.right, vec![RValue::Local(flag)]);
+    }
+
+    #[test]
+    fn a_fresh_literal_capturing_a_constant_gets_a_written_local() {
+        let (mut block, tag) = factory(None);
+        keep_fresh_closures(&mut block);
+        let body = inner_body(&block);
+        assert_eq!(body.0.len(), 3);
+        let Statement::Assign(declaration) = &body.0[0] else { panic!() };
+        assert!(declaration.prefix && declaration.right.is_empty());
+        let Statement::Assign(assignment) = &body.0[1] else { panic!() };
+        assert!(!assignment.prefix);
+        assert_eq!(assignment.left, vec![LValue::Local(tag)]);
+        assert_eq!(assignment.right, vec![RValue::Literal(Literal::String(b"y".to_vec()))]);
+    }
+
+    #[test]
+    fn a_shared_literal_or_a_written_capture_stays() {
+        let (mut block, _) = factory(Some(3));
+        keep_fresh_closures(&mut block);
+        assert_eq!(inner_body(&block).0.len(), 2);
+
+        // Captured by reference: Luau never shares it.
+        let tag = RcLocal::default();
+        let inner = closure(1, None, vec![Upvalue::Ref(tag.clone())]);
+        let outer = closure(0, Some(0), vec![]);
+        if let RValue::Closure(closure) = &outer {
+            closure.function.lock().body =
+                Block(vec![declare(&tag, Literal::Number(1.0).into()), Return::new(vec![inner]).into()]);
+        }
+        let mut block = Block(vec![declare(&RcLocal::default(), outer)]);
+        keep_fresh_closures(&mut block);
+        assert_eq!(inner_body(&block).0.len(), 2);
+    }
+
+    #[test]
+    fn a_literal_run_once_in_the_chunk_stays() {
+        let tag = RcLocal::default();
+        let mut block = Block(vec![
+            declare(&tag, Literal::Boolean(true).into()),
+            Return::new(vec![closure(1, None, vec![Upvalue::Copy(tag)])]).into(),
+        ]);
+        keep_fresh_closures(&mut block);
+        assert_eq!(block.0.len(), 2);
+    }
+
+    /// `local tag = "y"; local f = function() return function() return tag
+    /// end, <DUPCLOSURE>function() return tag end end`.
+    #[test]
+    fn a_local_a_shared_literal_captures_is_copied_not_split() {
+        let tag = RcLocal::new(Local::new(Some("tag".into())));
+        let fresh = closure(1, None, vec![Upvalue::Copy(tag.clone())]);
+        let shared = closure(2, Some(5), vec![Upvalue::Copy(tag.clone())]);
+        for literal in [&fresh, &shared] {
+            if let RValue::Closure(closure) = literal {
+                closure.function.lock().body = Block(vec![Return::new(vec![tag.clone().into()]).into()]);
+            }
+        }
+        let outer = closure(0, Some(0), vec![]);
+        if let RValue::Closure(closure) = &outer {
+            closure.function.lock().body = Block(vec![Return::new(vec![fresh, shared]).into()]);
+        }
+        let mut block = Block(vec![declare(&tag, Literal::String(b"y".to_vec()).into()), declare(&RcLocal::default(), outer)]);
+        keep_fresh_closures(&mut block);
+        // The declaration stays: `shared` keeps capturing an unwritten local.
+        let Statement::Assign(declaration) = &block.0[0] else { panic!() };
+        assert!(declaration.prefix && declaration.right.len() == 1);
+        let Statement::Assign(assign) = &block.0[1] else { panic!() };
+        let RValue::Closure(outer) = &assign.right[0] else { panic!() };
+        let body = outer.function.lock().body.clone();
+        assert_eq!(body.0.len(), 3, "`local tag2`, `tag2 = tag`, the return");
+        let Statement::Assign(copy) = &body.0[1] else { panic!() };
+        let LValue::Local(copy_local) = &copy.left[0] else { panic!() };
+        assert!(!copy.prefix && copy.right == vec![RValue::Local(tag.clone())]);
+        assert_eq!(copy_local.to_string(), "tag2");
+        let Statement::Return(ret) = &body.0[2] else { panic!() };
+        let (RValue::Closure(fresh), RValue::Closure(shared)) = (&ret.values[0], &ret.values[1]) else { panic!() };
+        assert_eq!(fresh.upvalues, vec![Upvalue::Copy(copy_local.clone())]);
+        assert_eq!(shared.upvalues, vec![Upvalue::Copy(tag.clone())]);
+        let Statement::Return(inner) = &fresh.function.lock().body.0[0] else { panic!() };
+        assert_eq!(inner.values, vec![RValue::Local(copy_local.clone())]);
+    }
+
+    /// `local tag = "y"; local f = function() return function() return tag
+    /// end end; local g = function() return <DUPCLOSURE>function() return
+    /// tag end end`: `g` is made anew, and its shared literal reaches `tag`
+    /// through `g`'s upvalue (`CAPTURE UPVAL`, marked by reference).
+    /// Splitting `tag` would make that literal new on every call of `g`: the
+    /// fresh literal gets a private copy instead.
+    #[test]
+    fn a_local_a_shared_literal_reaches_through_an_upvalue_is_not_split() {
+        let tag = RcLocal::new(Local::new(Some("tag".into())));
+        let returns_tag = Block(vec![Return::new(vec![tag.clone().into()]).into()]);
+        let fresh = closure(1, None, vec![Upvalue::Copy(tag.clone())]);
+        let shared = closure(2, Some(5), vec![Upvalue::Ref(tag.clone())]);
+        for literal in [&fresh, &shared] {
+            if let RValue::Closure(closure) = literal {
+                closure.function.lock().body = returns_tag.clone();
+            }
+        }
+        let outer = closure(0, Some(0), vec![]);
+        if let RValue::Closure(closure) = &outer {
+            closure.function.lock().body = Block(vec![Return::new(vec![fresh]).into()]);
+        }
+        let maker = closure(3, None, vec![Upvalue::Copy(tag.clone())]);
+        if let RValue::Closure(closure) = &maker {
+            closure.function.lock().body = Block(vec![Return::new(vec![shared]).into()]);
+        }
+        let mut block = Block(vec![
+            declare(&tag, Literal::String(b"y".to_vec()).into()),
+            declare(&RcLocal::default(), outer),
+            declare(&RcLocal::default(), maker),
+        ]);
+        keep_fresh_closures(&mut block);
+        assert_eq!(block.0.len(), 3, "`tag` keeps its declaration");
+        let Statement::Assign(assign) = &block.0[1] else { panic!() };
+        let RValue::Closure(outer) = &assign.right[0] else { panic!() };
+        assert_eq!(outer.function.lock().body.0.len(), 3, "`local tag2`, `tag2 = tag`, the return");
+    }
+
+    /// `local tag = "y"; local f = function() return function() return
+    /// function() return tag end end end`: the innermost literal passes `tag`
+    /// on as an upvalue of the middle one, which the tree marks as a capture by
+    /// reference. That is no write: the middle literal, fresh, would print
+    /// shared, so `tag` is split.
+    #[test]
+    fn passing_an_upvalue_on_is_no_write() {
+        let tag = RcLocal::new(Local::new(Some("tag".into())));
+        let inner = closure(2, None, vec![Upvalue::Ref(tag.clone())]);
+        if let RValue::Closure(closure) = &inner {
+            closure.function.lock().body = Block(vec![Return::new(vec![tag.clone().into()]).into()]);
+        }
+        let middle = closure(1, None, vec![Upvalue::Copy(tag.clone())]);
+        if let RValue::Closure(closure) = &middle {
+            closure.function.lock().body = Block(vec![Return::new(vec![inner]).into()]);
+        }
+        let outer = closure(0, Some(0), vec![]);
+        if let RValue::Closure(closure) = &outer {
+            closure.function.lock().body = Block(vec![Return::new(vec![middle]).into()]);
+        }
+        let mut block = Block(vec![declare(&tag, Literal::String(b"y".to_vec()).into()), declare(&RcLocal::default(), outer)]);
+        keep_fresh_closures(&mut block);
+        assert_eq!(block.0.len(), 3, "`local tag`, `tag = \"y\"`, `local f = ...`");
+    }
+
+    /// `function() local DEBUG = false; return function() return 1 end end`,
+    /// the literal capturing `DEBUG` whose every read Luau folded: split, the
+    /// literal still captures nothing once printed, so it reads `DEBUG` first.
+    #[test]
+    fn a_literal_relying_on_an_unread_capture_reads_it() {
+        let flag = RcLocal::new(Local::new(Some("DEBUG".into())));
+        let inner = closure(1, None, vec![Upvalue::Copy(flag.clone())]);
+        if let RValue::Closure(closure) = &inner {
+            closure.function.lock().body = Block(vec![Return::new(vec![Literal::Number(1.0).into()]).into()]);
+        }
+        let outer = closure(0, Some(0), vec![]);
+        if let RValue::Closure(closure) = &outer {
+            closure.function.lock().body =
+                Block(vec![declare(&flag, Literal::Boolean(false).into()), Return::new(vec![inner]).into()]);
+        }
+        let mut block = Block(vec![declare(&RcLocal::default(), outer)]);
+        keep_fresh_closures(&mut block);
+        let body = inner_body(&block);
+        assert_eq!(body.0.len(), 3, "`local DEBUG`, `DEBUG = false`, the return");
+        let Statement::Return(ret) = &body.0[2] else { panic!() };
+        let RValue::Closure(inner) = &ret.values[0] else { panic!() };
+        let inner = inner.function.lock().body.clone();
+        let Statement::Assign(read) = &inner.0[0] else { panic!() };
+        assert!(read.prefix && read.right == vec![RValue::Local(flag)]);
+        assert_eq!(read.left[0].as_local().unwrap().to_string(), "_");
+    }
+
+    /// `local top = {}; local f = function() local tag = "y"; return
+    /// function() return tag, top end end`: the literal passes `top` on
+    /// through `f`'s upvalue (marked by reference). Luau shares a literal
+    /// over a top-level local as over any other, so the literal would print
+    /// shared and `tag` is split.
+    #[test]
+    fn a_passed_on_top_level_capture_may_share() {
+        let top = RcLocal::new(Local::new(Some("top".into())));
+        let (mut block, tag) = factory(None);
+        let Statement::Assign(assign) = &block.0[0] else { panic!() };
+        let RValue::Closure(outer) = &assign.right[0] else { panic!() };
+        {
+            let body = &mut outer.function.lock().body;
+            let Statement::Return(ret) = &mut body.0[1] else { panic!() };
+            let RValue::Closure(inner) = &mut ret.values[0] else { panic!() };
+            inner.upvalues.push(Upvalue::Ref(top.clone()));
+        }
+        block.0.insert(0, declare(&top, crate::Table::default().into()));
+        keep_fresh_closures(&mut block);
+        let Statement::Assign(assign) = &block.0[1] else { panic!() };
+        let RValue::Closure(outer) = &assign.right[0] else { panic!() };
+        let body = outer.function.lock().body.clone();
+        assert_eq!(body.0.len(), 3, "`local tag`, `tag = \"y\"`, the return");
+        let Statement::Assign(assignment) = &body.0[1] else { panic!() };
+        assert_eq!(assignment.left, vec![LValue::Local(tag)]);
+    }
+
+    /// `repeat local function h() end until f(function() return h end)`: the
+    /// literal in `until` runs on every trip and reads the body's `h`, a
+    /// local function, which keeps it shareable; its private copy follows
+    /// `h` inside the body.
+    #[test]
+    fn a_fresh_literal_in_until_copies_a_body_local_inside_the_body() {
+        let h = RcLocal::new(Local::new(Some("h".into())));
+        let literal = closure(1, None, vec![Upvalue::Copy(h.clone())]);
+        if let RValue::Closure(closure) = &literal {
+            closure.function.lock().body = Block(vec![Return::new(vec![h.clone().into()]).into()]);
+        }
+        let condition = crate::Call::new(RValue::Global(crate::Global::from("f")), vec![literal]);
+        let body = Block(vec![declare(&h, closure(2, Some(0), vec![]))]);
+        let mut block = Block(vec![crate::Repeat::new(condition.into(), body).into()]);
+        keep_fresh_closures(&mut block);
+        assert_eq!(block.0.len(), 1, "nothing before the loop");
+        let Statement::Repeat(repeat) = &block.0[0] else { panic!() };
+        let body = repeat.block.lock();
+        assert_eq!(body.0.len(), 3, "`local function h`, `local h2`, `h2 = h`");
+        let Statement::Assign(copy) = &body.0[2] else { panic!() };
+        assert_eq!(copy.right, vec![RValue::Local(h.clone())]);
+        let LValue::Local(copy_local) = &copy.left[0] else { panic!() };
+        let RValue::Call(call) = &repeat.condition else { panic!() };
+        let RValue::Closure(literal) = &call.arguments[0] else { panic!() };
+        assert_eq!(literal.upvalues, vec![Upvalue::Copy(copy_local.clone())]);
+    }
+
+    /// `function() local function f() return f end; return f end`: the
+    /// literal captures only its own binder, declared by the statement making
+    /// it, which no copy before that statement can read.
+    #[test]
+    fn a_literal_capturing_only_its_own_binder_gets_no_copy() {
+        let f = RcLocal::new(Local::new(Some("f".into())));
+        let literal = closure(1, None, vec![Upvalue::Copy(f.clone())]);
+        if let RValue::Closure(closure) = &literal {
+            closure.function.lock().body = Block(vec![Return::new(vec![f.clone().into()]).into()]);
+        }
+        let outer = closure(0, Some(0), vec![]);
+        if let RValue::Closure(closure) = &outer {
+            closure.function.lock().body = Block(vec![declare(&f, literal), Return::new(vec![f.clone().into()]).into()]);
+        }
+        let mut block = Block(vec![declare(&RcLocal::default(), outer)]);
+        keep_fresh_closures(&mut block);
+        assert_eq!(inner_body(&block).0.len(), 2);
+    }
+}

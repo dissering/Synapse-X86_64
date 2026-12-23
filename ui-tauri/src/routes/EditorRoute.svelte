@@ -581,6 +581,7 @@
 								initialContent={tab.content}
 								themeName={settings.value.editorTheme}
 								customHtml={customEditorHtml}
+								opacity={theme.user.editorOpacity}
 								onregister={(api) => aceApis.set(tab.id, api)}
 							/>
 						</div>
@@ -650,7 +651,7 @@
 		position: relative;
 		flex: 1;
 		min-height: 0;
-		background: var(--tab-color);
+		background: transparent;
 	}
 	.editor-slot {
 		position: absolute;

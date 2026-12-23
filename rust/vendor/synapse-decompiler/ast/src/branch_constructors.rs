@@ -270,3 +270,275 @@ fn field_parts<'a>(statement: &'a Statement, object: &RcLocal) -> Option<(&'a RV
         .then_some((index.right.as_ref(), &assign.right[0]))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Call, Closure, Function, Global, Index, Literal, Return, Table, Upvalue};
+    use by_address::ByAddress;
+    use parking_lot::Mutex;
+    use triomphe::Arc;
+
+    fn local(name: &str) -> RcLocal { RcLocal::new(Local::new(Some(name.into()))) }
+    fn string(text: &str) -> RValue { Literal::String(text.as_bytes().to_vec()).into() }
+    fn call(name: &str, args: Vec<RValue>) -> RValue {
+        Call::new(Global(name.as_bytes().to_vec()).into(), args).into()
+    }
+    fn decl(local: &RcLocal, value: RValue) -> Statement {
+        let mut assign = Assign::new(vec![local.clone().into()], vec![value]);
+        assign.prefix = true;
+        assign.into()
+    }
+    fn write(object: &RcLocal, key: RValue, value: RValue) -> Statement {
+        Assign::new(vec![Index::new(object.clone().into(), key).into()], vec![value]).into()
+    }
+    fn diamond(object: &RcLocal, key: RValue, condition: RValue) -> Statement {
+        If::new(condition,
+            Block(vec![write(object, key.clone(), call("make", vec![Literal::Boolean(true).into()]))]),
+            Block(vec![write(object, key, call("make", vec![Literal::Boolean(false).into()]))]),
+        ).into()
+    }
+    fn sample(object: &RcLocal) -> Block {
+        Block(vec![
+            decl(object, Table::new(vec![(Some(string("Name")), string("Panel"))]).into()),
+            diamond(object, string("Value"), call("condition", vec![])),
+            Return::new(vec![object.clone().into()]).into(),
+        ])
+    }
+    fn captured(local: &RcLocal) -> RValue {
+        Closure { node_origin: Default::default(), function: ByAddress(Arc::new(Mutex::new(Function::default()))),
+            upvalues: vec![Upvalue::Ref(local.clone())] }.into()
+    }
+
+    #[test]
+    fn keeps_branches_and_scalar_results_and_rebuilds_following_fields() {
+        let object = local("props");
+        let mut body = sample(&object);
+        body.0.insert(2, write(&object, string("Children"), Table::new(vec![(None, call("child", vec![]))]).into()));
+        let report = rebuild_branch_constructors(&mut body);
+        assert_eq!(report.rebuilt_regions, 1);
+        assert_eq!(report.introduced_locals, 1);
+        assert!(matches!(body.0[1], Statement::If(_)));
+        let fresh = body.0[0].as_assign().unwrap().left[0].as_local().unwrap();
+        assert!(!fresh.has_source_binding());
+        assert_eq!(report.introduced_bindings.records.len(), 1);
+        assert_eq!(report.introduced_bindings.records[0].binding_id, format!("b{}", fresh.stable_id()));
+        assert!(matches!(report.introduced_bindings.records[0].role, Role::ConstructorPropertyValue));
+        assert_eq!(report.folded_following_fields, 1);
+        let text = body.to_string();
+        assert!(text.contains("if condition() then"));
+        assert!(text.contains("Value = v1"));
+        assert!(text.contains("Children = { child() }"));
+        assert!(text.find("make(false)").unwrap() < text.find("Name = \"Panel\"").unwrap());
+        assert_eq!(rebuild_branch_constructors(&mut body).rebuilt_regions, 0);
+    }
+
+    #[test]
+    fn sequential_diamonds_reuse_only_proven_inert_initializer_reads() {
+        let object = local("props");
+        let mut body = sample(&object);
+        body.0.insert(2, diamond(&object, string("Second"), call("other", vec![])));
+        let report = rebuild_branch_constructors(&mut body);
+        assert_eq!(report.rebuilt_regions, 2);
+        assert_eq!(body.0.len(), 6);
+        assert!(body.0[4].as_assign().unwrap().right[0].as_table().unwrap().0.len() == 3);
+    }
+
+    #[test]
+    fn refuses_invalid_initializer_open_tail_and_dynamic_branch_keys() {
+        for kind in 0..5 {
+            let object = local("props");
+            let mut body = sample(&object);
+            match kind {
+                0 => body.0[0].as_assign_mut().unwrap().right[0].as_table_mut().unwrap().0 = vec![(None, call("initial", vec![]))],
+                1 => body.0[0].as_assign_mut().unwrap().right[0].as_table_mut().unwrap().0[0].0 = Some(Literal::Nil.into()),
+                2 => body.0[1] = diamond(&object, Literal::Number(f64::NAN).into(), call("condition", vec![])),
+                3 => body.0[1] = diamond(&object, local("key").into(), call("condition", vec![])),
+                _ => body.0[1] = diamond(&object, string("Value"), call("observe", vec![object.clone().into()])),
+            }
+            let before = body.to_string();
+            let report = rebuild_branch_constructors(&mut body);
+            assert_eq!(report.rebuilt_regions, 0);
+            assert_eq!(report.refused_regions.values().sum::<usize>(), 1);
+            assert_eq!(before, body.to_string());
+        }
+    }
+
+    #[test]
+    fn captures_in_assignment_addresses_protect_table_and_initializer() {
+        for capture_table in [true, false] {
+            let object = local("props");
+            let input = local("input");
+            let mut body = sample(&object);
+            if !capture_table {
+                body.0[0].as_assign_mut().unwrap().right[0].as_table_mut().unwrap().0[0].1 = input.clone().into();
+                body.0.insert(0, decl(&input, Literal::Number(1.0).into()));
+            }
+            // This closure exists only in an LHS address, not an assignment RHS.
+            body.0.insert(body.0.len() - 1, Assign::new(vec![Index::new(
+                Call::new(captured(if capture_table { &object } else { &input }), vec![]).into(), string("X")
+            ).into()], vec![Literal::Nil.into()]).into());
+            let before = body.to_string();
+            let report = rebuild_branch_constructors(&mut body);
+            if capture_table {
+                assert_eq!(report.rebuilt_regions, 0);
+                assert_eq!(before, body.to_string());
+                assert!(report.refused_regions.contains_key("captured_table"));
+            } else {
+                assert_eq!(report.rebuilt_regions, 1);
+                assert_eq!(report.initializer_snapshots, 1);
+                // Freeze the captured read before condition() can change it.
+                assert!(body.0[1].to_string().contains("= input"));
+            }
+        }
+    }
+
+    #[test]
+    fn snapshots_initial_effects_before_the_condition_in_original_order() {
+        let object = local("props");
+        let mut body = sample(&object);
+        body.0[0].as_assign_mut().unwrap().right[0] = Table::new(vec![
+            (Some(string("First")), call("first", vec![])),
+            (Some(string("Second")), call("second", vec![])),
+        ]).into();
+        let report = rebuild_branch_constructors(&mut body);
+        assert_eq!(report.rebuilt_regions, 1);
+        assert_eq!(report.initializer_snapshots, 2);
+        assert_eq!(report.introduced_locals, 3);
+        assert_eq!(report.introduced_bindings.records.len(), 3);
+        assert!(report.introduced_bindings.records[1..].iter().all(|r|
+            matches!(r.role, Role::ConstructorInitializerSnapshot)));
+        assert_eq!(body.0[0].to_string(), "local v2 = first()");
+        assert_eq!(body.0[1].to_string(), "local v3 = second()");
+        assert!(matches!(body.0[3], Statement::If(_)));
+        assert_eq!(rebuild_branch_constructors(&mut body).rebuilt_regions, 0);
+    }
+
+    #[test]
+    fn reserves_names_and_does_not_mutate_shared_arm_blocks() {
+        let object = local("props");
+        let mut body = sample(&object);
+        let shared = body.0[1].as_if().unwrap().then_block.clone();
+        let before = shared.lock().to_string();
+        body.0.push(Call::new(Global(b"v1".to_vec()).into(), vec![]).into());
+        let report = rebuild_branch_constructors(&mut body);
+        assert_eq!(report.rebuilt_regions, 1);
+        assert_eq!(before, shared.lock().to_string());
+        assert_eq!(body.0[0].to_string(), "local v2");
+    }
+
+    #[test]
+    fn local_and_register_budgets_include_unused_parameters_and_opaque_lowering() {
+        for kind in 0..3 {
+            let object = local("props");
+            let mut function = Function::default();
+            function.parameters = (0..if kind == 0 { 191 } else { 180 })
+                .map(|i| local(&format!("p{i}"))).collect();
+            function.body = sample(&object);
+            if kind == 1 {
+                function.body.0.push(Call::new(Global(b"wide".to_vec()).into(),
+                    (0..80).map(|_| Literal::Nil.into()).collect()).into());
+            } else if kind == 2 {
+                function.body.0.push(crate::SetList::new(object, 1, vec![], None).into());
+            }
+            let mut body = Block(vec![Return::new(vec![Closure {
+                node_origin: Default::default(),
+                function: ByAddress(Arc::new(Mutex::new(function))), upvalues: vec![],
+            }.into()]).into()]);
+            let before = body.to_string();
+            let report = rebuild_branch_constructors(&mut body);
+            assert_eq!(report.refused_regions.get("local_or_register_budget"), Some(&1));
+            assert_eq!(before, body.to_string());
+        }
+    }
+
+    #[test]
+    fn tree_budget_refusal_is_atomic() {
+        let object = local("props");
+        let mut body = sample(&object);
+        let mut deep = Literal::Nil.into();
+        for _ in 0..140 { deep = crate::Unary::new(deep, crate::UnaryOperation::Not).into(); }
+        body.0.push(Return::new(vec![deep]).into());
+        let before = body.to_string();
+        let report = rebuild_branch_constructors(&mut body);
+        assert!(report.budget_exhausted);
+        assert_eq!(report.rebuilt_regions, 0);
+        assert_eq!(body.to_string(), before);
+    }
+
+    #[test]
+    fn recorded_table_declarations_keep_their_original_source_structure() {
+        let object = local("props");
+        object.0.lock().add_source_binding(crate::SourceBinding {
+            name: "props".into(),
+            origin: crate::BindingOrigin::DebugLocal { prototype: 0, register: 0, start_pc: 1, end_pc: 30 },
+        });
+        let mut body = sample(&object);
+        let before = body.to_string();
+        let report = rebuild_branch_constructors(&mut body);
+        assert_eq!(report.refused_regions.get("recorded_table_binding"), Some(&1));
+        assert_eq!(body.to_string(), before);
+    }
+
+    #[test]
+    fn snapshot_budget_is_checked_before_any_statement_changes() {
+        let object = local("props");
+        let mut function = Function::default();
+        function.parameters = (0..190).map(|i| local(&format!("p{i}"))).collect();
+        function.body = sample(&object);
+        function.body.0[0].as_assign_mut().unwrap().right[0] = Table::new(vec![
+            (Some(string("First")), call("first", vec![])),
+            (Some(string("Second")), call("second", vec![])),
+        ]).into();
+        let mut body = Block(vec![Return::new(vec![Closure {
+            node_origin: Default::default(),
+            function: ByAddress(Arc::new(Mutex::new(function))), upvalues: vec![],
+        }.into()]).into()]);
+        let before = body.to_string();
+        let report = rebuild_branch_constructors(&mut body);
+        assert_eq!(report.refused_regions.get("local_or_register_budget"), Some(&1));
+        assert_eq!(report.introduced_locals, 0);
+        assert!(report.introduced_bindings.records.is_empty());
+        assert_eq!(body.to_string(), before);
+    }
+
+    #[test]
+    fn whole_tree_region_budget_keeps_remaining_regions_untouched() {
+        let mut fields = Vec::new();
+        for _ in 0..=REGION_LIMIT {
+            let object = local("props");
+            let mut function = Function::default();
+            function.body = sample(&object);
+            fields.push((None, Closure {
+                node_origin: Default::default(),
+                function: ByAddress(Arc::new(Mutex::new(function))), upvalues: vec![],
+            }.into()));
+        }
+        let mut body = Block(vec![Return::new(vec![Table::new(fields).into()]).into()]);
+        let report = rebuild_branch_constructors(&mut body);
+        assert_eq!(report.rebuilt_regions, REGION_LIMIT);
+        assert_eq!(report.refused_regions.get("region_budget"), Some(&1));
+        assert!(report.budget_exhausted);
+    }
+
+    #[test]
+    fn callback_tables_keep_field_context_instead_of_weak_helper_aliases() {
+        for in_property in [false, true] {
+            let object = local("Number");
+            let mut body = sample(&object);
+            let handler: RValue = Closure {
+                node_origin: Default::default(),
+                function: ByAddress(Arc::new(Mutex::new(Function::default()))), upvalues: vec![],
+            }.into();
+            if in_property {
+                body.0[1].as_if_mut().unwrap().then_block.lock().0[0].as_assign_mut().unwrap().right[0] = handler;
+            } else {
+                body.0[0].as_assign_mut().unwrap().right[0].as_table_mut().unwrap().0[0].1 = handler;
+            }
+            let before = body.to_string();
+            let report = rebuild_branch_constructors(&mut body);
+            assert_eq!(report.rebuilt_regions, 0);
+            assert_eq!(report.refused_regions.get(if in_property { "callback_property_layout" } else { "callback_initializer_layout" }), Some(&1));
+            assert_eq!(body.to_string(), before);
+        }
+    }
+}

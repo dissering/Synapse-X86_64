@@ -5,18 +5,38 @@
 //! outer-loop break is its final statement becomes `repeat ... until`. It never
 //! negates or reduces a condition.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 use crate::{
-    deinline::rvalue_exact_eq, flatten_guards::block_size, BinaryOperation, Block, Global, If,
+    deinline::rvalue_exact_eq, flatten_guards::block_size, functions::Marked, BinaryOperation, Block, Global, If,
     Index, LValue, Literal, NumericFor, RValue, RcLocal, Repeat, Statement,
     Traverse, Unary, UnaryOperation,
 };
 
 pub fn canonicalize_branches(block: &mut Block) {
     crate::factor_common_tails::unshare_blocks(block);
+    let marked = crate::functions::marked(block, holds_candidate);
+    if marked.is_empty() {
+        return;
+    }
     let facts = FunctionFacts::collect(block, &[], Vec::new());
-    canonicalize_block(block, &facts, 0);
+    canonicalize_block(block, &facts, 0, &marked, marked.body().inner);
+}
+
+/// Whether some block has the shape a rewrite of `canonicalize_block` starts with.
+fn holds_candidate(block: &Block) -> bool {
+    let equality = |statement: &Statement| matches!(statement, Statement::If(node)
+        if matches!(&node.condition, RValue::Binary(condition) if condition.operation == BinaryOperation::Equal));
+    let nested = |statement: &Statement| matches!(statement, Statement::If(outer)
+        if matches!(outer.then_block.lock().0.as_slice(), [Statement::If(_)]) && outer.else_block.lock().0.is_empty());
+    let mut found = block.0.windows(2).any(|pair| equality(&pair[0]) && equality(&pair[1]) || is_elseif(&pair[0], &pair[1]))
+        || block.0.iter().any(|statement| nested(statement)
+            || matches!(statement, Statement::While(node) if is_true(&node.condition)))
+        || holds_index_pair(block);
+    for statement in &block.0 {
+        crate::functions::child_blocks(statement, &mut |child| found = found || holds_candidate(child));
+    }
+    found
 }
 
 struct FunctionFacts {
@@ -78,19 +98,22 @@ fn collect_declared_locals(block: &Block, declared: &mut FxHashSet<RcLocal>) {
 
 /// `live`: the registers the function holds around `block` (its parameters,
 /// the locals enclosing blocks declare, enclosing loops' own registers).
-fn canonicalize_block(block: &mut Block, facts: &FunctionFacts, live: usize) {
+fn canonicalize_block(block: &mut Block, facts: &FunctionFacts, live: usize, marked: &Marked, inner: bool) {
     let mut live = live;
     for statement in &mut block.0 {
         let mut functions = Vec::new();
-        crate::deinline::visit_stmt_rvalues_mut(statement, &mut |value| {
-            collect_functions(value, &mut functions);
-            true
-        });
+        if inner {
+            crate::deinline::visit_stmt_rvalues_mut(statement, &mut |value| {
+                collect_functions(value, &mut functions);
+                true
+            });
+        }
         for (function, upvalues) in functions {
+            let Some(mark) = marked.get(&function.0) else { continue };
             let mut function = function.lock();
             let nested_facts = FunctionFacts::collect(&function.body, &function.parameters, upvalues);
             let parameters = function.parameters.len();
-            canonicalize_block(&mut function.body, &nested_facts, parameters);
+            canonicalize_block(&mut function.body, &nested_facts, parameters, marked, mark.inner);
         }
 
         // A numeric loop holds three hidden registers (and its counter, when
@@ -98,14 +121,15 @@ fn canonicalize_block(block: &mut Block, facts: &FunctionFacts, live: usize) {
         // two variables.
         match statement {
             Statement::If(node) => {
-                canonicalize_block(&mut node.then_block.lock(), facts, live);
-                canonicalize_block(&mut node.else_block.lock(), facts, live);
+                canonicalize_block(&mut node.then_block.lock(), facts, live, marked, inner);
+                canonicalize_block(&mut node.else_block.lock(), facts, live, marked, inner);
             }
-            Statement::While(node) => canonicalize_block(&mut node.block.lock(), facts, live),
-            Statement::Repeat(node) => canonicalize_block(&mut node.block.lock(), facts, live),
-            Statement::NumericFor(node) => canonicalize_block(&mut node.block.lock(), facts, live + 4),
+            Statement::While(node) => canonicalize_block(&mut node.block.lock(), facts, live, marked, inner),
+            Statement::Repeat(node) => canonicalize_block(&mut node.block.lock(), facts, live, marked, inner),
+            Statement::NumericFor(node) => canonicalize_block(&mut node.block.lock(), facts, live + 4, marked, inner),
             Statement::GenericFor(node) => {
-                canonicalize_block(&mut node.block.lock(), facts, live + 3 + node.res_locals.len().max(2))
+                let live = live + 3 + node.res_locals.len().max(2);
+                canonicalize_block(&mut node.block.lock(), facts, live, marked, inner)
             }
             Statement::Assign(assign) if assign.prefix => live += assign.left.len(),
             _ => {}
@@ -115,6 +139,7 @@ fn canonicalize_block(block: &mut Block, facts: &FunctionFacts, live: usize) {
     }
     recover_parent_walks(block, facts);
     reroll_two_index_blocks(block, live, &facts.upvalues);
+    chain_elseifs(&mut block.0);
     chain_adjacent_return_ifs(&mut block.0);
     merge_nested_conjunct_ifs(&mut block.0);
 }
@@ -282,10 +307,7 @@ fn reroll_two_index_blocks_impl<const PREFILTER: bool>(block: &mut Block, live: 
     // map nor the reserved-name census can affect any rewrite. This precheck
     // borrows syntax only and retains no local or shared-block owners.
     if PREFILTER {
-        let candidate = block.0.windows(4).any(|window| {
-            indexed_local_declaration(&window[0]).is_some_and(|(_, _, index)| index == 1)
-                && indexed_local_declaration(&window[2]).is_some_and(|(_, _, index)| index == 2)
-        });
+        let candidate = holds_index_pair(block);
         crate::telemetry::count(if candidate { "canonicalize_reroll_census_required" }
             else { "canonicalize_reroll_census_skipped" }, 1);
         if !candidate { return; }
@@ -335,10 +357,17 @@ fn reroll_two_index_blocks_impl<const PREFILTER: bool>(block: &mut Block, live: 
     }
 }
 
+fn holds_index_pair(block: &Block) -> bool {
+    block.0.windows(4).any(|window| {
+        indexed_local_declaration(&window[0]).is_some_and(|(_, _, index)| index == 1)
+            && indexed_local_declaration(&window[2]).is_some_and(|(_, _, index)| index == 2)
+    })
+}
+
 fn reroll_pair_candidate(
     block: &Block,
     index: usize,
-    usage: &FxHashMap<RcLocal, crate::inline_temps::Usage>,
+    usage: &crate::inline_temps::Usages,
 ) -> Option<(RcLocal, RValue)> {
     let (first_local, first_base, first_index) = indexed_local_declaration(&block.0[index])?;
     let (second_local, second_base, second_index) = indexed_local_declaration(&block.0[index + 2])?;
@@ -399,7 +428,7 @@ fn indexed_local_declaration(statement: &Statement) -> Option<(&RcLocal, &RValue
 fn local_is_confined(
     region: &[Statement],
     local: &RcLocal,
-    usage: &FxHashMap<RcLocal, crate::inline_temps::Usage>,
+    usage: &crate::inline_temps::Usages,
 ) -> bool {
     let Some(whole) = usage.get(local) else {
         return false;
@@ -467,6 +496,28 @@ fn contains_goto_or_label(block: &Block) -> bool {
     })
 }
 
+/// `if c then ... return end` and the `if` the source has as its `elseif`.
+fn is_elseif(first: &Statement, next: &Statement) -> bool {
+    let (Statement::If(guard), Statement::If(branch)) = (first, next) else { return false };
+    !guard.is_scope() && !branch.is_scope()
+        && guard.else_block.lock().is_empty()
+        && ends_in_return(&guard.then_block.lock())
+        && crate::source_lines::continues(first, next)
+        && !contains_goto_or_label(&guard.then_block.lock())
+        && !contains_goto_or_label(&branch.then_block.lock())
+        && !contains_goto_or_label(&branch.else_block.lock())
+}
+
+fn chain_elseifs(statements: &mut Vec<Statement>) {
+    for index in (1..statements.len()).rev() {
+        if is_elseif(&statements[index - 1], &statements[index]) {
+            let chained = statements.remove(index);
+            let Statement::If(guard) = &statements[index - 1] else { unreachable!() };
+            guard.else_block.lock().0.push(chained);
+        }
+    }
+}
+
 /// Adjacent `if scrutinee == CONST then ... return end` arms become one
 /// `if/elseif` chain. Requiring the same pure scrutinee and distinct literal
 /// constants prevents unrelated early-return guards from being nested merely
@@ -480,6 +531,9 @@ fn chain_adjacent_return_ifs(statements: &mut Vec<Statement>) {
         };
         let mut constants = vec![first_constant];
         let mut end = index + 1;
+        // Where a line fits between every two arms, `end` then `if` and a blank
+        // line then `elseif` look the same: a long dispatch reads as one chain.
+        let mut spaced = None;
         while end < statements.len() {
             let Some((next_scrutinee, next_constant)) = return_arm_discriminator(&statements[end])
             else {
@@ -492,9 +546,14 @@ fn chain_adjacent_return_ifs(statements: &mut Vec<Statement>) {
             {
                 break;
             }
+            if crate::source_lines::ended_before(&statements[end - 1], &statements[end]) {
+                if !crate::source_lines::leaves_one_line(&statements[end - 1], &statements[end]) { break; }
+                spaced.get_or_insert(end);
+            }
             constants.push(next_constant);
             end += 1;
         }
+        if let Some(first) = spaced && end - index < 4 { end = first; }
 
         if end == index + 1 {
             index += 1;
@@ -513,6 +572,12 @@ fn chain_adjacent_return_ifs(statements: &mut Vec<Statement>) {
         statements.insert(index, chain);
         index += 1;
     }
+}
+
+/// Two arms of one chain that compares a value with constants.
+pub(crate) fn same_dispatch(first: &Statement, next: &Statement) -> bool {
+    matches!((return_arm_discriminator(first), return_arm_discriminator(next)),
+        (Some((a, _)), Some((b, _))) if rvalue_exact_eq(&a, &b))
 }
 
 fn return_arm_discriminator(statement: &Statement) -> Option<(RValue, RValue)> {
@@ -650,3 +715,457 @@ fn reroll_terminal_while(statement: &mut Statement) {
     *statement = Statement::Repeat(Repeat::new(condition, Block(statements)));
 }
 
+#[cfg(test)]
+mod tests {
+    use by_address::ByAddress;
+    use parking_lot::Mutex;
+    use triomphe::Arc;
+
+    use super::canonicalize_branches;
+    use crate::{
+        Assign, Binary, BinaryOperation, Block, Break, Call, Closure, Function, Global, If, Index,
+        LValue, Literal, Local, RValue, RcLocal, Repeat, Return, Statement, Upvalue, While,
+    };
+
+    fn global(name: &str) -> RValue {
+        RValue::Global(Global::from(name))
+    }
+
+    fn call(name: &str) -> Statement {
+        Statement::Call(Call::new(global(name), vec![]))
+    }
+
+    #[test]
+    fn merges_nested_else_less_ifs_into_conjunction() {
+        let inner = Statement::If(If::new(
+            global("b"),
+            Block(vec![call("body")]),
+            Block(vec![]),
+        ));
+        let outer = Statement::If(If::new(global("a"), Block(vec![inner]), Block(vec![])));
+        let mut block = Block(vec![outer]);
+        canonicalize_branches(&mut block);
+        let Statement::If(node) = &block.0[0] else {
+            panic!()
+        };
+        assert_eq!(node.condition.to_string(), "a and b");
+        assert_eq!(node.then_block.lock().0.len(), 1);
+        // an else arm on either level blocks the merge
+        let inner = Statement::If(If::new(
+            global("b"),
+            Block(vec![call("body")]),
+            Block(vec![call("other")]),
+        ));
+        let mut block = Block(vec![Statement::If(If::new(
+            global("a"),
+            Block(vec![inner]),
+            Block(vec![]),
+        ))]);
+        canonicalize_branches(&mut block);
+        let Statement::If(node) = &block.0[0] else {
+            panic!()
+        };
+        assert_eq!(node.condition.to_string(), "a");
+    }
+
+    fn task_wait() -> Statement {
+        Statement::Call(Call::new(
+            RValue::Index(Index::new(
+                global("task"),
+                RValue::Literal(Literal::String(b"wait".to_vec())),
+            )),
+            vec![RValue::Literal(Literal::Number(1.0))],
+        ))
+    }
+
+    fn indexed_declaration(local: &RcLocal, collection: &RcLocal, index: f64) -> Statement {
+        let mut assignment = Assign::new(
+            vec![LValue::Local(local.clone())],
+            vec![RValue::Index(Index::new(
+                RValue::Local(collection.clone()),
+                RValue::Literal(Literal::Number(index)),
+            ))],
+        );
+        assignment.prefix = true;
+        assignment.into()
+    }
+
+    fn return_local_if_truthy(local: &RcLocal) -> Statement {
+        If::new(
+            RValue::Local(local.clone()),
+            Block(vec![Return::new(vec![RValue::Local(local.clone())]).into()]),
+            Block::default(),
+        )
+        .into()
+    }
+
+    fn assign_local(local: &RcLocal, value: RValue) -> Statement {
+        Assign::new(vec![LValue::Local(local.clone())], vec![value]).into()
+    }
+
+    fn declare_local(local: &RcLocal, value: RValue) -> Statement {
+        let mut assignment = Assign::new(vec![LValue::Local(local.clone())], vec![value]);
+        assignment.prefix = true;
+        assignment.into()
+    }
+
+    fn ancestor_flag_walk(parent: &RcLocal, found: RValue, flag: &RcLocal) -> Statement {
+        let failure = If::new(
+            crate::Unary::new(RValue::Local(parent.clone()), crate::UnaryOperation::Not).into(),
+            Block(vec![
+                assign_local(flag, RValue::Literal(Literal::Boolean(false))),
+                Break {}.into(),
+            ]),
+            Block::default(),
+        )
+        .into();
+        let success = If::new(
+            found,
+            Block(vec![
+                assign_local(flag, RValue::Literal(Literal::Boolean(true))),
+                Break {}.into(),
+            ]),
+            Block::default(),
+        )
+        .into();
+        let advance = Assign::new(
+            vec![LValue::Local(parent.clone())],
+            vec![RValue::Index(Index::new(
+                RValue::Local(parent.clone()),
+                RValue::Literal(Literal::String(b"Parent".to_vec())),
+            ))],
+        )
+        .into();
+        While::new(
+            RValue::Literal(Literal::Boolean(true)),
+            Block(vec![failure, success, advance]),
+        )
+        .into()
+    }
+
+    fn return_if(scrutinee: &RcLocal, condition: &str, body: &str) -> Statement {
+        Statement::If(If::new(
+            Binary::new(
+                RValue::Local(scrutinee.clone()),
+                RValue::Literal(Literal::String(condition.as_bytes().to_vec())),
+                BinaryOperation::Equal,
+            )
+            .into(),
+            Block(vec![call(body), Statement::Return(Return::default())]),
+            Block::default(),
+        ))
+    }
+
+    #[test]
+    fn adjacent_return_ifs_become_elseif_chain() {
+        let time_of_day = RcLocal::new(Local::new(Some("timeOfDay".into())));
+        let mut block = Block(vec![
+            return_if(&time_of_day, "Day", "day"),
+            return_if(&time_of_day, "Night", "night"),
+            call("fallback"),
+        ]);
+        canonicalize_branches(&mut block);
+        let output = block.to_string();
+        assert!(
+            output.contains("elseif timeOfDay == \"Night\" then"),
+            "{output}"
+        );
+        assert!(output.ends_with("fallback()"), "{output}");
+    }
+
+    #[test]
+    fn unrelated_return_guards_stay_separate() {
+        let mut block = Block(vec![
+            Statement::If(If::new(
+                global("invalidInput"),
+                Block(vec![Statement::Return(Return::default())]),
+                Block::default(),
+            )),
+            Statement::If(If::new(
+                global("notReady"),
+                Block(vec![Statement::Return(Return::default())]),
+                Block::default(),
+            )),
+        ]);
+
+        canonicalize_branches(&mut block);
+
+        assert_eq!(block.0.len(), 2, "unrelated guards must not become elseif");
+    }
+
+    #[test]
+    fn two_consecutive_index_copies_reroll_to_numeric_for() {
+        let players = RcLocal::new(Local::new(Some("players".into())));
+        let first = RcLocal::new(Local::new(Some("v5".into())));
+        let second = RcLocal::new(Local::new(Some("v6".into())));
+        let mut block = Block(vec![
+            indexed_declaration(&first, &players, 1.0),
+            return_local_if_truthy(&first),
+            indexed_declaration(&second, &players, 2.0),
+            return_local_if_truthy(&second),
+            call("fallback"),
+        ]);
+
+        canonicalize_branches(&mut block);
+
+        assert!(matches!(&block.0[0], Statement::NumericFor(_)));
+        let output = block.to_string();
+        assert!(output.contains("for i = 1, 2 do"), "{output}");
+        assert!(output.contains("local player = players[i]"), "{output}");
+        assert!(output.ends_with("fallback()"), "{output}");
+    }
+
+    #[test]
+    fn reroll_census_gate_matches_unconditional_legacy_collection() {
+        use crate::Traverse;
+        type OriginView = Option<(Vec<crate::node_origins::Input>, bool, bool, Option<&'static str>, bool)>;
+        fn origins(block: &Block, out: &mut Vec<OriginView>) {
+            let mut record = |origin: Option<&crate::node_origins::Origin>| {
+                out.push(origin.and_then(|origin| origin.0.as_ref()).map(|data| (
+                    data.inputs.iter().map(|input| (**input).clone()).collect(), data.inlined,
+                    data.cloned, data.synthesized, data.incomplete,
+                )));
+            };
+            for statement in &block.0 {
+                record(crate::node_origins::statement(statement));
+                statement.traverse_rvalues_ref(&mut |value| record(crate::node_origins::value(value)));
+            }
+            for statement in &block.0 {
+                match statement {
+                    Statement::If(branch) => {
+                        origins(&branch.then_block.lock(), out);
+                        origins(&branch.else_block.lock(), out);
+                    }
+                    Statement::NumericFor(node) => origins(&node.block.lock(), out),
+                    _ => {}
+                }
+            }
+        }
+        for mode in 0..9 {
+            for offset in [0, 1, 8, 32] {
+                let players = RcLocal::new(Local::new(Some("players".into())));
+                let first = RcLocal::new(Local::new(Some("v5".into())));
+                let second = RcLocal::new(Local::new(Some("v6".into())));
+                let other = RcLocal::new(Local::new(Some("others".into())));
+                let locals = [&players, &first, &second, &other];
+                first.0.lock().add_source_binding(crate::SourceBinding {
+                    origin: crate::BindingOrigin::DebugLocal { prototype: 0, register: 0, start_pc: 0, end_pc: 10 },
+                    name: "element".into(),
+                });
+                let mut source = Block((0..offset).map(|_| call("prefix")).collect());
+                source.0.extend([
+                    indexed_declaration(&first, &players, if mode == 1 { 2.0 } else { 1.0 }),
+                    return_local_if_truthy(&first),
+                    indexed_declaration(&second, if mode == 5 { &other } else { &players },
+                        if mode == 2 { 3.0 } else { 2.0 }),
+                    return_local_if_truthy(&second),
+                ]);
+                if mode == 3 { source[offset].as_assign_mut().unwrap().prefix = false; }
+                if mode == 4 { source[offset + 2].as_assign_mut().unwrap().parallel = true; }
+                if mode == 6 { source.push(Return::new(vec![first.clone().into()]).into()); }
+                if mode == 7 {
+                    source.push(Call::new(global("capture"), vec![Closure {
+                        node_origin: Default::default(), upvalues: vec![Upvalue::Ref(first.clone())],
+                        function: ByAddress(Arc::new(Mutex::new(Function::default()))),
+                    }.into()]).into());
+                }
+                if mode == 8 {
+                    source[offset] = call("no_index");
+                    source[offset + 2] = call("no_index");
+                }
+                for (index, statement) in source.iter_mut().enumerate() {
+                    if let Some(origin) = crate::node_origins::statement_mut(statement) {
+                        *origin = crate::node_origins::Origin::input(crate::node_origins::Input {
+                            function: "reroll-gate-oracle".into(), block: 0, statement: index, value: None,
+                        });
+                    }
+                }
+                let mut expected = crate::simplify_gotos::deep_clone_block(&source);
+                let mut actual = crate::simplify_gotos::deep_clone_block(&source);
+                let metadata: Vec<_> = locals.iter().map(|local| local.0.lock().clone()).collect();
+                let start = crate::current_local_id();
+                super::reroll_two_index_blocks_impl::<false>(&mut expected, 0, &[]);
+                let minted = crate::current_local_id() - start;
+                let expected_text = expected.to_string();
+                let expected_metadata: Vec<_> = locals.iter().map(|local| local.0.lock().clone()).collect();
+                for (local, saved) in locals.iter().zip(&metadata) { *local.0.lock() = saved.clone(); }
+                let start = crate::current_local_id();
+                super::reroll_two_index_blocks(&mut actual, 0, &[]);
+                assert_eq!(crate::current_local_id() - start, minted);
+                assert_eq!(actual.to_string(), expected_text, "mode={mode}, offset={offset}");
+                assert_eq!(locals.iter().map(|local| local.0.lock().clone()).collect::<Vec<_>>(), expected_metadata);
+                let mut actual_origins = Vec::new(); let mut expected_origins = Vec::new();
+                origins(&actual, &mut actual_origins); origins(&expected, &mut expected_origins);
+                assert_eq!(actual_origins, expected_origins);
+                assert_eq!(minted, u64::from(mode == 0), "positive fixture must exercise the unchanged candidate path");
+            }
+        }
+    }
+
+    #[test]
+    fn index_copy_reroll_refuses_loop_control_retargeting() {
+        let players = RcLocal::new(Local::new(Some("players".into())));
+        let first = RcLocal::new(Local::new(Some("v5".into())));
+        let second = RcLocal::new(Local::new(Some("v6".into())));
+        let break_if = |local: &RcLocal| {
+            If::new(
+                RValue::Local(local.clone()),
+                Block(vec![Break {}.into()]),
+                Block::default(),
+            )
+            .into()
+        };
+        let mut block = Block(vec![
+            indexed_declaration(&first, &players, 1.0),
+            break_if(&first),
+            indexed_declaration(&second, &players, 2.0),
+            break_if(&second),
+        ]);
+
+        canonicalize_branches(&mut block);
+
+        assert_eq!(block.0.len(), 4);
+    }
+
+    #[test]
+    fn ancestor_flag_walk_recovers_while_cursor_shape() {
+        let parent = RcLocal::new(Local::new(Some("parent".into())));
+        let found = RcLocal::new(Local::new(Some("found".into())));
+        let flag = RcLocal::new(Local::new(Some("isInside".into())));
+        let mut block = Block(vec![
+            declare_local(&parent, global("startParent")),
+            ancestor_flag_walk(&parent, RValue::Local(found), &flag),
+        ]);
+
+        canonicalize_branches(&mut block);
+
+        assert_eq!(block.0.len(), 3);
+        let Statement::While(walk) = &block.0[1] else {
+            panic!("expected while")
+        };
+        assert!(matches!(&walk.condition, RValue::Local(local) if local == &parent));
+        assert_eq!(walk.block.lock().0.len(), 2);
+        let Statement::If(exhausted) = &block.0[2] else {
+            panic!("expected exhaustion assignment")
+        };
+        assert!(matches!(&exhausted.condition,
+            RValue::Unary(unary)
+                if unary.operation == crate::UnaryOperation::Not
+                    && matches!(&*unary.value, RValue::Local(local) if local == &parent)));
+    }
+
+    #[test]
+    fn ancestor_flag_walk_refuses_captured_cursor() {
+        let parent = RcLocal::new(Local::new(Some("parent".into())));
+        let found = RcLocal::new(Local::new(Some("found".into())));
+        let flag = RcLocal::new(Local::new(Some("isInside".into())));
+        let mut block = Block(vec![
+            declare_local(&parent, global("startParent")),
+            declare_local(
+                &found,
+                RValue::Closure(Closure {
+                    node_origin: Default::default(),
+                    function: ByAddress(Arc::new(Mutex::new(Function::default()))),
+                    upvalues: vec![Upvalue::Ref(parent.clone())],
+                }),
+            ),
+            ancestor_flag_walk(
+                &parent,
+                RValue::Call(Call::new(RValue::Local(found), vec![])),
+                &flag,
+            ),
+        ]);
+
+        canonicalize_branches(&mut block);
+
+        assert_eq!(block.0.len(), 3);
+        let Statement::While(walk) = &block.0[2] else {
+            panic!("captured cursor walk must remain a while")
+        };
+        assert!(matches!(
+            &walk.condition,
+            RValue::Literal(Literal::Boolean(true))
+        ));
+        assert_eq!(walk.block.lock().0.len(), 3);
+    }
+
+    #[test]
+    fn terminal_break_while_becomes_repeat() {
+        let guard = Statement::If(If::new(
+            global("done"),
+            Block(vec![Statement::Break(Break {})]),
+            Block::default(),
+        ));
+        let mut block = Block(vec![Statement::While(While::new(
+            RValue::Literal(Literal::Boolean(true)),
+            Block(vec![call("step"), guard]),
+        ))]);
+        canonicalize_branches(&mut block);
+        assert!(matches!(block.0[0], Statement::Repeat(Repeat { .. })));
+        assert_eq!(block.to_string(), "repeat\n\tstep()\nuntil done");
+    }
+
+    #[test]
+    fn other_outer_break_refuses_repeat_reroll() {
+        let inner_break = Statement::If(If::new(
+            global("abort"),
+            Block(vec![Statement::Break(Break {})]),
+            Block::default(),
+        ));
+        let final_break = Statement::If(If::new(
+            global("done"),
+            Block(vec![Statement::Break(Break {})]),
+            Block::default(),
+        ));
+        let mut block = Block(vec![Statement::While(While::new(
+            RValue::Literal(Literal::Boolean(true)),
+            Block(vec![inner_break, final_break]),
+        ))]);
+        canonicalize_branches(&mut block);
+        assert!(matches!(block.0[0], Statement::While(_)));
+    }
+
+    #[test]
+    fn leading_repeat_in_infinite_while_flattens_to_if() {
+        let nested = Statement::Repeat(Repeat::new(global("ready"), Block(vec![task_wait()])));
+        let mut block = Block(vec![Statement::While(While::new(
+            RValue::Literal(Literal::Boolean(true)),
+            Block(vec![nested, call("refresh")]),
+        ))]);
+
+        canonicalize_branches(&mut block);
+
+        assert_eq!(
+            block.to_string(),
+            "while true do\n\ttask.wait(1)\n\n\tif ready then\n\t\trefresh()\n\tend\nend"
+        );
+    }
+
+    #[test]
+    fn leading_repeat_with_local_declaration_is_not_flattened() {
+        let temporary = RcLocal::new(Local::new(Some("temporary".into())));
+        let mut declaration = Assign::new(
+            vec![LValue::Local(temporary)],
+            vec![RValue::Literal(Literal::Number(1.0))],
+        );
+        declaration.prefix = true;
+        let nested = Statement::Repeat(Repeat::new(
+            global("ready"),
+            Block(vec![declaration.into(), task_wait()]),
+        ));
+        let mut block = Block(vec![Statement::While(While::new(
+            RValue::Literal(Literal::Boolean(true)),
+            Block(vec![nested, call("refresh")]),
+        ))]);
+
+        canonicalize_branches(&mut block);
+
+        let Statement::While(outer) = &block.0[0] else {
+            panic!("expected while")
+        };
+        assert!(matches!(
+            outer.block.lock().0.first(),
+            Some(Statement::Repeat(_))
+        ));
+    }
+}

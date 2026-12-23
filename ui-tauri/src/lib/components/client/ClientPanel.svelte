@@ -134,7 +134,7 @@
 		position: relative;
 		width: 470px;
 		height: 100px;
-		background: #333333;
+		background: var(--form-bg, #333333);
 		flex: none;
 	}
 	.headshot {
@@ -143,7 +143,7 @@
 		top: 3px;
 		width: 32px;
 		height: 32px;
-		background: #3d3d3d;
+		background: var(--panel-bg, #3d3d3d);
 		overflow: hidden;
 	}
 	.headshot img {

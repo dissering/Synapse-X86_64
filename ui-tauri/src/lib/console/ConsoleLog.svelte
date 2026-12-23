@@ -7,9 +7,9 @@
 	let rows = $derived.by(() => consoleLog.entries.flatMap((entry) => rowsFor(entry)));
 
 	const COLORS = {
-		output: '#ebebeb',
-		warning: '#f5c76b',
-		error: '#ff6b6b'
+		output: 'var(--console-text, #ebebeb)',
+		warning: 'var(--console-warning, #f5c76b)',
+		error: 'var(--console-error, #ff6b6b)'
 	};
 
 	function icon(row: LogRow): string {
@@ -19,7 +19,7 @@
 	}
 
 	function color(row: LogRow): string {
-		if (row.trace) return '#d47a7a';
+		if (row.trace) return 'var(--console-trace, #d47a7a)';
 		return COLORS[row.kind];
 	}
 
@@ -68,7 +68,7 @@
 		inset: 0;
 		overflow-y: scroll;
 		overflow-x: hidden;
-		background: #1e1e1e;
+		background: transparent;
 		padding: 10px 0;
 	}
 	.content {
@@ -112,6 +112,6 @@
 		font-weight: 700;
 	}
 	.stamp {
-		color: #929292;
+		color: var(--console-stamp, #929292);
 	}
 </style>

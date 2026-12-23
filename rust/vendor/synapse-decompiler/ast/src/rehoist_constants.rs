@@ -88,6 +88,14 @@ impl CandidateKey {
 /// Hoist repeated literals with matching roles in the module and closure scopes.
 /// Returns the number of declarations inserted.
 pub fn rehoist_constants(body: &mut Block) -> usize {
+    let repeats = crate::functions::any(body, |body| {
+        let mut counts = FxHashMap::default();
+        count_block(&body.0, &mut counts);
+        counts.values().any(|&count| count >= MIN_OCCURRENCES)
+    });
+    if !repeats && !crate::functions::any(body, shares_blocks) {
+        return 0;
+    }
     // Register estimation recursively examines values. Refuse an oversized
     // tree before either analysis or mutation, using the shared emitter budget.
     if crate::lower_conditionals::validate_local_rewrite_tree(body).is_err() {
@@ -95,6 +103,19 @@ pub fn rehoist_constants(body: &mut Block) -> usize {
     }
     crate::factor_common_tails::unshare_blocks(body);
     rehoist_scope_tree(body, &[])
+}
+
+/// Whether `unshare_blocks` changes this function.
+fn shares_blocks(body: &Block) -> bool {
+    use triomphe::Arc;
+    body.any_statement(&mut |statement| match statement {
+        Statement::If(node) => Arc::strong_count(&node.then_block) > 1 || Arc::strong_count(&node.else_block) > 1,
+        Statement::While(node) => Arc::strong_count(&node.block) > 1,
+        Statement::Repeat(node) => Arc::strong_count(&node.block) > 1,
+        Statement::NumericFor(node) => Arc::strong_count(&node.block) > 1,
+        Statement::GenericFor(node) => Arc::strong_count(&node.block) > 1,
+        _ => false,
+    })
 }
 
 fn rehoist_scope_tree(
@@ -264,6 +285,7 @@ fn rehoist_one_scope(
     let mut declarations = Vec::with_capacity(selected.len());
     for candidate in selected {
         let local = unique_local(candidate.base_name(), &mut used_names);
+        local.0.lock().4.constant = true;
         declarations.push(Statement::Assign(Assign {
             node_origin: Default::default(),
             left: vec![LValue::Local(local.clone())],
@@ -498,4 +520,302 @@ fn call_is(call: &Call, namespace: &[u8], members: &[&str]) -> bool {
         && index_key(index).is_some_and(|member| members.contains(&member))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Binary, If, Return};
 
+    fn global(name: &str) -> RValue {
+        RValue::Global(Global::from(name))
+    }
+
+    fn string(value: &str) -> RValue {
+        RValue::Literal(Literal::from(value))
+    }
+
+    fn number(value: f64) -> RValue {
+        RValue::Literal(Literal::Number(value))
+    }
+
+    /// Durations that print long and have no exact fraction: the only
+    /// numbers left to hoist.
+    const LONG: f64 = 0.123456789;
+    const OTHER: f64 = 2.123456789;
+
+    fn wait(value: f64) -> Statement {
+        Statement::Call(Call::new(
+            RValue::Index(Index::new(global("task"), string("wait"))),
+            vec![number(value)],
+        ))
+    }
+
+    fn delay(value: f64) -> Statement {
+        Statement::Call(Call::new(
+            RValue::Index(Index::new(global("task"), string("delay"))),
+            vec![number(value), global("callback")],
+        ))
+    }
+
+    #[test]
+    fn hoists_three_wait_intervals_across_nested_blocks() {
+        let mut body = Block(vec![
+            wait(LONG),
+            Statement::If(If::new(
+                RValue::Literal(Literal::Boolean(true)),
+                Block(vec![wait(LONG), wait(LONG)]),
+                Block::default(),
+            )),
+        ]);
+
+        assert_eq!(rehoist_constants(&mut body), 1);
+        crate::name_locals::name_locals(&mut body, true);
+        assert!(matches!(&body.0[0], Statement::Assign(assign)
+            if matches!(assign.left.as_slice(), [LValue::Local(local)]
+                if local.0.0.lock().0.as_deref() == Some("WAIT_INTERVAL"))));
+    }
+
+    /// `task.wait(7 / 60)` and `task.wait(0.2)` read as well as any name.
+    #[test]
+    fn short_numbers_and_exact_fractions_stay_inline() {
+        for value in [7.0 / 60.0, 0.2, 1e-6, 10.0] {
+            let mut body = Block(vec![wait(value), wait(value), wait(value)]);
+            assert_eq!(rehoist_constants(&mut body), 0, "{value}");
+        }
+    }
+
+    #[test]
+    fn two_occurrences_stay_inline() {
+        let mut body = Block(vec![wait(LONG), wait(LONG)]);
+        assert_eq!(rehoist_constants(&mut body), 0);
+        assert!(matches!(body.0[0], Statement::Call(_)));
+    }
+
+    #[test]
+    fn roles_do_not_cross_count() {
+        let magnitude = || RValue::Index(Index::new(global("delta"), string("Magnitude")));
+        let mut body = Block(vec![
+            wait(LONG),
+            wait(LONG),
+            Statement::If(If::new(
+                RValue::Binary(Binary::new(
+                    magnitude(),
+                    number(LONG),
+                    BinaryOperation::LessThan,
+                )),
+                Block::default(),
+                Block::default(),
+            )),
+        ]);
+        assert_eq!(rehoist_constants(&mut body), 0);
+    }
+
+    #[test]
+    fn wait_and_delay_durations_do_not_cross_count() {
+        let mut body = Block(vec![wait(LONG), wait(LONG), delay(LONG)]);
+        assert_eq!(rehoist_constants(&mut body), 0);
+    }
+
+    #[test]
+    fn refuses_hoist_without_local_register_headroom() {
+        let mut statements = Vec::new();
+        for index in 0..200 {
+            statements.push(Statement::Assign(Assign {
+                node_origin: Default::default(),
+                left: vec![LValue::Local(RcLocal::new(Local::new(Some(format!(
+                    "local{index}"
+                )))))],
+                right: vec![number(index as f64)],
+                prefix: true,
+                parallel: false, compound: false,
+            }));
+        }
+        statements.extend([wait(LONG), wait(LONG), wait(LONG)]);
+        let mut body = Block(statements);
+        assert_eq!(rehoist_constants(&mut body), 0);
+        assert!(!body.to_string().contains("WAIT_INTERVAL"));
+    }
+
+    #[test]
+    fn unnamed_parameters_still_consume_local_headroom() {
+        let function = triomphe::Arc::new(parking_lot::Mutex::new(crate::Function {
+            parameters: (0..200).map(|_| RcLocal::default()).collect(),
+            body: Block(vec![wait(LONG), wait(LONG), wait(LONG)]),
+            ..crate::Function::default()
+        }));
+        let closure = RValue::Closure(crate::Closure {
+            node_origin: Default::default(),
+            function: by_address::ByAddress(function.clone()),
+            upvalues: Vec::new(),
+        });
+        let mut body = Block(vec![Statement::Return(Return::new(vec![closure]))]);
+        assert_eq!(rehoist_constants(&mut body), 0);
+        assert!(!function.lock().body.to_string().contains("WAIT_INTERVAL"));
+    }
+
+    #[test]
+    fn call_arguments_consume_register_headroom_even_below_local_limit() {
+        let mut body = Block(vec![wait(LONG); 3]);
+        body.0.extend([delay(OTHER), delay(OTHER), delay(OTHER)]);
+        body.0.push(Call::new(global("sink"), vec![global("argument"); 73]).into());
+        let before = body.to_string();
+        let parameters = (0..180).map(|_| RcLocal::default()).collect::<Vec<_>>();
+        assert_eq!(rehoist_one_scope(&mut body, &parameters), 0);
+        assert_eq!(body.to_string(), before);
+    }
+
+    #[test]
+    fn over_depth_budget_refuses_before_mutation() {
+        let mut value = number(1.0);
+        for _ in 0..140 {
+            value = Index::new(value, string("field")).into();
+        }
+        let mut body = Block(vec![wait(LONG), wait(LONG), wait(LONG),
+            Return::new(vec![value]).into()]);
+        let before = body.to_string();
+        assert_eq!(rehoist_constants(&mut body), 0);
+        assert_eq!(body.to_string(), before);
+    }
+
+    #[test]
+    fn ordinary_magnitude_value_uses_neutral_threshold_name() {
+        let comparison = || {
+            RValue::Binary(Binary::new(
+                RValue::Index(Index::new(global("delta"), string("Magnitude"))),
+                number(25.123456789),
+                BinaryOperation::LessThan,
+            ))
+        };
+        let mut body = Block(vec![
+            Statement::If(If::new(comparison(), Block::default(), Block::default())),
+            Statement::If(If::new(comparison(), Block::default(), Block::default())),
+            Statement::If(If::new(comparison(), Block::default(), Block::default())),
+        ]);
+        assert_eq!(rehoist_constants(&mut body), 1);
+        assert!(body.to_string().contains("DISTANCE_THRESHOLD"));
+    }
+
+    #[test]
+    fn small_magnitude_threshold_is_named_epsilon() {
+        let comparison = || {
+            RValue::Binary(Binary::new(
+                RValue::Index(Index::new(global("delta"), string("Magnitude"))),
+                number(0.000123456789),
+                BinaryOperation::LessThan,
+            ))
+        };
+        let mut body = Block(vec![
+            Statement::If(If::new(comparison(), Block::default(), Block::default())),
+            Statement::If(If::new(comparison(), Block::default(), Block::default())),
+            Statement::If(If::new(comparison(), Block::default(), Block::default())),
+        ]);
+        assert_eq!(rehoist_constants(&mut body), 1);
+        assert!(body.to_string().contains("DISTANCE_EPSILON"));
+        assert!(!body.to_string().contains("DISTANCE_THRESHOLD"));
+    }
+
+    #[test]
+    fn hoists_repeated_asset_property() {
+        let assign = || {
+            Statement::Assign(Assign::new(
+                vec![LValue::Index(Index::new(
+                    global("sound"),
+                    string("SoundId"),
+                ))],
+                vec![string("rbxassetid://123")],
+            ))
+        };
+        let mut body = Block(vec![assign(), assign(), assign()]);
+        assert_eq!(rehoist_constants(&mut body), 1);
+        assert!(body.to_string().contains("SOUND_ID"));
+    }
+
+    #[test]
+    fn generated_constant_never_shadows_referenced_global() {
+        let assign = || {
+            Statement::Assign(Assign::new(
+                vec![LValue::Index(Index::new(
+                    global("sound"),
+                    string("SoundId"),
+                ))],
+                vec![string("rbxassetid://123")],
+            ))
+        };
+        let mut body = Block(vec![
+            Statement::Call(Call::new(global("print"), vec![global("SOUND_ID")])),
+            assign(),
+            assign(),
+            assign(),
+        ]);
+        assert_eq!(rehoist_constants(&mut body), 1);
+        let output = body.to_string();
+        assert!(output.contains("local SOUND_ID_2 ="), "{output}");
+        assert!(output.contains("print(SOUND_ID)"), "{output}");
+    }
+
+    #[test]
+    fn generated_constant_never_shadows_function_parameter() {
+        let parameter = RcLocal::new(Local::new(Some("IMAGE_ID".to_string())));
+        let assign = || {
+            Statement::Assign(Assign::new(
+                vec![LValue::Index(Index::new(global("image"), string("Image")))],
+                vec![string("rbxassetid://456")],
+            ))
+        };
+        let function = triomphe::Arc::new(parking_lot::Mutex::new(crate::Function {
+            parameters: vec![parameter],
+            body: Block(vec![assign(), assign(), assign()]),
+            ..crate::Function::default()
+        }));
+        let closure = RValue::Closure(crate::Closure {
+            node_origin: Default::default(),
+            function: by_address::ByAddress(function.clone()),
+            upvalues: Vec::new(),
+        });
+        let binder = RcLocal::default();
+        let mut body = Block(vec![Statement::Assign(Assign {
+            node_origin: Default::default(),
+            left: vec![LValue::Local(binder)],
+            right: vec![closure],
+            prefix: true,
+            parallel: false, compound: false,
+        })]);
+        assert_eq!(rehoist_constants(&mut body), 1);
+        assert!(
+            function
+                .lock()
+                .body
+                .to_string()
+                .contains("local IMAGE_ID_2 ="),
+            "{}",
+            function.lock().body
+        );
+    }
+
+    #[test]
+    fn closure_occurrences_form_their_own_scope() {
+        let mut function = crate::Function::default();
+        function.body = Block(vec![wait(LONG), wait(LONG)]);
+        let closure = RValue::Closure(crate::Closure {
+            node_origin: Default::default(),
+            function: by_address::ByAddress(triomphe::Arc::new(parking_lot::Mutex::new(function))),
+            upvalues: Vec::new(),
+        });
+        let local = RcLocal::default();
+        let mut body = Block(vec![
+            wait(LONG),
+            Statement::Assign(Assign {
+                node_origin: Default::default(),
+                left: vec![LValue::Local(local)],
+                right: vec![closure],
+                prefix: true,
+                parallel: false, compound: false,
+            }),
+            Statement::Return(Return::default()),
+        ]);
+        assert_eq!(rehoist_constants(&mut body), 0);
+    }
+}
+
+#[cfg(test)]
+#[path = "rehoist_constants/visitor_tests.rs"]
+mod visitor_tests;

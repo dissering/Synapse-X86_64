@@ -198,6 +198,12 @@ pub(crate) fn script_global_value(lua_state: usize, name: &str) -> Option<Cell> 
     global_value(lua_state, name)
 }
 
+pub(crate) fn script_global_function(lua_state: usize, name: &str) -> Option<usize> {
+    script_global_value(lua_state, name)
+        .filter(|cell| cell_tag(cell) == TAG_FUNCTION)
+        .map(|cell| cell_address(&cell))
+}
+
 /// Resolves `name` from `table` through its `__index` table chain, the way a
 /// Lua global read resolves from a chunk environment.
 pub(crate) fn table_global_value(table: usize, name: &str) -> Option<Cell> {

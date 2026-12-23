@@ -39,11 +39,11 @@ impl SideEffects for Unary {
 }
 
 impl Traverse for Unary {
-    fn visit_rvalues<'a>(&'a self, visit: &mut dyn FnMut(&'a crate::RValue) -> bool) -> bool {
+    fn visit_rvalues<'a, F: FnMut(&'a crate::RValue) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
         visit(&self.value)
     }
 
-    fn visit_rvalues_mut<'a>(&'a mut self, visit: &mut dyn FnMut(&'a mut crate::RValue) -> bool) -> bool {
+    fn visit_rvalues_mut<'a, F: FnMut(&'a mut crate::RValue) -> bool + ?Sized>(&'a mut self, visit: &mut F) -> bool {
         visit(&mut self.value)
     }
 
@@ -56,11 +56,36 @@ impl Traverse for Unary {
     }
 }
 
+/// `not a or not b` for `a and b`, and the other way around, where the `not`
+/// reduces with an operand.
+fn negated_operands(value: RValue) -> Result<Binary, RValue> {
+    let RValue::Binary(Binary { node_origin, left, right, operation: operation @ (BinaryOperation::And | BinaryOperation::Or) }) = value else {
+        return Err(value);
+    };
+    // Each operand is reduced once: the nesting would double the work per level.
+    let negated = |operand: Box<RValue>| {
+        let before = operand.clone();
+        match (Unary { node_origin: Default::default(), value: operand, operation: UnaryOperation::Not }).reduce_condition() {
+            RValue::Unary(Unary { value, operation: UnaryOperation::Not, .. }) if value == before => Err(value),
+            reduced => Ok(Box::new(reduced)),
+        }
+    };
+    let not = |operand: Box<RValue>| -> Box<RValue> {
+        Box::new(Unary { node_origin: Default::default(), value: operand, operation: UnaryOperation::Not }.into())
+    };
+    match (negated(left), negated(right)) {
+        (Err(left), Err(right)) => Err(Binary { node_origin, left, right, operation }.into()),
+        (left, right) => Ok(Binary {
+            node_origin: Default::default(),
+            left: left.unwrap_or_else(not),
+            right: right.unwrap_or_else(not),
+            operation: if operation == BinaryOperation::And { BinaryOperation::Or } else { BinaryOperation::And },
+        }),
+    }
+}
+
 impl Reduce for Unary {
     fn reduce(self) -> RValue {
-        // TODO: unnecessary clone
-        let does_reduce = |r: &RValue| &r.clone().reduce_condition() != r;
-
         use crate::binary::is_boolean;
 
         let ensure_boolean = |r| {
@@ -77,7 +102,13 @@ impl Reduce for Unary {
         };
 
         let mut value_box = self.value;
-        let value = std::mem::replace(value_box.as_mut(), Literal::Nil.into()).reduce();
+        let mut value = std::mem::replace(value_box.as_mut(), Literal::Nil.into()).reduce();
+        if self.operation == UnaryOperation::Not {
+            value = match negated_operands(value) {
+                Ok(negated) => return ensure_boolean(negated.reduce_condition()),
+                Err(value) => value,
+            };
+        }
         match (value, self.operation) {
             (RValue::Literal(Literal::Boolean(value)), UnaryOperation::Not) => {
                 RValue::Literal(Literal::Boolean(!value))
@@ -134,54 +165,6 @@ impl Reduce for Unary {
                 operation: BinaryOperation::Equal,
             }
             .reduce(),
-            (
-                RValue::Binary(Binary {
-                    left,
-                    right,
-                    operation,
-                    ..
-                }),
-                UnaryOperation::Not,
-            ) if (operation == BinaryOperation::And || operation == BinaryOperation::Or)
-            // TODO: unnecessary clones
-                && (does_reduce(&Unary {
-                    node_origin: Default::default(),
-                    value: left.clone(),
-                    operation: UnaryOperation::Not,
-                }.into()) || does_reduce(&Unary {
-                    node_origin: Default::default(),
-                    value: right.clone(),
-                    operation: UnaryOperation::Not,
-                }.into())) =>
-            {
-                ensure_boolean(
-                    Binary {
-                        node_origin: Default::default(),
-                        left: Box::new(
-                            Unary {
-                                node_origin: Default::default(),
-                                value: left,
-                                operation: UnaryOperation::Not,
-                            }
-                            .reduce_condition(),
-                        ),
-                        right: Box::new(
-                            Unary {
-                                node_origin: Default::default(),
-                                value: right,
-                                operation: UnaryOperation::Not,
-                            }
-                            .reduce_condition(),
-                        ),
-                        operation: if operation == BinaryOperation::And {
-                            BinaryOperation::Or
-                        } else {
-                            BinaryOperation::And
-                        },
-                    }
-                    .reduce_condition(),
-                )
-            }
             (value, operation) => {
                 *value_box = value;
                 Self { node_origin: Default::default(), value: value_box, operation }.into()
@@ -221,11 +204,14 @@ impl Reduce for Unary {
             };
         }
 
-        // TODO: unnecessary clone
-        let does_reduce = |r: &RValue| &r.clone().reduce_condition() != r;
-
         let mut value_box = self.value;
-        let value = std::mem::replace(value_box.as_mut(), Literal::Nil.into()).reduce_condition();
+        let mut value = std::mem::replace(value_box.as_mut(), Literal::Nil.into()).reduce_condition();
+        if self.operation == UnaryOperation::Not {
+            value = match negated_operands(value) {
+                Ok(negated) => return negated.reduce_condition(),
+                Err(value) => value,
+            };
+        }
         match (value, self.operation) {
             (RValue::Literal(Literal::Boolean(value)), UnaryOperation::Not) => {
                 RValue::Literal(Literal::Boolean(!value))
@@ -275,52 +261,6 @@ impl Reduce for Unary {
                 operation: BinaryOperation::Equal,
             }
             .reduce_condition(),
-            (
-                RValue::Binary(Binary {
-                    left,
-                    right,
-                    operation,
-                    ..
-                }),
-                UnaryOperation::Not,
-            ) if (operation == BinaryOperation::And || operation == BinaryOperation::Or)
-            // TODO: unnecessary clones
-                && (does_reduce(&Unary {
-                    node_origin: Default::default(),
-                    value: left.clone(),
-                    operation: UnaryOperation::Not,
-                }.into()) || does_reduce(&Unary {
-                    node_origin: Default::default(),
-                    value: right.clone(),
-                    operation: UnaryOperation::Not,
-                }.into())) =>
-            {
-                Binary {
-                    node_origin: Default::default(),
-                    left: Box::new(
-                        Unary {
-                            node_origin: Default::default(),
-                            value: left,
-                            operation: UnaryOperation::Not,
-                        }
-                        .reduce_condition(),
-                    ),
-                    right: Box::new(
-                        Unary {
-                            node_origin: Default::default(),
-                            value: right,
-                            operation: UnaryOperation::Not,
-                        }
-                        .reduce_condition(),
-                    ),
-                    operation: if operation == BinaryOperation::And {
-                        BinaryOperation::Or
-                    } else {
-                        BinaryOperation::And
-                    },
-                }
-                .reduce_condition()
-            }
             (value, operation) => {
                 *value_box = value;
                 Self { node_origin: Default::default(), value: value_box, operation }.into()
@@ -356,7 +296,7 @@ impl Unary {
 }
 
 impl LocalRw for Unary {
-    fn visit_local_reads<'a>(&'a self, visit: &mut dyn FnMut(&'a RcLocal) -> bool) -> bool {
+    fn visit_local_reads<'a, F: FnMut(&'a RcLocal) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
         self.value.visit_local_reads(visit)
     }
 
@@ -364,7 +304,7 @@ impl LocalRw for Unary {
         crate::local::collect_reads(self)
     }
 
-    fn visit_local_reads_mut<'a>(&'a mut self, visit: &mut dyn FnMut(&'a mut RcLocal) -> bool) -> bool {
+    fn visit_local_reads_mut<'a, F: FnMut(&'a mut RcLocal) -> bool + ?Sized>(&'a mut self, visit: &mut F) -> bool {
         self.value.visit_local_reads_mut(visit)
     }
 
@@ -388,5 +328,49 @@ impl fmt::Display for Unary {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use crate::{Global, Literal, RValue, RcLocal, Reduce, Table, Unary, UnaryOperation};
+
+    fn len_condition(value: RValue) -> RValue {
+        Unary::new(value, UnaryOperation::Length).reduce_condition()
+    }
+    fn is_length(r: &RValue) -> bool {
+        matches!(r, RValue::Unary(u) if u.operation == UnaryOperation::Length)
+    }
+
+    // P4: `#X` as a condition only folds to `true` for a string/table literal (where
+    // `#` cannot error and X has no side effects). For a local/global/call it stays
+    // `#X` so X still runs and any error is preserved — never an invalid `#true`.
+    #[test]
+    fn length_of_local_or_side_effect_stays_a_length() {
+        assert!(is_length(&len_condition(RValue::Local(RcLocal::default()))));
+        assert!(is_length(&len_condition(RValue::Global(Global::from(
+            "foo"
+        )))));
+    }
+
+    #[test]
+    fn length_of_string_or_table_literal_folds_true() {
+        assert_eq!(
+            len_condition(RValue::Literal(Literal::String(b"abc".to_vec()))),
+            RValue::Literal(Literal::Boolean(true))
+        );
+        assert_eq!(
+            len_condition(RValue::Table(Table::default())),
+            RValue::Literal(Literal::Boolean(true))
+        );
+    }
+
+    #[test]
+    fn length_of_table_with_dynamic_key_keeps_possible_error() {
+        let key = RValue::Local(RcLocal::default());
+        let table = RValue::Table(Table::new(vec![(
+            Some(key),
+            RValue::Literal(Literal::Number(1.0)),
+        )]));
+        assert!(is_length(&len_condition(table)));
+    }
+}
 
 crate::node_origins::semantic_debug!(Unary; value,operation);

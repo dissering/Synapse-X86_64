@@ -99,3 +99,38 @@ impl Dominators {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_petgraph_on_random_graphs() {
+        for seed in 1..=300u64 {
+            let mut state = seed;
+            let mut random = |limit: usize| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((state >> 33) as usize) % limit
+            };
+            let mut graph = StableDiGraph::<(), ()>::new();
+            let count = 1 + random(12);
+            let nodes: Vec<_> = (0..count).map(|_| graph.add_node(())).collect();
+            for _ in 0..random(3 * count + 1) {
+                graph.add_edge(nodes[random(count)], nodes[random(count)], ());
+            }
+            if count > 3 && random(2) == 0 {
+                graph.remove_node(nodes[1 + random(count - 1)]);
+            }
+            let root = nodes[0];
+            let expected = petgraph::algo::dominators::simple_fast(&graph, root);
+            let actual = Dominators::new(&graph, root);
+            for node in graph.node_indices() {
+                assert_eq!(actual.immediate_dominator(node), expected.immediate_dominator(node), "seed {seed}");
+                assert_eq!(
+                    actual.dominators(node).map(|d| d.collect::<Vec<_>>()),
+                    expected.dominators(node).map(|d| d.collect::<Vec<_>>()),
+                    "seed {seed}",
+                );
+            }
+        }
+    }
+}

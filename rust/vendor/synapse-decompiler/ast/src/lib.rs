@@ -1,4 +1,4 @@
-
+#![allow(dead_code, unused_imports, unused_parens, unused_variables, unreachable_patterns, deprecated, clippy::all)]
 use derive_more::From;
 use enum_as_inner::EnumAsInner;
 use enum_dispatch::enum_dispatch;
@@ -16,6 +16,7 @@ mod boxed_statement;
 mod r#break;
 mod call;
 pub mod call_origins;
+pub mod called_literals;
 pub mod node_origins;
 pub mod annotations;
 mod close;
@@ -42,6 +43,7 @@ pub mod cleanup_returns;
 pub mod coalesce_locals;
 pub mod compact_conditionals;
 pub mod compound_bases;
+pub mod computed_powers;
 pub mod conditional_expressions;
 pub mod terminal_returns;
 pub mod copy_cleanup;
@@ -50,6 +52,7 @@ pub mod fold_function_names;
 pub mod folded_captures;
 pub mod fold_import_callees;
 pub mod fold_tuple_copies;
+pub mod functions;
 pub mod reconstruction_search;
 pub mod reconstruction_stats;
 mod deinline_safety;
@@ -65,9 +68,9 @@ pub mod effects;
 mod numeric_facts;
 pub mod evaluation_order;
 pub mod preserve_builtin_calls;
+pub mod protect_reads;
 pub mod factor_common_tails;
 pub mod flatten_guards;
-pub mod forward_declarations;
 pub mod fresh_closures;
 pub mod guard_exhaustion_adapters;
 pub mod inline_temps;
@@ -76,12 +79,14 @@ pub mod lower_conditionals;
 pub mod materialize_call_receivers;
 pub mod materialize_value_captures;
 pub mod materialize_vectors;
+mod learned_names;
 pub mod name_locals;
 pub(crate) mod name_spelling;
 pub mod naming_evidence;
 pub mod naming_api;
 pub mod refine_names;
 pub mod normalize_conditions;
+pub mod one_pass_loops;
 pub mod rebalance_expressions;
 pub mod rebuild_table_literals;
 pub mod recover_guard_continue;
@@ -90,18 +95,21 @@ pub mod register_pressure;
 pub mod return_types;
 pub mod rehoist_constants;
 pub mod reroll_arithmetic;
+pub mod reroll_loops;
 mod repeat;
 pub mod replace_locals;
 pub mod library_constants;
 pub mod link_upvalues;
 pub mod literal_sharing;
 mod r#return;
+pub mod name_scopes;
 mod select_value;
-mod set_list;
+pub mod set_list;
 mod side_effects;
 pub mod simplify_gotos;
 pub mod spell_constants;
 pub mod source_lines;
+mod statement_plan;
 pub mod synthesize_terminal_helpers;
 mod table;
 mod traverse;
@@ -113,7 +121,7 @@ mod r#while;
 
 pub use assign::*;
 pub use binary::*;
-pub use select_value::select_value;
+pub use select_value::{select_operand, select_value, select_value_or_expression};
 pub use r#break::*;
 pub use call::*;
 pub use close::*;
@@ -167,10 +175,21 @@ pub enum Select {
     MethodCall(MethodCall),
 }
 
+/// Preserve the result adjustment of a scalar assignment when its
+/// initializer moves to an operand or the end of another result list.
+pub(crate) fn single_value(value: RValue) -> RValue {
+    match value {
+        RValue::Call(call) => Select::Call(call).into(),
+        RValue::MethodCall(call) => Select::MethodCall(call).into(),
+        RValue::VarArg(value) => Select::VarArg(value).into(),
+        value => value,
+    }
+}
+
 /// `value` without a `Select`'s one-result adjustment, for a place that
 /// takes one value anyway (an operand) or passes it to a callee that drops
 /// the rest (a non-variadic helper's last argument).
-pub(crate) fn untruncated(value: RValue) -> RValue {
+pub fn untruncated(value: RValue) -> RValue {
     match value {
         RValue::Select(Select::Call(call)) => RValue::Call(call),
         RValue::Select(Select::MethodCall(call)) => RValue::MethodCall(call),
@@ -320,7 +339,7 @@ pub enum LValue {
 }
 
 impl LocalRw for LValue {
-    fn visit_local_reads<'a>(&'a self, visit: &mut dyn FnMut(&'a RcLocal) -> bool) -> bool {
+    fn visit_local_reads<'a, F: FnMut(&'a RcLocal) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
         match self {
             LValue::Local(_) | LValue::Global(_) => true,
             LValue::Index(index) => index.visit_local_reads(visit),
@@ -331,7 +350,7 @@ impl LocalRw for LValue {
         crate::local::collect_reads(self)
     }
 
-    fn visit_local_reads_mut<'a>(&'a mut self, visit: &mut dyn FnMut(&'a mut RcLocal) -> bool) -> bool {
+    fn visit_local_reads_mut<'a, F: FnMut(&'a mut RcLocal) -> bool + ?Sized>(&'a mut self, visit: &mut F) -> bool {
         match self {
             LValue::Local(_) | LValue::Global(_) => true,
             LValue::Index(index) => index.visit_local_reads_mut(visit),
@@ -342,14 +361,14 @@ impl LocalRw for LValue {
         crate::local::collect_reads_mut(self)
     }
 
-    fn visit_local_writes<'a>(&'a self, visit: &mut dyn FnMut(&'a RcLocal) -> bool) -> bool {
+    fn visit_local_writes<'a, F: FnMut(&'a RcLocal) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
         match self {
             LValue::Local(local) => visit(local),
             LValue::Global(_) | LValue::Index(_) => true,
         }
     }
 
-    fn visit_local_writes_mut<'a>(&'a mut self, visit: &mut dyn FnMut(&'a mut RcLocal) -> bool) -> bool {
+    fn visit_local_writes_mut<'a, F: FnMut(&'a mut RcLocal) -> bool + ?Sized>(&'a mut self, visit: &mut F) -> bool {
         match self {
             LValue::Local(local) => visit(local),
             LValue::Global(_) | LValue::Index(_) => true,
@@ -532,6 +551,16 @@ impl DerefMut for Block {
 }
 
 impl Block {
+    /// Append an owned region in statement order. An empty transfer in
+    /// front of a branch can reuse its entire statement buffer.
+    pub fn extend_block(&mut self, tail: Self) {
+        if self.is_empty() && !tail.is_empty() {
+            *self = tail;
+        } else {
+            self.0.extend(tail.0);
+        }
+    }
+
     /// Whether `predicate` holds for a statement of this function body,
     /// including nested control-flow blocks but not nested closure bodies.
     pub fn any_statement(&self, predicate: &mut impl FnMut(&Statement) -> bool) -> bool {
@@ -569,5 +598,27 @@ impl Block {
 impl fmt::Display for Block {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         Formatter::format(self, f, Default::default())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn extending_an_empty_block_takes_the_branch_without_cloning_its_metadata() {
+    let statement = |name: &str| {
+        let mut call = Call::new(Global::from(name).into(), Vec::new());
+        call.node_origin = node_origins::Origin::synthesized("block_transfer");
+        Statement::Call(call)
+    };
+    let source = Block(vec![statement("first"), statement("second")]);
+    let buffer = source.as_ptr();
+    let mut dest = Block::default();
+    dest.extend_block(source);
+    assert_eq!(dest.as_ptr(), buffer);
+    dest.extend_block(Block::default());
+    assert_eq!(dest.as_ptr(), buffer);
+    dest.extend_block(Block(vec![statement("third")]));
+    assert_eq!(dest.to_string(), "first()\nsecond()\nthird()");
+    for item in &dest.0 {
+        assert!(!item.as_call().unwrap().node_origin.0.as_ref().unwrap().cloned);
     }
 }

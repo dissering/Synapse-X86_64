@@ -74,7 +74,7 @@
 		overflow-y: auto;
 		overflow-x: hidden;
 		scrollbar-width: thin;
-		scrollbar-color: #3d3d3d #1e1e1e;
+		scrollbar-color: var(--button-bg) transparent;
 	}
 	.stack {
 		position: relative;
@@ -88,10 +88,11 @@
 		width: 17px;
 	}
 	.main::-webkit-scrollbar-track {
-		background: #1e1e1e;
+		background: transparent;
 	}
 	.main::-webkit-scrollbar-thumb {
-		background: #3d3d3d;
-		border: 2px solid #1e1e1e;
+		background: var(--button-bg);
+		border: 2px solid transparent;
+		background-clip: padding-box;
 	}
 </style>

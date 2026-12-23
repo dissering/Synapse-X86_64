@@ -54,8 +54,41 @@ impl NameTier {
 #[derive(Debug, Default, Clone, Copy, PartialEq, PartialOrd, Ord, Eq, Hash)]
 pub struct BindingRoles {
     pub name_tier: NameTier,
+    /// The compiler predicted no hash fields for this binding's empty
+    /// constructor. Only data stores use this spelling, never a read.
+    pub bracket_stores: bool,
     pub parameter: bool,
     pub conditional_result: bool,
+    /// Luau loaded a nil nothing reads before the branches that store into
+    /// it: the source declared it there, an `if` expression loads none.
+    pub declared_nil: bool,
+    /// A function whose code, where Luau put it in place of a call, held a
+    /// variable closures share in a local of its own: read there where it
+    /// stands, the variable would be read only after the calls around it.
+    pub keeps_snapshots: bool,
+    /// Holds the condition of an `if` with nothing in it.
+    pub condition: bool,
+    /// Holds a select the lowering of selects wrote as statements, which
+    /// stay so.
+    pub lowered: bool,
+    /// A variable the source declares and assigns later, as its register or
+    /// a capture shows.
+    pub assigned: bool,
+    /// A variable the source declares on a line above the one reading it.
+    pub declared: bool,
+    /// Holds a constant loaded before the branches that keep it.
+    pub initial: bool,
+    /// Names a literal that is not nil, its only value (a repeated literal
+    /// given a name).
+    pub constant: bool,
+    /// Tovek's own `local createVector = vector.create`: a call of it makes
+    /// a vector, never nil.
+    pub vector_constructor: bool,
+    /// Gets a boolean loaded by the comparison that may keep it, as the
+    /// operand of an `and` or `or`; in a copy of an inlined function where
+    /// `copied`, which keeps its form until calls are rebuilt.
+    pub operand: bool,
+    pub copied: bool,
     pub separate_from_parameter: bool,
     /// When the namer had to count past a taken name, the byte length of the
     /// base it counted from (`part` of `part2`, `bit32` of `bit32_2`); 0
@@ -123,10 +156,14 @@ pub struct SourceBinding {
 
 /// Debug metadata is untrusted input. Never repair spelling and label it recovered.
 pub fn valid_source_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !matches!(name, "and" | "break" | "do" | "else" | "elseif" | "end" | "false"
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !reserved_identifier(name)
+}
+
+pub(crate) fn reserved_identifier(name: &str) -> bool {
+    matches!(name, "and" | "break" | "do" | "else" | "elseif" | "end" | "false"
             | "for" | "function" | "goto" | "if" | "in" | "local" | "nil" | "not"
             | "or" | "repeat" | "return" | "then" | "true" | "until" | "while")
 }
@@ -205,6 +242,11 @@ impl Local {
     /// An unnamed local carrying a bytecode-type naming hint.
     pub fn with_type_hint(hint: String) -> Self {
         Self(None, Some(hint), Vec::new(), None, BindingRoles::default())
+    }
+
+    /// See [`RcLocal::preserve_binding`].
+    pub fn preserve_binding(&self) -> bool {
+        !self.2.is_empty() || self.4.conditional_result || self.4.assigned || self.4.declared
     }
 
     /// The bytecode-type naming hint, if any.
@@ -402,6 +444,12 @@ impl RcLocal {
         Self(ByAddress(Arc::new(Mutex::new(local))), next_local_id())
     }
 
+    /// An unnamed local with an id the caller reserved by advancing
+    /// [`set_local_id_base`] past it.
+    pub fn with_id(id: u64) -> Self {
+        Self(ByAddress(Arc::new(Mutex::new(Local::default()))), id)
+    }
+
     /// Deterministic identity within one decompilation artifact.
     pub fn stable_id(&self) -> u64 {
         self.1
@@ -412,8 +460,7 @@ impl RcLocal {
     }
 
     pub fn preserve_binding(&self) -> bool {
-        let local = self.0.lock();
-        !local.2.is_empty() || local.4.conditional_result
+        self.0.lock().preserve_binding()
     }
 
     pub fn inherit_source_bindings(&self, other: &Self) {
@@ -426,6 +473,11 @@ impl RcLocal {
         let mut local = self.0.lock();
         local.4.parameter |= roles.parameter;
         local.4.conditional_result |= roles.conditional_result;
+        local.4.declared_nil |= roles.declared_nil;
+        local.4.assigned |= roles.assigned;
+        local.4.initial |= roles.initial;
+        local.4.operand |= roles.operand;
+        local.4.copied |= roles.copied;
         local.4.separate_from_parameter |= roles.separate_from_parameter;
         for binding in evidence { local.add_source_binding(binding); }
         if let Some(lineage) = lineage {
@@ -463,7 +515,7 @@ impl RcLocal {
 }
 
 impl LocalRw for RcLocal {
-    fn visit_local_reads<'a>(&'a self, visit: &mut dyn FnMut(&'a RcLocal) -> bool) -> bool {
+    fn visit_local_reads<'a, F: FnMut(&'a RcLocal) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
         visit(self)
     }
 
@@ -471,7 +523,7 @@ impl LocalRw for RcLocal {
         crate::local::collect_reads(self)
     }
 
-    fn visit_local_reads_mut<'a>(&'a mut self, visit: &mut dyn FnMut(&'a mut RcLocal) -> bool) -> bool {
+    fn visit_local_reads_mut<'a, F: FnMut(&'a mut RcLocal) -> bool + ?Sized>(&'a mut self, visit: &mut F) -> bool {
         visit(self)
     }
 
@@ -484,15 +536,15 @@ impl LocalRw for RcLocal {
 pub trait LocalRw {
     /// Visit reads in evaluation order, stopping when `visit` returns false.
     /// Closure captures are reads; nested block and closure bodies are separate.
-    fn visit_local_reads<'a>(&'a self, visit: &mut dyn FnMut(&'a RcLocal) -> bool) -> bool {
+    fn visit_local_reads<'a, F: FnMut(&'a RcLocal) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
         self.values_read().into_iter().all(visit)
     }
 
-    fn visit_local_reads_mut<'a>(&'a mut self, visit: &mut dyn FnMut(&'a mut RcLocal) -> bool) -> bool {
+    fn visit_local_reads_mut<'a, F: FnMut(&'a mut RcLocal) -> bool + ?Sized>(&'a mut self, visit: &mut F) -> bool {
         self.values_read_mut().into_iter().all(visit)
     }
 
-    fn any_local_read(&self, predicate: &mut dyn FnMut(&RcLocal) -> bool) -> bool {
+    fn any_local_read<F: FnMut(&RcLocal) -> bool + ?Sized>(&self, predicate: &mut F) -> bool {
         !self.visit_local_reads(&mut |local| !predicate(local))
     }
 
@@ -500,15 +552,15 @@ pub trait LocalRw {
     /// including duplicate destinations. Nested bodies are separate. Returning
     /// false stops the traversal immediately; the default preserves compatibility
     /// with implementations that only override the original vector API.
-    fn visit_local_writes<'a>(&'a self, visit: &mut dyn FnMut(&'a RcLocal) -> bool) -> bool {
+    fn visit_local_writes<'a, F: FnMut(&'a RcLocal) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
         self.values_written().into_iter().all(visit)
     }
 
-    fn visit_local_writes_mut<'a>(&'a mut self, visit: &mut dyn FnMut(&'a mut RcLocal) -> bool) -> bool {
+    fn visit_local_writes_mut<'a, F: FnMut(&'a mut RcLocal) -> bool + ?Sized>(&'a mut self, visit: &mut F) -> bool {
         self.values_written_mut().into_iter().all(visit)
     }
 
-    fn any_local_write(&self, predicate: &mut dyn FnMut(&RcLocal) -> bool) -> bool {
+    fn any_local_write<F: FnMut(&RcLocal) -> bool + ?Sized>(&self, predicate: &mut F) -> bool {
         !self.visit_local_writes(&mut |local| !predicate(local))
     }
 
@@ -557,6 +609,57 @@ pub trait LocalRw {
     }
 }
 
+#[cfg(test)]
+mod source_binding_tests {
+    use super::*;
+
+    fn binding(start_pc: usize, name: &str) -> SourceBinding {
+        SourceBinding { origin: BindingOrigin::DebugLocal {
+            prototype: 2, register: 3, start_pc, end_pc: start_pc + 4,
+        }, name: name.to_string() }
+    }
+
+    #[test]
+    fn register_reuse_and_same_spelling_are_distinct_bindings() {
+        let a = RcLocal::default();
+        let b = RcLocal::default();
+        a.0.lock().add_source_binding(binding(0, "value"));
+        b.0.lock().add_source_binding(binding(8, "value"));
+        assert!(!a.source_bindings_compatible(&b));
+        b.inherit_source_bindings(&a);
+        assert_eq!(b.0.lock().2.len(), 2);
+        // Once joined (storage shared past the local limit), intervals of one
+        // spelling still name the local; different spellings do not.
+        assert_eq!(b.0.lock().source_name(), Some("value"));
+        let c = RcLocal::default();
+        c.0.lock().add_source_binding(binding(16, "other"));
+        c.inherit_source_bindings(&b);
+        assert_eq!(c.0.lock().source_name(), None);
+    }
+
+    #[test]
+    fn debug_binding_outranks_type_and_capture_hints() {
+        let mut local = Local::with_type_hint("number".to_string());
+        local.add_source_binding(SourceBinding { origin: BindingOrigin::DebugUpvalue {
+            prototype: 8, slot: 0,
+        }, name: "capturedAlias".to_string() });
+        local.add_source_binding(binding(2, "discountAmount"));
+        assert_eq!(local.source_name(), Some("discountAmount"));
+        assert_eq!(local.type_hint(), Some("number"));
+    }
+
+    #[test]
+    fn debug_names_are_validated_without_repairing_the_spelling() {
+        for invalid in ["", "for", "123name", "a.b", "a b", "a\0b", "đẹp"] {
+            let mut local = Local::default();
+            local.add_source_binding(binding(0, invalid));
+            assert_eq!(local.source_name(), None, "{invalid:?}");
+        }
+        for valid in ["self", "_", "UpperCamel", "CONSTANT_NAME", "v1"] {
+            assert!(valid_source_name(valid));
+        }
+    }
+}
 
 /// Built-in compatibility collectors share a single growing output buffer.
 pub(crate) fn collect_reads(node: &impl LocalRw) -> Vec<&RcLocal> {
@@ -571,3 +674,135 @@ pub(crate) fn collect_reads_mut(node: &mut impl LocalRw) -> Vec<&mut RcLocal> {
     reads
 }
 
+#[cfg(test)]
+mod write_visitor_tests {
+    use super::{LocalRw, RcLocal};
+    use crate::{Assign, Block, LValue, RValue, Statement};
+
+    // The original vector implementations remain independent of the new write
+    // visitors, so they serve as an ordering and mutation oracle here.
+    fn assert_conformance<T: LocalRw + Clone + std::fmt::Debug>(node: T) {
+        let expected: Vec<_> = node.values_written().into_iter().map(RcLocal::stable_id).collect();
+        let expected_values: Vec<_> = node.values_read().into_iter()
+            .chain(node.values_written()).map(RcLocal::stable_id).collect();
+        assert_eq!(node.values().into_iter().map(RcLocal::stable_id).collect::<Vec<_>>(), expected_values);
+        let replacements: Vec<_> = (0..expected.len()).map(|_| RcLocal::default()).collect();
+        for limit in 1..=expected.len() + 1 {
+            let mut actual = Vec::new();
+            let completed = node.visit_local_writes(&mut |local| {
+                actual.push(local.stable_id());
+                actual.len() < limit
+            });
+            assert_eq!(actual, expected[..expected.len().min(limit)]);
+            assert_eq!(completed, expected.len() < limit);
+
+            let mut reference = node.clone();
+            for (slot, replacement) in reference.values_written_mut().into_iter()
+                .zip(&replacements).take(limit)
+            {
+                *slot = replacement.clone();
+            }
+            let mut actual = node.clone();
+            let mut count = 0;
+            let completed = actual.visit_local_writes_mut(&mut |slot| {
+                assert_eq!(slot.stable_id(), expected[count]);
+                *slot = replacements[count].clone();
+                count += 1;
+                count < limit
+            });
+            assert_eq!(count, expected.len().min(limit));
+            assert_eq!(completed, expected.len() < limit);
+            // Some structured nodes intentionally have non-reflexive PartialEq.
+            // Semantic Debug also checks the unchanged read slots/nested bodies.
+            assert_eq!(format!("{actual:?}"), format!("{reference:?}"));
+        }
+        let absent = RcLocal::default();
+        for id in expected.iter().copied().chain(std::iter::once(absent.stable_id())) {
+            let mut visited = 0;
+            let found = node.any_local_write(&mut |local| {
+                visited += 1;
+                local.stable_id() == id
+            });
+            let first = expected.iter().position(|&candidate| candidate == id);
+            assert_eq!(found, first.is_some());
+            assert_eq!(visited, first.map_or(expected.len(), |index| index + 1));
+        }
+    }
+
+    #[test]
+    fn write_visitors_match_legacy_slots_stopping_and_mutation() {
+        let locals: Vec<_> = (0..7).map(|_| RcLocal::default()).collect();
+        let left = vec![
+            locals[0].clone().into(),
+            crate::Index::new(locals[1].clone().into(), locals[2].clone().into()).into(),
+            crate::Global::from("global").into(),
+            locals[0].clone().into(), // repeated identity, separate write slot
+            locals[3].clone().into(),
+        ];
+        let assign = Assign::new(left, vec![locals[0].clone().into(), locals[4].clone().into()]);
+        for value in &assign.left { assert_conformance(value.clone()); }
+        assert_conformance(locals[0].clone()); // An RValue local is a read, not a write.
+        let nested: Block = vec![assign.clone().into()].into();
+        let mut next = crate::GenericForNext::new(
+            vec![locals[0].clone(), locals[0].clone(), locals[3].clone()],
+            locals[4].clone().into(), locals[5].clone(), locals[6].clone(),
+        );
+        next.res_locals.insert(1, crate::Index::new(locals[1].clone().into(), locals[2].clone().into()).into());
+        let mut writes = Vec::new();
+        next.visit_local_writes(&mut |local| { writes.push(local.stable_id()); true });
+        assert_eq!(writes, vec![locals[0].stable_id(), locals[0].stable_id(), locals[3].stable_id()]);
+        assert!(!writes.contains(&next.control.stable_id()));
+        let statements: Vec<Statement> = vec![
+            assign.clone().into(),
+            Assign::new(Vec::new(), vec![locals[0].clone().into()]).into(),
+            crate::NumForInit::new(locals[0].clone(), locals[0].clone(), locals[3].clone()).into(),
+            crate::NumForNext::new(locals[0].clone(), locals[1].clone().into(), locals[2].clone().into()).into(),
+            crate::NumericFor::new(locals[1].clone().into(), locals[2].clone().into(),
+                locals[3].clone().into(), locals[0].clone(), nested.clone()).into(),
+            crate::GenericForInit(assign, None).into(),
+            next.into(),
+            crate::GenericFor::new(vec![locals[0].clone(), locals[0].clone(), locals[3].clone()],
+                vec![locals[4].clone().into()], nested.clone()).into(),
+            crate::If::new(locals[0].clone().into(), nested.clone(), nested.clone()).into(),
+            crate::While::new(locals[0].clone().into(), nested.clone()).into(),
+            crate::Repeat::new(locals[0].clone().into(), nested.clone()).into(),
+            crate::Call::new(locals[0].clone().into(), vec![locals[1].clone().into()]).into(),
+            crate::MethodCall::new(locals[0].clone().into(), "method".into(), vec![locals[1].clone().into()]).into(),
+            crate::Return::new(vec![locals[0].clone().into()]).into(),
+            crate::SetList::new(locals[0].clone(), 1, vec![locals[1].clone().into()], Some(locals[2].clone().into())).into(),
+            crate::Close { locals: locals.clone() }.into(),
+            crate::Empty {}.into(), crate::Break {}.into(), crate::Continue {}.into(),
+            crate::Comment::new("comment".into()).into(),
+            crate::Label::from("label").into(), crate::Goto::new(crate::Label::from("label")).into(),
+        ];
+        for statement in statements { assert_conformance(statement); }
+        let closure = crate::Closure {
+            node_origin: Default::default(),
+            function: by_address::ByAddress(triomphe::Arc::new(parking_lot::Mutex::new(
+                crate::Function { body: nested, ..Default::default() }))),
+            upvalues: vec![crate::Upvalue::Copy(locals[0].clone()), crate::Upvalue::Ref(locals[1].clone())],
+        };
+        assert_conformance(RValue::from(closure));
+        assert_conformance(LValue::from(locals[0].clone()));
+    }
+
+    #[test]
+    fn write_visitor_defaults_support_existing_vector_only_implementations() {
+        #[derive(Clone, Debug)]
+        struct VectorOnly(Vec<RcLocal>, Vec<RcLocal>);
+        impl LocalRw for VectorOnly {
+            fn values_read(&self) -> Vec<&RcLocal> { self.0.iter().collect() }
+            fn values_read_mut(&mut self) -> Vec<&mut RcLocal> { self.0.iter_mut().collect() }
+            fn values_written(&self) -> Vec<&RcLocal> { self.1.iter().collect() }
+            fn values_written_mut(&mut self) -> Vec<&mut RcLocal> { self.1.iter_mut().collect() }
+        }
+        let original = RcLocal::default();
+        let other = RcLocal::default();
+        let mut value = VectorOnly(vec![original.clone()], vec![original.clone(), other.clone(), original.clone()]);
+        assert_conformance(value.clone());
+        let replacement = RcLocal::default();
+        value.replace_values_written(&original, &replacement);
+        assert_eq!(value.0, vec![original]);
+        assert_eq!(value.1, vec![replacement.clone(), other, replacement]);
+    }
+}

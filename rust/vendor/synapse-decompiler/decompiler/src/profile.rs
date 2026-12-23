@@ -44,7 +44,7 @@ pub fn write_json() -> io::Result<()> {
     let binary = std::env::current_exe()?;
     let binary_sha256 = format!("{:x}", Sha256::digest(std::fs::read(&binary)?));
     let metadata = serde_json::json!({
-        "schema_version": 1, "model": "synapse-v27-pass-thread-wall-v1",
+        "schema_version": 1, "model": "tovek-pass-thread-wall-v1",
         "binary": binary, "binary_sha256": binary_sha256, "version": env!("CARGO_PKG_VERSION"),
         "command": std::env::args().collect::<Vec<_>>(),
         "logical_processors": std::thread::available_parallelism().map(|n| n.get()).ok(),

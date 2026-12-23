@@ -118,3 +118,35 @@ pub fn guard_expression_cost(value: &RValue) -> usize {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{expression_cost, MAX_COLLAPSED_EXPRESSION_COST};
+    use crate::{Binary, BinaryOperation, Global, Literal, RValue};
+
+    fn global(name: &str) -> RValue {
+        RValue::Global(Global::from(name))
+    }
+
+    fn binary(left: RValue, operation: BinaryOperation, right: RValue) -> RValue {
+        Binary::new(left, right, operation).into()
+    }
+
+    #[test]
+    fn mixed_logic_and_nested_comparison_pay_readability_penalties() {
+        let comparison = binary(
+            global("value"),
+            BinaryOperation::GreaterThan,
+            RValue::Literal(Literal::Number(0.0)),
+        );
+        let expression = binary(
+            binary(global("enabled"), BinaryOperation::And, comparison),
+            BinaryOperation::Or,
+            global("fallback"),
+        );
+
+        // Seven nodes + two for the and/or transition + three for the nested
+        // comparison.
+        assert_eq!(expression_cost(&expression), 12);
+        assert!(expression_cost(&expression) < MAX_COLLAPSED_EXPRESSION_COST);
+    }
+}
