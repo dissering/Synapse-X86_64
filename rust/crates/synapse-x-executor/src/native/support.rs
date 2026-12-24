@@ -8,7 +8,7 @@ use std::ffi::{c_char, CStr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use guest::abi::ThunkPage;
-use guest::layout::{LS_BASE, LS_GLOBALS, LS_STACK_LAST, LS_TOP, TAG_BOOLEAN, TAG_FUNCTION,
+use guest::layout::{LS_BASE, LS_GLOBALS, LS_NAMECALL, LS_STACK_LAST, LS_TOP, TAG_BOOLEAN, TAG_FUNCTION,
     TAG_NIL, TAG_NUMBER, TAG_STRING, TAG_TABLE, TSTRING_DATA, TSTRING_LEN, TVALUE_STRIDE};
 use guest::memory::{plausible_ptr, read_ptr, read_raw, read_u8, read_u32, write_ptr, write_raw};
 
@@ -649,9 +649,43 @@ pub(crate) fn newindex_object(lua_state: usize, object: &Cell, name: &str,
     newindex_metatable(lua_state, object, cell_address(&metatable), name, value)
 }
 
-/// Calls `object:name(...)` through the same field rules.
+/// Resolves the raw metatable of `object` through the executor's getrawmetatable.
+fn raw_metatable(lua_state: usize, object: &Cell) -> Result<Option<usize>, usize> {
+    let Some(getrawmetatable) = global_function(lua_state, "getrawmetatable") else {
+        return Ok(None);
+    };
+    let count = call_lua(lua_state, getrawmetatable, &[*object])?;
+    if count < 1 { return Ok(None); }
+    let Some(metatable) = result_cell(lua_state, 0).filter(|cell| cell_tag(cell) == TAG_TABLE)
+        else { return Ok(None); };
+    let pointer = cell_address(&metatable);
+    Ok(is_table_object(pointer).then_some(pointer))
+}
+
+fn namecall_object(lua_state: usize, object: &Cell, name: &str, extra: &[Cell])
+    -> Result<Option<usize>, usize> {
+    let Some(metatable) = raw_metatable(lua_state, object)? else { return Ok(None); };
+    let Some((value, tag)) = lookup_string_field(metatable, "__namecall") else { return Ok(None); };
+    if tag & TAG_MASK != TAG_FUNCTION || !plausible_ptr(value) { return Ok(None); }
+    let Some(name_cell) = push_text(lua_state, name) else { return Ok(None); };
+    let Some(_keep) = Keep::store(lua_state, &name_cell) else { return Ok(None); };
+    let mut arguments = Vec::with_capacity(extra.len() + 1);
+    arguments.push(*object);
+    arguments.extend_from_slice(extra);
+    let previous = read_ptr(lua_state + LS_NAMECALL);
+    let _ = write_ptr(lua_state + LS_NAMECALL, cell_address(&name_cell));
+    let result = call_lua(lua_state, value, &arguments);
+    let _ = write_ptr(lua_state + LS_NAMECALL, previous.unwrap_or(0));
+    result.map(Some)
+}
+
+/// Calls `object:name(...)`: namecall first when the metatable provides it,
+/// otherwise field lookup followed by a plain call.
 pub(crate) fn call_object(lua_state: usize, object: &Cell, name: &str,
     extra: &[Cell]) -> Result<usize, usize> {
+    if let Some(count) = namecall_object(lua_state, object, name, extra)? {
+        return Ok(count);
+    }
     let Some(method) = index_object(lua_state, object, name)? else {
         return Err(0);
     };

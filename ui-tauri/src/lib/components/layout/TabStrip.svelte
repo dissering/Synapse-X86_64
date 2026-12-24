@@ -162,6 +162,6 @@
 		font-size: 10pt;
 	}
 	.add:hover {
-		background: #4d4d4d;
+		background: rgb(77 77 77 / var(--theme-ui-alpha));
 	}
 </style>

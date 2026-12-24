@@ -16,6 +16,7 @@ const MAX_SCRIPT_BYTES: usize = scripts::MAX_SCRIPT_BYTES;
 fn payload_allowed(len: usize) -> bool {
     len != 0 && len <= MAX_SCRIPT_BYTES
 }
+const SESSION_RECOVERY_BUDGET: Duration = Duration::from_secs(90);
 const PENDING_GAME_MASK_MESSAGE: &str =
     "bootstrap 0: no two live game Protos share the normal capability mask";
 const PENDING_SCRIPT_JOB_MESSAGE: &str = "matching script job not found";
@@ -57,8 +58,13 @@ fn is_not_attached(message: &str) -> bool {
 /// A failure is only worth retrying while the client is alive and the cause is
 /// transient. A missing executor pipe will not appear by waiting: attaching or
 /// restarting the game is the fix.
+fn is_permanent_engine_failure(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("guest state faulted") || lower.contains("restart the game session")
+}
+
 fn should_retry(message: &str) -> bool {
-    if is_not_attached(message) {
+    if is_not_attached(message) || is_permanent_engine_failure(message) {
         return false;
     }
     is_session_transition_message(message)
@@ -258,18 +264,12 @@ pub async fn prepare(state: &AppState, pid: u32) -> BackendResult {
             };
         }
     };
-    if session == 0 {
-        state.clear_prepared(pid);
-        return BackendResult {
-            pid,
-            success: false,
-            message: "The game is changing servers or still loading. Try again when the new session is ready."
-                .to_string(),
-        };
-    }
-    if let Some(prepared) = state.prepared_runtime(pid) {
-        if prepared.session == session && prepared.tag == tag && Some(prepared.start_filetime) == start {
-            return BackendResult { pid, success: true, message: "Executor ready.".to_string() };
+    let mut session = session;
+    if session != 0 {
+        if let Some(prepared) = state.prepared_runtime(pid) {
+            if prepared.session == session && prepared.tag == tag && Some(prepared.start_filetime) == start {
+                return BackendResult { pid, success: true, message: "Executor ready.".to_string() };
+            }
         }
     }
     state.clear_prepared(pid);
@@ -323,7 +323,7 @@ pub async fn prepare(state: &AppState, pid: u32) -> BackendResult {
         drop(pipe);
         if status[0] == b'1' {
             let current = query_session(pid, &tag, 1500).await.unwrap_or(0);
-            if current == 0 || current != session {
+            if current == 0 || (session != 0 && current != session) {
                 return BackendResult {
                     pid,
                     success: false,
@@ -331,6 +331,7 @@ pub async fn prepare(state: &AppState, pid: u32) -> BackendResult {
                         .to_string(),
                 };
             }
+            session = current;
             state.set_prepared(
                 pid,
                 PreparedRuntime {
@@ -381,7 +382,7 @@ pub async fn prepare(state: &AppState, pid: u32) -> BackendResult {
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
         if clients::identity_for_pid(pid).map(|identity| identity.start_filetime) != start
-            || query_session(pid, &tag, 1500).await.unwrap_or(0) != session
+            || (session != 0 && query_session(pid, &tag, 1500).await.unwrap_or(0) != session)
         {
             return BackendResult {
                 pid,
@@ -470,7 +471,7 @@ pub async fn execute(state: &AppState, pid: u32, source: &str) -> BackendExecuti
         let preparation = prepare(state, pid).await;
         if !preparation.success {
             if should_retry(&preparation.message)
-                && recovery.elapsed() < Duration::from_secs(30)
+                && recovery.elapsed() < SESSION_RECOVERY_BUDGET
                 && clients::identity_for_pid(pid).is_some()
             {
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -487,7 +488,7 @@ pub async fn execute(state: &AppState, pid: u32, source: &str) -> BackendExecuti
         let result = queue_source(state, pid, &tag, payload).await;
         if !result.success
             && should_retry(&result.message)
-            && recovery.elapsed() < Duration::from_secs(30)
+            && recovery.elapsed() < SESSION_RECOVERY_BUDGET
             && clients::identity_for_pid(pid).is_some()
         {
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -495,7 +496,7 @@ pub async fn execute(state: &AppState, pid: u32, source: &str) -> BackendExecuti
         }
         if !result.success
             && is_session_transition_message(&result.output)
-            && recovery.elapsed() < Duration::from_secs(30)
+            && recovery.elapsed() < SESSION_RECOVERY_BUDGET
             && clients::identity_for_pid(pid).is_some()
         {
             tokio::time::sleep(Duration::from_millis(250)).await;

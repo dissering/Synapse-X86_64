@@ -581,7 +581,7 @@
 								initialContent={tab.content}
 								themeName={settings.value.editorTheme}
 								customHtml={customEditorHtml}
-								opacity={theme.user.editorOpacity}
+								opacity={theme.user.uiOpacity}
 								onregister={(api) => aceApis.set(tab.id, api)}
 							/>
 						</div>

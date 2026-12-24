@@ -116,64 +116,9 @@
 				</div>
 
 				<label class="field">
-					<span class="label">Background opacity <b>{draft.backgroundOpacity}%</b></span>
-					<input type="range" min="0" max="100" step="1" bind:value={draft.backgroundOpacity} />
+					<span class="label">UI opacity <b>{draft.uiOpacity}%</b></span>
+					<input type="range" min="0" max="100" step="1" bind:value={draft.uiOpacity} />
 				</label>
-
-				<div class="field">
-					<span class="label">Dim overlay</span>
-					<div class="row">
-						<input class="swatch" type="color" bind:value={draft.dimColor} aria-label="Dim colour" />
-						<input
-							class="slider"
-							type="range"
-							min="0"
-							max="100"
-							step="1"
-							bind:value={draft.dimOpacity}
-							aria-label="Dim opacity"
-						/>
-						<span class="value">{draft.dimOpacity}%</span>
-					</div>
-				</div>
-
-				<div class="field">
-					<span class="label">Surface opacity</span>
-					<div class="opacity-grid">
-						<label>
-							<span>Window <b>{draft.formOpacity}%</b></span>
-							<input type="range" min="0" max="100" step="1" bind:value={draft.formOpacity} />
-						</label>
-						<label>
-							<span>Title bars <b>{draft.topbarOpacity}%</b></span>
-							<input type="range" min="0" max="100" step="1" bind:value={draft.topbarOpacity} />
-						</label>
-						<label>
-							<span>Panels <b>{draft.panelOpacity}%</b></span>
-							<input type="range" min="0" max="100" step="1" bind:value={draft.panelOpacity} />
-						</label>
-						<label>
-							<span>Buttons <b>{draft.buttonOpacity}%</b></span>
-							<input type="range" min="0" max="100" step="1" bind:value={draft.buttonOpacity} />
-						</label>
-						<label>
-							<span>Lists <b>{draft.listOpacity}%</b></span>
-							<input type="range" min="0" max="100" step="1" bind:value={draft.listOpacity} />
-						</label>
-						<label>
-							<span>Tabs <b>{draft.tabOpacity}%</b></span>
-							<input type="range" min="0" max="100" step="1" bind:value={draft.tabOpacity} />
-						</label>
-						<label>
-							<span>Inputs / text <b>{draft.inputOpacity}%</b></span>
-							<input type="range" min="0" max="100" step="1" bind:value={draft.inputOpacity} />
-						</label>
-						<label>
-							<span>Editor <b>{draft.editorOpacity}%</b></span>
-							<input type="range" min="0" max="100" step="1" bind:value={draft.editorOpacity} />
-						</label>
-					</div>
-				</div>
 
 				<div class="field">
 					<span class="label">Accent colour</span>
@@ -285,26 +230,7 @@
 		align-items: center;
 		gap: 6px;
 	}
-	.opacity-grid {
-		display: grid;
-		grid-template-columns: 1fr 1fr;
-		gap: 6px 10px;
-	}
-	.opacity-grid label {
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
-		font-size: 8pt;
-		color: var(--label-fg);
-	}
-	.opacity-grid b {
-		font-weight: 400;
-		opacity: 0.8;
-	}
-	.opacity-grid input[type='range'] {
-		width: 100%;
-	}
-	.hint {
+		.hint {
 		color: var(--label-fg);
 		opacity: 0.7;
 		font-size: 8pt;
@@ -319,13 +245,6 @@
 		padding: 0;
 		border: 1px solid #808080;
 		background: transparent;
-	}
-	.slider {
-		flex: 1;
-	}
-	.value {
-		width: 34px;
-		text-align: right;
 	}
 	input[type='range'] {
 		width: 100%;

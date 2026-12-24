@@ -174,7 +174,7 @@
 		font-size: 9pt;
 	}
 	.title-close:hover {
-		background: #e81123;
+		background: rgb(232 17 35 / var(--theme-ui-alpha));
 		color: #ffffff;
 	}
 	.body {

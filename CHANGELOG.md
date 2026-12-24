@@ -166,3 +166,16 @@ Sections use the public categories Added, Fixed and Removed.
 
 ### Removed
 - Ace editor as the default script editor.
+
+## v0.5.5
+
+### Added
+- One UI opacity control replaces the per-surface opacity sliders and fades every window surface, control, dialog and editor together.
+- Latest offsets, enums and fflags are included in the offset dumper.
+
+### Fixed
+- Executor initialization and the Instance metamethod guard no longer crash or corrupt yields after joining a game.
+- Script execution recovers across server changes and reports the real session fault instead of claiming the game is still loading.
+
+### Removed
+- Internal test folders are no longer published in the repository.

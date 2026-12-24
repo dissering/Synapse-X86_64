@@ -64,7 +64,7 @@
 	}
 	.inputbox {
 		width: 380px;
-		background: #f0f0f0;
+		background: rgb(240 240 240 / var(--theme-ui-alpha));
 		color: #000000;
 		border: 1px solid #8c8c8c;
 		box-shadow: 2px 2px 6px rgba(0, 0, 0, 0.4);
@@ -88,7 +88,7 @@
 		font-size: 9pt;
 	}
 	.title-close:hover {
-		background: #e81123;
+		background: rgb(232 17 35 / var(--theme-ui-alpha));
 		color: #ffffff;
 	}
 	.body {
@@ -103,7 +103,7 @@
 	.field {
 		height: 23px;
 		border: 1px solid #7a7a7a;
-		background: #ffffff;
+		background: rgb(255 255 255 / var(--theme-ui-alpha));
 		color: #000000;
 		padding: 0 4px;
 		font-family: 'Segoe UI', sans-serif;
@@ -122,13 +122,13 @@
 	.buttons button {
 		min-width: 75px;
 		height: 23px;
-		background: #e1e1e1;
+		background: rgb(225 225 225 / var(--theme-ui-alpha));
 		border: 1px solid #adadad;
 		font-family: 'Segoe UI', sans-serif;
 		font-size: 9pt;
 	}
 	.buttons button:hover {
-		background: #e5f1fb;
+		background: rgb(229 241 251 / var(--theme-ui-alpha));
 		border-color: #0078d7;
 	}
 </style>

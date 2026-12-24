@@ -103,28 +103,23 @@ function radius(value: unknown): number {
 export function normalizeTheme(value: unknown): ThemeSettings {
 	const record = value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
 	const backgroundPath = typeof record.backgroundPath === 'string' ? record.backgroundPath : '';
-	// Pre-v3 files had no surface sliders; they auto-faded the shell and
-	// panels while a background was set, so keep that look as the default.
-	const legacyForm = backgroundPath ? 40 : 100;
-	const legacyPanel = backgroundPath ? 60 : 100;
-	const opacity = (key: string, fallback: number) =>
-		record[key] === undefined ? fallback : percent(record[key], fallback);
+	const legacyOpacity = () => {
+		const keys = ['formOpacity', 'topbarOpacity', 'panelOpacity', 'buttonOpacity',
+			'listOpacity', 'tabOpacity', 'inputOpacity', 'editorOpacity'];
+		const values = keys.map((key) => record[key]).filter((entry) => entry !== undefined)
+			.map((entry) => percent(entry, 100));
+		if (values.length === 0) return backgroundPath ? 60 : 100;
+		return Math.round(values.reduce((sum, entry) => sum + entry, 0) / values.length);
+	};
+	const uiOpacity = record.uiOpacity === undefined
+		? legacyOpacity()
+		: percent(record.uiOpacity, DEFAULT_THEME_SETTINGS.uiOpacity);
 	return {
 		backgroundPath,
-		backgroundOpacity: percent(record.backgroundOpacity, DEFAULT_THEME_SETTINGS.backgroundOpacity),
-		dimColor: hexColor(record.dimColor, DEFAULT_THEME_SETTINGS.dimColor),
-		dimOpacity: percent(record.dimOpacity, DEFAULT_THEME_SETTINGS.dimOpacity),
+		uiOpacity,
 		accentColor: hexColor(record.accentColor, DEFAULT_THEME_SETTINGS.accentColor),
 		textColor: hexColor(record.textColor, DEFAULT_THEME_SETTINGS.textColor),
-		cornerRadius: radius(record.cornerRadius),
-		formOpacity: opacity('formOpacity', legacyForm),
-		topbarOpacity: opacity('topbarOpacity', legacyPanel),
-		panelOpacity: opacity('panelOpacity', legacyPanel),
-		buttonOpacity: opacity('buttonOpacity', 100),
-		listOpacity: opacity('listOpacity', 100),
-		tabOpacity: opacity('tabOpacity', 100),
-		inputOpacity: opacity('inputOpacity', 100),
-		editorOpacity: opacity('editorOpacity', 100)
+		cornerRadius: radius(record.cornerRadius)
 	};
 }
 
@@ -218,14 +213,8 @@ class ThemeStore {
 		root.setProperty('--theme-accent', user.accentColor);
 		root.setProperty('--theme-text', user.textColor);
 		root.setProperty('--theme-radius', `${user.cornerRadius}px`);
-		root.setProperty('--theme-panel-alpha', String(alphaPercent(user.panelOpacity)));
-		root.setProperty('--theme-shell-alpha', String(alphaPercent(user.formOpacity)));
-		root.setProperty('--theme-topbar-alpha', String(alphaPercent(user.topbarOpacity)));
-		root.setProperty('--theme-button-alpha', String(alphaPercent(user.buttonOpacity)));
-		root.setProperty('--theme-list-alpha', String(alphaPercent(user.listOpacity)));
-		root.setProperty('--theme-editor-opacity', String(alphaPercent(user.editorOpacity)));
-		root.setProperty('--theme-tab-alpha', String(alphaPercent(user.tabOpacity)));
-		root.setProperty('--theme-input-alpha', String(alphaPercent(user.inputOpacity)));
+		root.setProperty('--theme-ui-alpha', String(alphaPercent(user.uiOpacity)));
+		root.setProperty('--theme-editor-opacity', String(alphaPercent(user.uiOpacity)));
 		if (user.accentColor !== DEFAULT_THEME_SETTINGS.accentColor) {
 			root.setProperty('--button-hover', user.accentColor);
 			root.setProperty('--button-press', shadeHex(user.accentColor, -0.25));
@@ -299,28 +288,19 @@ class ThemeStore {
 			variables['--button-press'] = shadeHex(user.accentColor, -0.25);
 		}
 
-		const formAlpha = alphaPercent(user.formOpacity);
-		const topbarAlpha = alphaPercent(user.topbarOpacity);
-		const panelAlpha = alphaPercent(user.panelOpacity);
-		const buttonAlpha = alphaPercent(user.buttonOpacity);
-		const listAlpha = alphaPercent(user.listOpacity);
-		const tabAlpha = alphaPercent(user.tabOpacity);
-		const inputAlpha = alphaPercent(user.inputOpacity);
-		variables['--form-bg'] = withAlpha(variables['--form-bg'], formAlpha);
-		variables['--topbar-bg'] = withAlpha(variables['--topbar-bg'], topbarAlpha);
-		variables['--panel-bg'] = withAlpha(variables['--panel-bg'], panelAlpha);
-		variables['--main-panel-bg'] = withAlpha(variables['--main-panel-bg'], panelAlpha);
-		variables['--button-bg'] = withAlpha(variables['--button-bg'], buttonAlpha);
-		variables['--list-bg'] = withAlpha(variables['--list-bg'], listAlpha);
-		variables['--tab-bg'] = withAlpha(variables['--tab-bg'], tabAlpha);
-		variables['--tab-item-bg'] = withAlpha('#6f6f6f', tabAlpha);
-		variables['--tab-item-selected'] = withAlpha('#818181', tabAlpha);
-		variables['--tab-item-hover'] = withAlpha('#787878', tabAlpha);
-		variables['--tab-add-color'] = withAlpha('#454545', tabAlpha);
-		variables['--combo-bg'] = withAlpha(variables['--combo-bg'], inputAlpha);
-		variables['--textbox-bg'] = withAlpha(variables['--textbox-bg'], inputAlpha);
-		variables['--rich-bg'] = withAlpha(variables['--rich-bg'], inputAlpha);
-		variables['--editor-opacity'] = String(alphaPercent(user.editorOpacity));
+		const uiAlpha = alphaPercent(user.uiOpacity);
+		for (const key of [
+			'--form-bg', '--topbar-bg', '--panel-bg', '--main-panel-bg', '--button-bg',
+			'--button-hover', '--button-press', '--list-bg', '--tab-bg', '--combo-bg',
+			'--textbox-bg', '--rich-bg'
+		]) {
+			variables[key] = withAlpha(variables[key], uiAlpha);
+		}
+		variables['--tab-item-bg'] = withAlpha('#6f6f6f', uiAlpha);
+		variables['--tab-item-selected'] = withAlpha('#818181', uiAlpha);
+		variables['--tab-item-hover'] = withAlpha('#787878', uiAlpha);
+		variables['--tab-add-color'] = withAlpha('#454545', uiAlpha);
+		variables['--editor-opacity'] = String(uiAlpha);
 		return variables;
 	}
 

@@ -82,7 +82,7 @@
 	.msgbox {
 		min-width: 370px;
 		max-width: 530px;
-		background: #f0f0f0;
+		background: rgb(240 240 240 / var(--theme-ui-alpha));
 		color: #000000;
 		border: 1px solid #8c8c8c;
 		box-shadow: 2px 2px 6px rgba(0, 0, 0, 0.4);
@@ -94,7 +94,7 @@
 		display: flex;
 		align-items: center;
 		padding: 0 4px 0 10px;
-		background: #f0f0f0;
+		background: rgb(240 240 240 / var(--theme-ui-alpha));
 		border-bottom: 1px solid #e2e2e2;
 	}
 	.title-close {
@@ -108,7 +108,7 @@
 		font-size: 9pt;
 	}
 	.title-close:hover {
-		background: #e81123;
+		background: rgb(232 17 35 / var(--theme-ui-alpha));
 		color: #ffffff;
 	}
 	.body {
@@ -141,17 +141,17 @@
 	.buttons button {
 		min-width: 75px;
 		height: 23px;
-		background: #e1e1e1;
+		background: rgb(225 225 225 / var(--theme-ui-alpha));
 		border: 1px solid #adadad;
 		font-family: 'Segoe UI', sans-serif;
 		font-size: 9pt;
 		color: #000000;
 	}
 	.buttons button:hover {
-		background: #e5f1fb;
+		background: rgb(229 241 251 / var(--theme-ui-alpha));
 		border-color: #0078d7;
 	}
 	.buttons button:active {
-		background: #cce4f7;
+		background: rgb(204 228 247 / var(--theme-ui-alpha));
 	}
 </style>

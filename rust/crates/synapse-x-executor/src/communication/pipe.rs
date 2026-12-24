@@ -449,6 +449,7 @@ fn prepare_environment_on_vm() -> Result<(), String> {
             for stage in 1..=crate::ENVIRONMENT_STAGE_COUNT {
                 crate::ensure_environment_stage(stage)?;
             }
+            crate::install_signal_guard_after_environment()?;
             Ok(())
         });
         match result {

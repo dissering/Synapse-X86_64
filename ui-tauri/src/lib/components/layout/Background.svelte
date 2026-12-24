@@ -8,9 +8,6 @@
 
 	const path = $derived(theme.user.backgroundPath);
 	const kind = $derived(backgroundKind(path));
-	const opacity = $derived(theme.user.backgroundOpacity / 100);
-	const dimColor = $derived(theme.user.dimColor);
-	const dimOpacity = $derived(theme.user.dimOpacity / 100);
 
 	// The muted attribute alone does not always set the property autoplay
 	// policy checks, so force it before the element starts playing.
@@ -87,7 +84,7 @@
 
 <div class="theme-layer" aria-hidden="true">
 	{#if source && kind !== 'none'}
-		<div class="media" style:opacity={String(opacity)}>
+		<div class="media">
 			{#if kind === 'video'}
 				<video {@attach mute} src={source} autoplay muted loop playsinline preload="auto"></video>
 			{:else}
@@ -95,7 +92,6 @@
 			{/if}
 		</div>
 	{/if}
-	<div class="dim" style:background-color={dimColor} style:opacity={String(dimOpacity)}></div>
 </div>
 
 <style>
@@ -108,8 +104,7 @@
 		overflow: hidden;
 		pointer-events: none;
 	}
-	.media,
-	.dim {
+	.media {
 		position: absolute;
 		inset: 0;
 	}

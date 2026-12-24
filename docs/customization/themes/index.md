@@ -84,16 +84,15 @@ Coming in the next build: the Theme dialog, opened from **Options → Theme Sett
 | Control | Effect |
 | --- | --- |
 | Choose Background... / Remove | Picks a local image or video, or clears it |
-| Background opacity | 0-100% |
-| Dim overlay | Overlay colour and opacity over the background |
+| UI opacity | 0-100%; fades every window surface, control, dialog and editor together |
 | Accent colour | Accent used by controls |
 | Text colour | Base text colour |
 | Corner radius | Panel corner radius, 0-24 px in the dialog |
 | Editor theme | Same choice as the Options drop-down |
 
-**Options → Choose Background...** sets only the background file. **Apply** saves, **Reset** restores the defaults in the dialog, **Cancel** discards the preview.
+**Options -> Choose Background...** sets only the background file. **Apply** saves, **Reset** restores the defaults in the dialog, **Cancel** discards the preview.
 
-The values are stored in `settings.bin` (`backgroundPath`, `backgroundOpacity`, `dimColor`, `dimOpacity`, `accentColor`, `textColor`, `cornerRadius`). Background media is copied into the managed folder described below; nothing outside it is loaded.
+The values are stored in `settings.bin` (`backgroundPath`, `uiOpacity`, `accentColor`, `textColor`, `cornerRadius`). Background media is copied into the managed folder described below; nothing outside it is loaded.
 
 ## Where background media is stored
 

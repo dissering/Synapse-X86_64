@@ -424,19 +424,7 @@ fn callback_init(lua_state: usize) -> Result<usize, usize> {
     let tracked = support::table_cell(stored(&TRACKED).ok_or(0usize)?);
     let Some(handler) = support::push_closure(lua_state, handler_thunk,
         c"callback newindex", &[previous, tracked]) else { return Ok(0); };
-    let Some(factory) = support::global_table(lua_state, "__synx_metamethod_guard_raw")
-        .filter(|_| true) else { return Ok(0); };
-    let _ = factory;
-    let Some(factory) = support::global_function(lua_state, "__synx_metamethod_guard_raw")
-        else { return Ok(0); };
-    let names = CALLBACK_NAMES.join("\0");
-    let Some(names_cell) = support::push_text(lua_state, &names) else { return Ok(0); };
-    let count = support::call_lua(lua_state, factory,
-        &[previous, support::function_cell(handler), names_cell,
-            support::number_cell(1.0)])?;
-    if count < 1 { return Ok(0); }
-    let Some(guard) = support::result_cell(lua_state, 0).filter(|cell| support::cell_tag(cell) == TAG_FUNCTION)
-        else { return Ok(0); };
+    let handler_cell = support::function_cell(handler);
     let (Some(isreadonly), Some(setreadonly), Some(rawset), Some(pcall)) =
         (support::global_function(lua_state, "isreadonly"),
             support::global_function(lua_state, "setreadonly"),
@@ -448,7 +436,7 @@ fn callback_init(lua_state: usize) -> Result<usize, usize> {
         &[support::table_cell(metatable), support::boolean_cell(false)]); }
     let count = support::call_lua(lua_state, pcall,
         &[support::function_cell(rawset), support::table_cell(metatable),
-            text_cell(lua_state, "__newindex").unwrap_or_else(support::nil_cell), guard])?;
+            text_cell(lua_state, "__newindex").unwrap_or_else(support::nil_cell), handler_cell])?;
     let ok = count >= 2 && support::result_boolean(lua_state, 0);
     if readonly { let _ = support::call_lua(lua_state, setreadonly,
         &[support::table_cell(metatable), support::boolean_cell(true)]); }

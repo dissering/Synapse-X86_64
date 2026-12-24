@@ -83,7 +83,7 @@
 		z-index: 200;
 		min-width: 160px;
 		padding: 2px 0;
-		background: #f0f0f0;
+		background: rgb(240 240 240 / var(--theme-ui-alpha));
 		border: 1px solid #a0a0a0;
 		box-shadow: 1px 1px 2px rgba(0, 0, 0, 0.35);
 		color: #000000;
@@ -99,7 +99,7 @@
 		white-space: nowrap;
 	}
 	.entry:hover:not(.disabled) {
-		background: #cce8ff;
+		background: rgb(204 232 255 / var(--theme-ui-alpha));
 		box-shadow: inset 0 0 0 1px #99c9ef;
 	}
 	.entry.disabled {
@@ -108,6 +108,6 @@
 	.separator {
 		height: 1px;
 		margin: 3px 0;
-		background: #d0d0d0;
+		background: rgb(208 208 208 / var(--theme-ui-alpha));
 	}
 </style>

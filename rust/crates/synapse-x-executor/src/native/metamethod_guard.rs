@@ -431,35 +431,15 @@ local function namecall_guard(self, ...)
     return original_namecall(self, ...)
 end
 
-local guard_factory = rawget(getgenv(), "__synx_metamethod_guard_raw")
-assert(type(guard_factory) == "function", "metamethod guard backend is unavailable")
-local function guard_specials(extra)
-    local seen, names = {}, {}
-    local function add(name)
-        if type(name) == "string" and name ~= "" and not seen[name] then
-            seen[name] = true
-            names[#names + 1] = name
-        end
-    end
-    for _, name in ipairs(extra) do add(name) end
-    for name in pairs(denied_by_method) do add(name) end
-    table.sort(names)
-    return table.concat(names, "\0")
-end
-local function install_guard(method_name, original, handler, specials, mode)
+local function install_guard(method_name, original, handler)
     assert(type(original) == "function", "Instance " .. method_name .. " metamethod is unavailable")
-    local guard = guard_factory(original, handler, specials, mode)
-    assert(type(guard) == "function", "could not create Instance " .. method_name .. " guard")
+    assert(type(handler) == "function", "Instance " .. method_name .. " guard is unavailable")
     local readonly = isreadonly(instance_mt)
     if readonly then setreadonly(instance_mt, false) end
-    local ok, reason = pcall(rawset, instance_mt, method_name, guard)
+    local ok, reason = pcall(rawset, instance_mt, method_name, handler)
     if readonly then setreadonly(instance_mt, true) end
     assert(ok, reason)
 end
-install_guard("__index", original_index, index_guard,
-    guard_specials({"HttpGet", "HttpGetAsync", "HttpPost", "HttpPostAsync"}), 0)
-install_guard("__namecall", original_namecall, namecall_guard,
-    guard_specials({"HttpGet", "HttpGetAsync", "HttpPost", "HttpPostAsync",
-        "BindToRenderStep", "UnbindFromRenderStep"}), 2)
-
+install_guard("__index", original_index, index_guard)
+install_guard("__namecall", original_namecall, namecall_guard)
 end"#;

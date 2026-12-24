@@ -2361,11 +2361,15 @@ pub fn ready_snapshot() -> Result<Snapshot, String> {
 
 pub fn identity() -> String {
     let mut engine = lock_engine();
-    if !engine.ensure() {
-        return String::new();
-    }
+    let ready = engine.ensure();
     let guest = engine.guest();
     let session = guest.data_model();
+    if session == 0 {
+        return String::new();
+    }
+    if !ready {
+        return format!("0\t\t{session}");
+    }
     let player = guest.local_player();
     if !guest.is_instance(player) {
         return format!("0\t\t{session}");
@@ -2398,6 +2402,12 @@ pub fn session_generation() -> u64 {
         return 0;
     }
     engine.generation()
+}
+
+/// Last engine attach/fault reason, empty when healthy or never attempted.
+pub fn last_failure() -> String {
+    let engine = lock_engine();
+    engine.last_fail().to_string()
 }
 
                                                                            

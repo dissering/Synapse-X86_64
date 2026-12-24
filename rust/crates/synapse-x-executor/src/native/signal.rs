@@ -1853,18 +1853,8 @@ fn namecall_guard(lua_state: usize, closure: usize) -> Result<usize, usize> {
 }
 
 fn install_signal_guard(lua_state: usize) -> Result<(), usize> {
-    crate::logging::trace::info("signal guard: start");
-    let Some(game) = support::global_value(lua_state, "game") else { return Ok(()); };
-    let Some(service_name) = support::push_text(lua_state, "RunService") else { return Ok(()); };
-    let run_service = match support::call_object(lua_state, &game, "GetService", &[service_name]) {
-        Ok(count) if count >= 1 => support::result_cell(lua_state, 0),
-        _ => None,
-    };
-    let Some(run_service) = run_service else { return Ok(()); };
-    crate::logging::trace::info("signal guard: got RunService");
-    let Ok(Some(sample)) = support::index_object(lua_state, &run_service, "Heartbeat")
+    let Some(sample) = support::argument_cell(lua_state, 1).filter(|cell| support::cell_tag(cell) != 0)
         else { return Ok(()); };
-    crate::logging::trace::info("signal guard: got Heartbeat");
     let (Some(getrawmetatable), Some(pcall)) =
         (support::script_global_function(lua_state, "getrawmetatable"),
             support::global_function(lua_state, "pcall")) else { return Ok(()); };
@@ -1873,14 +1863,12 @@ fn install_signal_guard(lua_state: usize) -> Result<(), usize> {
         Ok(count) => count,
         Err(_) => return Ok(()),
     };
-    crate::logging::trace::info(&format!("signal guard: getrawmetatable count={count}"));
     if count < 2 || !support::result_boolean(lua_state, 0) { return Ok(()); }
     let Some(metatable) = support::result_cell(lua_state, 1).filter(|cell| support::cell_tag(cell) == 6)
         else { return Ok(()); };
     let metatable = support::cell_address(&metatable);
     if support::lookup_string_field(metatable, "__namecall")
         .is_none_or(|(_, tag)| tag & support::TAG_MASK != TAG_FUNCTION) { return Ok(()); }
-    crate::logging::trace::info("signal guard: metatable has __namecall");
     let (Some(hook), Some(_getnamecall)) =
         (support::script_global_function(lua_state, "hookmetamethod"),
             support::script_global_function(lua_state, "getnamecallmethod")) else { return Ok(()); };
@@ -1889,22 +1877,18 @@ fn install_signal_guard(lua_state: usize) -> Result<(), usize> {
     let Some(replacement) = build_closure(lua_state, c"signal namecall guard", KIND_NAMECALL_GUARD,
         &[table_cell(state)]) else { return Ok(()); };
     let Some(method_name) = support::push_text(lua_state, "__namecall") else { return Ok(()); };
-    crate::logging::trace::info(&format!("signal guard: calling hookmetamethod hook={hook:#x} replacement={replacement:#x}"));
     let count = match support::call_lua(lua_state, pcall,
         &[support::function_cell(hook), sample, method_name, support::function_cell(replacement)]) {
         Ok(count) => count,
         Err(_) => return Ok(()),
     };
-    crate::logging::trace::info(&format!("signal guard: hookmetamethod returned count={count}"));
     let hooked = count >= 1 && support::result_boolean(lua_state, 0);
     let previous = if count >= 2 { support::result_cell(lua_state, 1) } else { None };
     if hooked && previous.as_ref().is_some_and(|cell| support::cell_tag(cell) == TAG_FUNCTION) {
         let previous = previous.unwrap();
-        let _ = support::set_field_value(lua_state, state,
-            "original", &previous);
+        let _ = support::set_field_value(lua_state, state, "original", &previous);
         return Ok(());
     }
-    crate::logging::trace::info("signal guard: hookmetamethod fallback");
     let Some(environment) = support::global_function(lua_state, "getgenv")
         .map(|function| support::call_lua(lua_state, function, &[]))
         .transpose()?
@@ -2177,6 +2161,8 @@ pub fn register() -> Result<(), String> {
         .and_then(|task| table_field_function(task, "spawn")) {
         RAW_TASK_SPAWN.store(spawn, Ordering::Release);
     }
+    let continuation = crate::native::newcclosure::yieldable_continuation();
+    if continuation == 0 { return Err("signal guard continuation is unavailable".into()); }
     guest::exec::with_guest_fs(|| unsafe {
         let push: unsafe extern "sysv64" fn(usize, unsafe extern "sysv64" fn(usize) -> i32,
             *const c_char, i32, usize) = std::mem::transmute(snapshot.image_base + PUSH_CCLOSURE_RVA);
@@ -2201,7 +2187,7 @@ pub fn register() -> Result<(), String> {
             c"__synx_signal_owner_actor_raw".as_ptr(), 0, 0);
         set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__synx_signal_owner_actor_raw".as_ptr());
         push(snapshot.lua_state, install_signal_guard_native,
-            c"__synx_signal_guard_install_raw".as_ptr(), 0, 0);
+            c"__synx_signal_guard_install_raw".as_ptr(), 0, continuation);
         set(snapshot.lua_state, LUA_GLOBALSINDEX, c"__synx_signal_guard_install_raw".as_ptr());
     });
     let lua_state = snapshot.lua_state;
@@ -2461,19 +2447,27 @@ mod tests {
 }
 /// Former `-- @wrapper signal.WRAPPER` block, now owned by this module.
 pub(crate) const WRAPPER_SOURCE: &str = r#"-- getconnections, firesignal and the callback guard live in native::signal.
-__synx_signal_guard_install_raw()"#;
+-- The callback guard is installed once a user-context chunk runs after setup."#;
+
+/// Runs in the first user-context chunk after the staged environment, where
+/// game access has the executor's normal identity and capability context.
+pub(crate) const POST_INSTALL_SOURCE: &str = r#"__synx_signal_guard_install_raw(game:GetService("RunService").Heartbeat)"#;
 
 #[cfg(test)]
 mod wrapper_tests {
-    use super::WRAPPER_SOURCE;
+    use super::{POST_INSTALL_SOURCE, WRAPPER_SOURCE};
 
     #[test]
-    fn wrapper_installs_the_native_namecall_guard() {
-        let statements: Vec<&str> = WRAPPER_SOURCE.lines().map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with("--")).collect();
-        assert_eq!(statements, ["__synx_signal_guard_install_raw()"]);
-        assert!(!WRAPPER_SOURCE.contains("hookmetamethod"),
+    fn wrapper_leaves_the_guard_for_the_user_context() {
+        assert!(WRAPPER_SOURCE.lines().all(|line| {
+            let line = line.trim();
+            line.is_empty() || line.starts_with("--")
+        }));
+        assert!(POST_INSTALL_SOURCE.contains("__synx_signal_guard_install_raw"));
+        assert!(POST_INSTALL_SOURCE.contains("GetService"));
+        assert!(!POST_INSTALL_SOURCE.contains("hookmetamethod"),
             "the guard lives in native::signal, not in the staged source");
         crate::scripts::luau::compile(WRAPPER_SOURCE).expect("signal wrapper source compiles");
+        crate::scripts::luau::compile(POST_INSTALL_SOURCE).expect("signal post-install source compiles");
     }
 }

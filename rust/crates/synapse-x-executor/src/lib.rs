@@ -23,6 +23,7 @@ use std::sync::atomic::Ordering as AtomicOrdering;
 
 static POST_HTTP_BYTECODE: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
 static HTTPGET_GUARD_BYTECODE: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
+static SIGNAL_POST_BYTECODE: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
 static HARDWARE_ID_BYTECODE: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
 static RUNTIME_WRAPPER_BYTECODE: OnceLock<Result<HashMap<&'static str, Vec<u8>>, String>> = OnceLock::new();
 static ENV_SESSION: Mutex<Option<u64>> = Mutex::new(None);
@@ -299,6 +300,14 @@ fn httpget_guard_bytecode() -> Result<&'static [u8], String> {
     }
 }
 
+fn signal_post_bytecode() -> Result<&'static [u8], String> {
+    match SIGNAL_POST_BYTECODE.get_or_init(||
+        scripts::luau::compile(native::signal::POST_INSTALL_SOURCE)) {
+        Ok(bytecode) => Ok(bytecode.as_slice()),
+        Err(error) => Err(error.clone()),
+    }
+}
+
 fn hardware_id_bytecode() -> Result<&'static [u8], String> {
     match HARDWARE_ID_BYTECODE.get_or_init(|| {
         let uuid = hardware::system_uuid().map_err(|error| format!("gethwid unavailable: {error}"))?;
@@ -331,6 +340,7 @@ pub(crate) fn prewarm_environment_bytecode() -> Result<(), String> {
     hardware_id_bytecode()?;
     post_http_bytecode()?;
     httpget_guard_bytecode()?;
+    signal_post_bytecode()?;
     if !warm {
         for &name in RUNTIME_WRAPPER_NAMES {
             runtime_wrapper_bytecode(name)?;
@@ -353,6 +363,13 @@ fn run_chunk(bytecode: &[u8], chunk: &str) -> Result<String, String> {
     } else {
         Err(outcome.diagnostic)
     }
+}
+
+/// Installs the signal callback guard inside the first user-context chunk, where
+/// game service lookup uses the executor identity and capability mask.
+pub(crate) fn install_signal_guard_after_environment() -> Result<(), String> {
+    let bytecode = signal_post_bytecode()?;
+    run_chunk(bytecode, "Synapse X User Script").map(|_| ())
 }
 
                                                                              
@@ -523,7 +540,12 @@ pub(crate) fn ensure_environment_stage(stage: u8) -> Result<bool, String> {
     }
     let generation = guest::exec::session_generation();
     if generation == 0 {
-        return Err("guest session is not attached".to_string());
+        let reason = guest::exec::last_failure();
+        return Err(if reason.is_empty() {
+            "guest session is not attached".to_string()
+        } else {
+            format!("guest session is not attached: {reason}")
+        });
     }
     if !environment_stage_pending(generation, stage)? {
         return Ok(false);
@@ -1033,7 +1055,7 @@ mod owned_wrapper_tests {
                 "Regex:Replace expects text and replacement", "Regex.Escape expects text"]),
             ("replication.WRAPPER", &["replicatesignal expects an RBXScriptSignal"]),
             ("script_bytecode.WRAPPER", &["getscripthash expects a Script Instance"]),
-            ("signal.WRAPPER", &["__synx_signal_guard_install_raw()"]),
+            ("signal.WRAPPER", &[]),
             ("teleport.WRAPPER", &["queue_on_teleport is unavailable"]),
             ("websocket.WRAPPER", &["WebSocket.connect expects a URL",
                 "Send expects a string", "WebSocket is closed",

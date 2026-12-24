@@ -52,7 +52,7 @@
 		flex: none;
 		width: 13px;
 		height: 13px;
-		background: #f0f0f0;
+		background: rgb(240 240 240 / var(--theme-ui-alpha));
 		border: 1px solid #8a8a8a;
 		position: relative;
 	}
