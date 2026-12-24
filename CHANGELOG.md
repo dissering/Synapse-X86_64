@@ -186,3 +186,9 @@ Sections use the public categories Added, Fixed and Removed.
 ### Fixed
 - Instance reference cloning no longer fails with a nil runtime error, so Myriad loads and runs without the delayed game crash.
 - Instance comparisons and instance scans return correct results and resume after waiting instead of hanging.
+
+
+## v0.5.7
+
+### Fixed
+- Running scripts from the UI no longer crashes the game after they print output, including the Myriad loader and simple print tests.

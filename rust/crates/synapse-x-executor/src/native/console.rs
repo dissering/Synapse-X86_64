@@ -439,9 +439,6 @@ const TAG_MASK: u32 = 0x0f;
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static EXECUTOR_GLOBALS: AtomicUsize = AtomicUsize::new(0);
-static CONSOLE_OUTPUT: AtomicUsize = AtomicUsize::new(0);
-static CHECK_CALLER: AtomicUsize = AtomicUsize::new(0);
-static CONSOLE_ENABLED: AtomicUsize = AtomicUsize::new(0);
 static KEEPALIVE: AtomicUsize = AtomicUsize::new(0);
 static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(1);
 
@@ -497,11 +494,6 @@ fn lua_truthy(cell: &[u8; TVALUE_STRIDE]) -> bool {
         TAG_BOOLEAN => cell[0] != 0,
         _ => true,
     }
-}
-
-/// Strict `value == true`, as the origin filter uses it.
-fn lua_is_true(cell: &[u8; TVALUE_STRIDE]) -> bool {
-    cell_tag(cell) == TAG_BOOLEAN && cell[0] != 0
 }
 
 fn lua_is_false(cell: &[u8; TVALUE_STRIDE]) -> bool {
@@ -778,17 +770,12 @@ fn format_values(lua_state: usize, scratch: &ArgumentScratch) -> Vec<u8> {
 }
 
 fn from_executor_thread(lua_state: usize) -> bool {
-    let caller = CHECK_CALLER.load(Ordering::Acquire);
-    if caller == 0 { return true; }
-    match call_lua(lua_state, caller, &[]) {
-        Ok(count) if count >= 1 => result_cell(lua_state, 0).is_some_and(|cell| lua_is_true(&cell)),
-        _ => false,
-    }
+    crate::native::origin::is_executor_context(lua_state)
 }
 
 fn console_enabled(lua_state: usize) -> bool {
-    let enabled = CONSOLE_ENABLED.load(Ordering::Acquire);
-    if enabled == 0 { return true; }
+    let Some(enabled) = executor_function(lua_state, "__synx_console_enabled_raw")
+        .or_else(|| global_function(lua_state, "__synx_console_enabled_raw")) else { return true; };
     match call_lua(lua_state, enabled, &[]) {
         Ok(count) if count >= 1 => !result_cell(lua_state, 0).is_some_and(|cell| lua_is_false(&cell)),
         Ok(_) => true,
@@ -797,8 +784,8 @@ fn console_enabled(lua_state: usize) -> bool {
 }
 
 fn report(level: f64, lua_state: usize, text: &[u8]) {
-    let output = CONSOLE_OUTPUT.load(Ordering::Acquire);
-    if output == 0 { return; }
+    let Some(output) = executor_function(lua_state, "__synx_console_output_raw")
+        .or_else(|| global_function(lua_state, "__synx_console_output_raw")) else { return; };
     if !from_executor_thread(lua_state) || !console_enabled(lua_state) { return; }
     let Some(text_cell) = push_text(lua_state, text) else { return; };
     let _ = pcall_lua(lua_state, output, &[cell_f64(level), text_cell]);
@@ -1090,9 +1077,6 @@ pub fn register() -> Result<(), String> {
     let globals = read_ptr(lua_state + LS_GLOBALS).filter(|&p| is_table_object(p))
         .ok_or("executor globals are unavailable for the console")?;
     EXECUTOR_GLOBALS.store(globals, Ordering::Release);
-    CONSOLE_OUTPUT.store(0, Ordering::Release);
-    CHECK_CALLER.store(0, Ordering::Release);
-    CONSOLE_ENABLED.store(0, Ordering::Release);
     KEEPALIVE.store(0, Ordering::Release);
     guest::exec::with_guest_fs(|| unsafe {
         let push: unsafe extern "sysv64" fn(usize, unsafe extern "sysv64" fn(usize) -> i32,
@@ -1116,11 +1100,6 @@ pub fn register() -> Result<(), String> {
             set(snapshot.lua_state, LUA_GLOBALSINDEX, name.as_ptr());
         }
     });
-    CONSOLE_OUTPUT.store(global_function(lua_state, "__synx_console_output_raw").unwrap_or(0),
-        Ordering::Release);
-    CHECK_CALLER.store(global_function(lua_state, "checkcaller").unwrap_or(0), Ordering::Release);
-    CONSOLE_ENABLED.store(global_function(lua_state, "__synx_console_enabled_raw").unwrap_or(0),
-        Ordering::Release);
     let keepalive = create_table(lua_state, 0, 0)
         .ok_or("console keepalive table could not be created")?;
     KEEPALIVE.store(keepalive, Ordering::Release);

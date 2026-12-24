@@ -100,6 +100,8 @@ fn executor_context(lua_state: usize) -> bool {
         && read_ptr(lua_state + LS_GLOBALS) == Some(expected_globals)
 }
 
+pub(crate) fn is_executor_context(lua_state: usize) -> bool { executor_context(lua_state) }
+
 unsafe extern "sysv64" fn checkcaller(lua_state: usize) -> i32 {
     let _fs = FsRestore::new();
     push_bool(lua_state, executor_context(lua_state))
