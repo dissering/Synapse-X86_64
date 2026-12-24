@@ -179,3 +179,10 @@ Sections use the public categories Added, Fixed and Removed.
 
 ### Removed
 - Internal test folders are no longer published in the repository.
+
+
+## v0.5.6
+
+### Fixed
+- Instance reference cloning no longer fails with a nil runtime error, so Myriad loads and runs without the delayed game crash.
+- Instance comparisons and instance scans return correct results and resume after waiting instead of hanging.

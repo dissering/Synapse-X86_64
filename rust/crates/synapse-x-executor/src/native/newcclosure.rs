@@ -108,17 +108,21 @@ pub(crate) fn runtime_error_address() -> usize {
     GUEST_RUNTIME_ERROR.load(Ordering::Acquire)
 }
 
-unsafe extern "sysv64" fn yieldable_continue_inner(_lua_state: usize, status: i32) -> i32 {
-    let _fs = FsRestore::new();
-    if status != 0 {
-        let synchronous = SYNC_CALL_DEPTH.with(|depth| depth.get() > 0);
-        return if synchronous { -2 } else { -3 };
-    }
-    let _ = _lua_state;
-    // Re-read the state argument for result counting; keep the signature stable.
-    let lua_state = _lua_state;
+pub(crate) fn synchronous_call_active() -> bool {
+    SYNC_CALL_DEPTH.with(|depth| depth.get() > 0)
+}
+
+pub(crate) fn completed_result_count(lua_state: usize) -> i32 {
     arg_count(lua_state).filter(|&n| n <= MAX_BRIDGE_RESULTS)
         .map(|n| n as i32).unwrap_or(0)
+}
+
+unsafe extern "sysv64" fn yieldable_continue_inner(lua_state: usize, status: i32) -> i32 {
+    let _fs = FsRestore::new();
+    if status != 0 {
+        return if synchronous_call_active() { -2 } else { -3 };
+    }
+    completed_result_count(lua_state)
 }
 
 pub(crate) fn yieldable_call(lua_state: usize, closure: usize) -> usize {

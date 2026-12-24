@@ -570,9 +570,16 @@ fn drive(lua_state: usize) -> i32 {
         let Some(wait) = wait else { return Ok(()); };
         // A continuation makes the yield legal, but some call contexts still
         // refuse it; catching the error keeps the scan running instead of
-        // failing it.
-        let _ = pcall_function(lua_state, wait, &[]);
-        Ok(())
+        // failing it. Yields must still propagate so the VM can resume the
+        // job through scan_continue.
+        let Some(pcall) = support::global_function(lua_state, "pcall") else {
+            return Ok(());
+        };
+        match support::call_lua(lua_state, pcall, &[support::function_cell(wait)]) {
+            Ok(_) => Ok(()),
+            Err(address) if address == usize::MAX => Err(usize::MAX),
+            Err(_) => Ok(()),
+        }
     })
 }
 
@@ -585,9 +592,14 @@ fn drive_with(lua_state: usize, mut wait: impl FnMut(usize) -> Result<(), usize>
             Outcome::Continue => put(lua_state, job),
             Outcome::Wait => {
                 put(lua_state, job);
-                if let Err(address) = wait(lua_state) {
-                    drop_session(lua_state);
-                    return finish(address);
+                match wait(lua_state) {
+                    Ok(()) => {}
+                    // A yield keeps the pending job; scan_continue resumes it.
+                    Err(address) if address == usize::MAX => return -1,
+                    Err(address) => {
+                        drop_session(lua_state);
+                        return finish(address);
+                    }
                 }
             }
             Outcome::Done(count) => return count,
@@ -608,9 +620,19 @@ static SCAN_CONTINUATION: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "sysv64" fn scan_continue(lua_state: usize, status: i32) -> i32 {
     let _fs = FsRestore::new();
+    let synchronous = crate::native::newcclosure::synchronous_call_active();
     if status != 0 {
+        // A nested helper call failed while a scan job is still on the Rust
+        // stack; hand the error back to that helper without dropping the job.
+        if synchronous { return -2; }
         drop_session(lua_state);
         return -3;
+    }
+    if synchronous {
+        // lua_pcallyieldable also runs this continuation when a nested call
+        // finishes synchronously. Report its results instead of re-entering
+        // the scheduler while the outer advance() is still active.
+        return crate::native::newcclosure::completed_result_count(lua_state);
     }
     match drive(lua_state) {
         // The continuation thunk only understands -3 as "throw"; the error
@@ -788,11 +810,23 @@ mod tests {
     }
 
     #[test]
+    fn a_yield_keeps_the_pending_job_for_resume() {
+        let lua_state = 0x5ca13;
+        put(lua_state, Box::new(CountingJob { waits: 0, remaining: 1 }));
+        let code = drive_with(lua_state, |_| Err(usize::MAX));
+        assert_eq!(code, -1);
+        // The job stays queued so scan_continue can resume it after the yield.
+        let count = drive_with(lua_state, |_| Ok(()));
+        assert_eq!(count, 7);
+        assert!(take(lua_state).is_none());
+    }
+
+    #[test]
     fn a_failed_wait_drops_the_session() {
         let lua_state = 0x5ca12;
         put(lua_state, Box::new(CountingJob { waits: 0, remaining: 3 }));
-        let code = drive_with(lua_state, |_| Err(usize::MAX));
-        assert_eq!(code, -1);
+        let code = drive_with(lua_state, |_| Err(0x5ca12));
+        assert_eq!(code, support::ERROR_SENTINEL);
         assert!(take(lua_state).is_none());
     }
 }
